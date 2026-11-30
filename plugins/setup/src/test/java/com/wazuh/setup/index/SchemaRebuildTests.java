@@ -1,0 +1,532 @@
+/*
+ * Copyright (C) 2026, Wazuh Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+package com.wazuh.setup.index;
+
+import org.apache.lucene.search.TotalHits;
+import org.opensearch.OpenSearchException;
+import org.opensearch.Version;
+import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest;
+import org.opensearch.action.admin.indices.create.CreateIndexRequest;
+import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
+import org.opensearch.action.admin.indices.refresh.RefreshRequest;
+import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.opensearch.action.bulk.BulkItemResponse;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
+import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.AliasMetadata;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.action.ActionFuture;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.index.VersionType;
+import org.opensearch.index.reindex.BulkByScrollResponse;
+import org.opensearch.index.reindex.ReindexAction;
+import org.opensearch.index.reindex.ReindexRequest;
+import org.opensearch.index.reindex.ScrollableHitSource;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchHits;
+import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.client.AdminClient;
+import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.IndicesAdminClient;
+
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import com.wazuh.setup.model.IndexRecord;
+import com.wazuh.setup.model.SchemaStatus;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * Tests for the blue/green rebuild {@link SchemaUpgrader} runs on a state index whose schema change
+ * is breaking: the copy and flip sequence and its order, the tolerance to rejected documents, the
+ * count verification, every failure point, and the resumes before and after the flip.
+ *
+ * <p>The shipped template under test is {@code templates/states/upgradable.json} from the test
+ * resources: schema version 50300, compatible from 50200.
+ */
+public class SchemaRebuildTests extends OpenSearchTestCase {
+
+    private static final String TEMPLATE = "templates/states/upgradable";
+    private static final String ALIAS = "wazuh-states-sca";
+    private static final String SLOT_A = ALIAS + AliasedIndex.SUFFIX_A;
+    private static final String SLOT_B = ALIAS + AliasedIndex.SUFFIX_B;
+
+    private static final String BLOCK = IndexMetadata.SETTING_BLOCKS_WRITE;
+    private static final String HIDDEN = IndexMetadata.SETTING_INDEX_HIDDEN;
+
+    private Client client;
+    private IndicesAdminClient indicesAdminClient;
+    private ClusterService clusterService;
+    private SetupStatusIndex statusIndex;
+
+    /** Document count returned for each index by the search stub. */
+    private final Map<String, Long> counts = new HashMap<>();
+
+    /** Every reindex request sent, in order. */
+    private final List<ReindexRequest> reindexRequests = new ArrayList<>();
+
+    /** Responses the reindex stub gives, in order; empty means a clean copy. */
+    private final Deque<BulkByScrollResponse> reindexResponses = new ArrayDeque<>();
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        this.client = mock(Client.class);
+        AdminClient adminClient = mock(AdminClient.class);
+        this.indicesAdminClient = mock(IndicesAdminClient.class);
+        this.clusterService = mock(ClusterService.class);
+        this.statusIndex = mock(SetupStatusIndex.class);
+
+        doReturn(adminClient).when(this.client).admin();
+        doReturn(this.indicesAdminClient).when(adminClient).indices();
+        doReturn(Settings.EMPTY).when(this.clusterService).getSettings();
+        when(this.statusIndex.getIndexRecord(anyString())).thenReturn(Optional.empty());
+
+        this.stubAcknowledged();
+        this.stubCount();
+        this.stubReindex();
+    }
+
+    /**
+     * Builds the metadata of a concrete slot carrying the given schema version, holding the public
+     * alias as its write index when it is the live one.
+     */
+    private static IndexMetadata slot(String name, long schemaVersion, boolean live)
+            throws IOException {
+        IndexMetadata.Builder builder =
+                IndexMetadata.builder(name)
+                        .settings(
+                                Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+                        .numberOfShards(1)
+                        .numberOfReplicas(0)
+                        .putMapping(
+                                "{\"properties\": {\"name\": {\"type\": \"keyword\"}}, \"_meta\": {\"schema_version\": "
+                                        + schemaVersion
+                                        + "}}");
+        if (live) {
+            builder.putAlias(AliasMetadata.builder(ALIAS).writeIndex(true).build());
+        }
+        return builder.build();
+    }
+
+    private void cluster(IndexMetadata... indices) {
+        Metadata.Builder metadata = Metadata.builder();
+        for (IndexMetadata index : indices) {
+            metadata.put(index, false);
+        }
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT).metadata(metadata).build();
+        when(this.clusterService.state()).thenReturn(state);
+    }
+
+    private StateIndex stateIndex() {
+        StateIndex index = new StateIndex(ALIAS, TEMPLATE);
+        index.setClient(this.client);
+        index.setClusterService(this.clusterService);
+        return index;
+    }
+
+    private static IndexRecord record(long installed, String step) {
+        return IndexRecord.of(ALIAS, installed, 50300, 50200, step);
+    }
+
+    private IndexRecord upgradeOne(IndexRecord record) {
+        List<IndexRecord> result =
+                new SchemaUpgrader(List.of(this.stateIndex()), this.statusIndex)
+                        .upgrade(List.of(record));
+        assertEquals(1, result.size());
+        return result.get(0);
+    }
+
+    private List<IndexRecord> written() {
+        ArgumentCaptor<IndexRecord> captor = ArgumentCaptor.forClass(IndexRecord.class);
+        verify(this.statusIndex, org.mockito.Mockito.atLeast(0)).putIndexRecord(captor.capture());
+        return captor.getAllValues();
+    }
+
+    private List<UpdateSettingsRequest> settingsSent() {
+        ArgumentCaptor<UpdateSettingsRequest> captor =
+                ArgumentCaptor.forClass(UpdateSettingsRequest.class);
+        verify(this.indicesAdminClient, org.mockito.Mockito.atLeast(0))
+                .updateSettings(captor.capture());
+        return captor.getAllValues();
+    }
+
+    private List<DeleteIndexRequest> deletesSent() {
+        ArgumentCaptor<DeleteIndexRequest> captor = ArgumentCaptor.forClass(DeleteIndexRequest.class);
+        verify(this.indicesAdminClient, org.mockito.Mockito.atLeast(0)).delete(captor.capture());
+        return captor.getAllValues();
+    }
+
+    /**
+     * The whole sequence in order: the spare is created hidden, copied into while writes flow, writes
+     * are blocked only for the catch-up copy and the flip, the flip is one atomic request, and the
+     * previous index is deleted last. Each step is recorded and the record ends up to date.
+     */
+    public void testRebuildCopiesCatchesUpFlipsAndDeletes() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        // The spare is created hidden; the stored template supplies the rest.
+        ArgumentCaptor<CreateIndexRequest> create = ArgumentCaptor.forClass(CreateIndexRequest.class);
+        verify(this.indicesAdminClient).create(create.capture());
+        assertEquals(SLOT_B, create.getValue().index());
+        assertEquals("true", create.getValue().settings().get(HIDDEN));
+
+        // Two copies, both incremental by version and tolerant to version conflicts.
+        assertEquals(2, this.reindexRequests.size());
+        for (ReindexRequest request : this.reindexRequests) {
+            assertArrayEquals(new String[] {SLOT_A}, request.getSearchRequest().indices());
+            assertEquals(SLOT_B, request.getDestination().index());
+            assertEquals(VersionType.EXTERNAL, request.getDestination().versionType());
+            assertFalse(request.isAbortOnVersionConflict());
+            assertTrue(request.isRefresh());
+        }
+
+        // Writes blocked on the live index, then the spare made visible again.
+        List<UpdateSettingsRequest> settings = this.settingsSent();
+        assertEquals(2, settings.size());
+        assertArrayEquals(new String[] {SLOT_A}, settings.get(0).indices());
+        assertEquals("true", settings.get(0).settings().get(BLOCK));
+        assertArrayEquals(new String[] {SLOT_B}, settings.get(1).indices());
+        assertTrue(settings.get(1).settings().keySet().contains(HIDDEN));
+        assertNull(settings.get(1).settings().get(HIDDEN));
+
+        // One atomic flip: the alias leaves the old index and lands on the new write index.
+        ArgumentCaptor<IndicesAliasesRequest> aliases =
+                ArgumentCaptor.forClass(IndicesAliasesRequest.class);
+        verify(this.indicesAdminClient).aliases(aliases.capture());
+        List<IndicesAliasesRequest.AliasActions> actions = aliases.getValue().getAliasActions();
+        assertEquals(2, actions.size());
+        assertEquals(IndicesAliasesRequest.AliasActions.Type.REMOVE, actions.get(0).actionType());
+        assertArrayEquals(new String[] {SLOT_A}, actions.get(0).indices());
+        assertArrayEquals(new String[] {ALIAS}, actions.get(0).aliases());
+        assertEquals(IndicesAliasesRequest.AliasActions.Type.ADD, actions.get(1).actionType());
+        assertArrayEquals(new String[] {SLOT_B}, actions.get(1).indices());
+        assertEquals(Boolean.TRUE, actions.get(1).writeIndex());
+
+        List<DeleteIndexRequest> deletes = this.deletesSent();
+        assertEquals(1, deletes.size());
+        assertArrayEquals(new String[] {SLOT_A}, deletes.get(0).indices());
+
+        InOrder order = inOrder(this.client, this.indicesAdminClient);
+        order.verify(this.indicesAdminClient).create(any(CreateIndexRequest.class));
+        order.verify(this.client).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
+        order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
+        order.verify(this.client).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
+        order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
+        order.verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        order.verify(this.indicesAdminClient).delete(any(DeleteIndexRequest.class));
+
+        List<IndexRecord> records = this.written();
+        assertEquals(4, records.size());
+        assertEquals(AliasedIndex.STEP_SPARE_CREATED, records.get(0).step());
+        assertEquals(AliasedIndex.STEP_SPARE_COPIED, records.get(1).step());
+        assertEquals(AliasedIndex.STEP_ALIAS_FLIPPED, records.get(2).step());
+        assertNull(records.get(3).step());
+        assertEquals(SchemaStatus.UP_TO_DATE, records.get(3).status());
+        assertEquals(50300, records.get(3).installed());
+        assertEquals(records.get(3).toMap(), result.toMap());
+    }
+
+    /**
+     * A document the shipped mappings reject does not stop the rebuild: the copy runs again without
+     * it, the count verification discounts it, and the flip happens. It stays behind in the old
+     * index.
+     */
+    public void testRejectedDocumentsAreToleratedAndLeftBehind() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.counts.put(SLOT_B, 9L);
+        this.reindexResponses.add(copyResponse(this.rejection("bad1")));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        // The failing pass, the pass excluding the rejected id, and the catch-up.
+        assertEquals(3, this.reindexRequests.size());
+        assertNull(this.reindexRequests.get(0).getSearchRequest().source().query());
+        for (ReindexRequest request : this.reindexRequests.subList(1, 3)) {
+            assertTrue(
+                    String.valueOf(request.getSearchRequest().source()),
+                    request.getSearchRequest().source().query().toString().contains("bad1"));
+        }
+        verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+    }
+
+    /** A rebuild where every document is rejected fails, before anything was blocked. */
+    public void testAllDocumentsRejectedFailTheRebuild() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 1L);
+        this.reindexResponses.add(copyResponse(this.rejection("the-only-one")));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        // The spare of the failed rebuild is discarded.
+        assertEquals(1, this.deletesSent().size());
+        assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
+    }
+
+    /**
+     * A spare holding fewer documents than the live index minus the rejected ones is wrong: the flip
+     * does not happen, the spare is discarded and writes are unblocked.
+     */
+    public void testCountVerificationFailureAbortsBeforeTheFlip() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.counts.put(SLOT_B, 5L);
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        List<UpdateSettingsRequest> settings = this.settingsSent();
+        assertEquals(2, settings.size());
+        assertEquals("true", settings.get(0).settings().get(BLOCK));
+        assertArrayEquals(new String[] {SLOT_A}, settings.get(1).indices());
+        assertTrue(settings.get(1).settings().keySet().contains(BLOCK));
+        assertNull(settings.get(1).settings().get(BLOCK));
+        assertEquals(1, this.deletesSent().size());
+        assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
+    }
+
+    /** A catch-up copy that fails unblocks the writes and discards the spare; nothing is flipped. */
+    public void testCatchUpFailureUnblocksAndDiscardsTheSpare() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.reindexResponses.add(copyResponse());
+        BulkByScrollResponse failed = copyResponse();
+        when(failed.getSearchFailures())
+                .thenReturn(List.of(mock(ScrollableHitSource.SearchFailure.class)));
+        this.reindexResponses.add(failed);
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        List<UpdateSettingsRequest> settings = this.settingsSent();
+        assertEquals(2, settings.size());
+        assertEquals("true", settings.get(0).settings().get(BLOCK));
+        assertNull(settings.get(1).settings().get(BLOCK));
+        assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
+    }
+
+    /**
+     * A rebuild interrupted after the first copy resumes with the kept spare: no new index, a single
+     * catch-up copy, then the flip and the deletion.
+     */
+    public void testResumeAfterTheCopyOnlyCatchesUp() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true), slot(SLOT_B, 50300, false));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+
+        IndexRecord result = this.upgradeOne(record(50100, AliasedIndex.STEP_SPARE_COPIED));
+
+        verify(this.indicesAdminClient, never()).create(any(CreateIndexRequest.class));
+        assertEquals(1, this.reindexRequests.size());
+        verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+        List<IndexRecord> records = this.written();
+        assertEquals(2, records.size());
+        assertEquals(AliasedIndex.STEP_ALIAS_FLIPPED, records.get(0).step());
+    }
+
+    /**
+     * A spare left at another schema version — by the interrupted rebuild of an older package — is
+     * replaced, and the copy starts over although the record says it was done.
+     */
+    public void testStaleSpareIsReplaced() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true), slot(SLOT_B, 50200, false));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+
+        IndexRecord result = this.upgradeOne(record(50100, AliasedIndex.STEP_SPARE_COPIED));
+
+        List<DeleteIndexRequest> deletes = this.deletesSent();
+        assertEquals(2, deletes.size());
+        assertArrayEquals(new String[] {SLOT_B}, deletes.get(0).indices());
+        assertArrayEquals(new String[] {SLOT_A}, deletes.get(1).indices());
+        verify(this.indicesAdminClient).create(any(CreateIndexRequest.class));
+        assertEquals(2, this.reindexRequests.size());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+    }
+
+    /**
+     * A rebuild interrupted after the flip has its data in place: the next boot only deletes the
+     * retired index and clears the block a crash may have left.
+     */
+    public void testResumeAfterTheFlipOnlyDeletesTheRetiredIndex() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, false), slot(SLOT_B, 50300, true));
+
+        IndexRecord result = this.upgradeOne(record(50100, AliasedIndex.STEP_ALIAS_FLIPPED));
+
+        verify(this.indicesAdminClient, never()).create(any(CreateIndexRequest.class));
+        verify(this.client, never()).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        assertEquals(1, this.deletesSent().size());
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+        List<UpdateSettingsRequest> settings = this.settingsSent();
+        assertEquals(1, settings.size());
+        assertArrayEquals(new String[] {SLOT_B}, settings.get(0).indices());
+        assertNull(settings.get(0).settings().get(BLOCK));
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+        assertEquals(50300, result.installed());
+        assertNull(result.step());
+    }
+
+    /**
+     * An up-to-date record that still carries a rebuild step means the flip happened right before a
+     * crash or a failed record write: the upgrader completes the cleanup although the index needs no
+     * upgrade.
+     */
+    public void testUpToDateRecordWithARebuildStepIsCompleted() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, false), slot(SLOT_B, 50300, true));
+
+        IndexRecord result = this.upgradeOne(record(50300, AliasedIndex.STEP_SPARE_COPIED));
+
+        verify(this.client, never()).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
+        assertEquals(1, this.deletesSent().size());
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+        assertNull(result.step());
+        verify(this.statusIndex, times(1)).putIndexRecord(any());
+    }
+
+    /** A record that cannot be written fails the initialization naming the index. */
+    public void testRecordWriteFailureFailsTheInitialization() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        doThrow(new OpenSearchException("status index down"))
+                .when(this.statusIndex)
+                .putIndexRecord(any());
+
+        IllegalStateException e =
+                expectThrows(IllegalStateException.class, () -> this.upgradeOne(record(50100, null)));
+
+        assertTrue(e.getMessage(), e.getMessage().contains("[" + ALIAS + "]"));
+        assertTrue(e.getMessage(), e.getMessage().contains("status index down"));
+    }
+
+    /** Builds a rejection of one document, as the destination mappings produce it. */
+    private BulkItemResponse.Failure rejection(String id) {
+        return new BulkItemResponse.Failure(
+                SLOT_B,
+                id,
+                new IllegalArgumentException("mapper [name] cannot be changed from type [keyword] to [long]"));
+    }
+
+    /** Builds a reindex response, clean unless failures are given. */
+    private static BulkByScrollResponse copyResponse(BulkItemResponse.Failure... failures) {
+        BulkByScrollResponse response = mock(BulkByScrollResponse.class);
+        when(response.getBulkFailures()).thenReturn(List.of(failures));
+        when(response.getSearchFailures()).thenReturn(List.of());
+        when(response.isTimedOut()).thenReturn(false);
+        when(response.getCreated()).thenReturn(0L);
+        when(response.getUpdated()).thenReturn(0L);
+        when(response.getVersionConflicts()).thenReturn(0L);
+        return response;
+    }
+
+    /** Stubs the reindex action: requests are recorded, responses come from the queue. */
+    @SuppressWarnings("unchecked")
+    private void stubReindex() {
+        when(this.client.execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            this.reindexRequests.add(invocation.getArgument(1));
+                            BulkByScrollResponse response =
+                                    this.reindexResponses.isEmpty() ? copyResponse() : this.reindexResponses.pop();
+                            ActionFuture<BulkByScrollResponse> future = mock(ActionFuture.class);
+                            doReturn(response).when(future).actionGet();
+                            return future;
+                        });
+    }
+
+    /** Stubs acknowledged create, delete, settings, alias and refresh calls. */
+    @SuppressWarnings("unchecked")
+    private void stubAcknowledged() {
+        AcknowledgedResponse acknowledged = new AcknowledgedResponse(true);
+        ActionFuture<AcknowledgedResponse> future = mock(ActionFuture.class);
+        doReturn(acknowledged).when(future).actionGet(anyLong());
+        doReturn(future).when(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
+        doReturn(future).when(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        doReturn(future).when(this.indicesAdminClient).refresh(any(RefreshRequest.class));
+
+        CreateIndexResponse created = mock(CreateIndexResponse.class);
+        doReturn(SLOT_B).when(created).index();
+        ActionFuture<CreateIndexResponse> createFuture = mock(ActionFuture.class);
+        doReturn(created).when(createFuture).actionGet(anyLong());
+        doReturn(createFuture).when(this.indicesAdminClient).create(any(CreateIndexRequest.class));
+
+        ActionFuture<?> deleted = mock(ActionFuture.class);
+        doReturn(deleted).when(this.indicesAdminClient).delete(any(DeleteIndexRequest.class));
+    }
+
+    /** Stubs the search used to count documents, answering from {@link #counts}. */
+    @SuppressWarnings("unchecked")
+    private void stubCount() {
+        when(this.client.search(any(SearchRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            String index = ((SearchRequest) invocation.getArgument(0)).indices()[0];
+                            SearchResponse response = mock(SearchResponse.class);
+                            when(response.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    new SearchHit[0],
+                                                    new TotalHits(
+                                                            this.counts.getOrDefault(index, 0L), TotalHits.Relation.EQUAL_TO),
+                                                    0f));
+                            ActionFuture<SearchResponse> future = mock(ActionFuture.class);
+                            doReturn(response).when(future).actionGet(anyLong());
+                            return future;
+                        });
+    }
+}

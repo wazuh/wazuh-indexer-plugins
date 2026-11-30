@@ -324,7 +324,17 @@ public abstract class Index implements IndexInitializer {
                     "Index [{}] resolves to no concrete index. Its schema version is unknown.", this.index);
             return 0;
         }
-        MappingMetadata mapping = liveIndex.mapping();
+        return Index.schemaVersionOf(liveIndex);
+    }
+
+    /**
+     * Reads the schema version a concrete index carries in its mapping {@code _meta}.
+     *
+     * @param index the metadata of the index.
+     * @return the schema version, or {@code 0} when the index carries none.
+     */
+    protected static long schemaVersionOf(IndexMetadata index) {
+        MappingMetadata mapping = index.mapping();
         if (mapping == null) {
             return 0;
         }

@@ -122,6 +122,20 @@ Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_
 
 Repeat steps 1 to 3 above on all Wazuh indexer nodes before proceeding to the [post-upgrade actions](#post-upgrade-actions).
 
+## Automatic index upgrades
+
+Once the upgraded cluster elects a cluster manager, the Setup plugin brings every index it manages to the schema the new version ships, with no manual action: compatible mapping and settings changes are applied in place, a data stream whose change is breaking is rolled over, and a stateful index whose change is breaking is rebuilt. See [Schema upgrades](./modules/setup/architecture.md#schema-upgrades) for the mechanism.
+
+A rebuild copies the index into a new one behind its write alias and deletes the old one afterwards, so **while it runs the cluster temporarily holds two copies of that index and needs that much free disk**. Writes to the index are blocked only for a final incremental copy and the alias flip — the bulk of the copy runs with writes flowing — and reads work throughout. Rebuilds run one index at a time, and one interrupted by a restart resumes where it stopped.
+
+The progress is recorded in the `.wazuh-setup-status` index, one document per index:
+
+```bash
+curl -k -u $USERNAME:$PASSWORD "https://$WAZUH_INDEXER_IP_ADDRESS:9200/.wazuh-setup-status/_search?q=NOT%20status:up_to_date&pretty"
+```
+
+The marker document (`/.wazuh-setup-status/_doc/setup-status`) turns `ready` once every index is at the shipped version; while upgrades or rebuilds are still running it stays `running`, and the Content Manager defers its own startup work until then.
+
 ## Post-upgrade actions
 
 Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_INDEXER_IP_ADDRESS`, `$USERNAME`, and `$PASSWORD`.

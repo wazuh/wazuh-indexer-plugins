@@ -23,8 +23,25 @@ import org.opensearch.action.admin.indices.alias.Alias;
 import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
+import org.opensearch.action.admin.indices.refresh.RefreshRequest;
+import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.opensearch.action.bulk.BulkItemResponse;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.VersionType;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.reindex.BulkByScrollResponse;
+import org.opensearch.index.reindex.ReindexAction;
+import org.opensearch.index.reindex.ReindexRequest;
+import org.opensearch.search.builder.SearchSourceBuilder;
 
+import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 
 import com.wazuh.setup.model.IndexTemplate;
 import com.wazuh.setup.settings.PluginSettings;
@@ -53,6 +70,22 @@ public abstract class AliasedIndex extends WazuhIndex {
 
     /** Suffix of the concrete index this class creates and points the public alias at. */
     public static final String SUFFIX_A = "-a";
+
+    /** Suffix of the alternate slot a rebuild copies the index into. */
+    public static final String SUFFIX_B = "-b";
+
+    /** Rebuild step recorded once the spare index has been created from the stored template. */
+    public static final String STEP_SPARE_CREATED = "spare_created";
+
+    /** Rebuild step recorded once the first, unblocked copy into the spare index has finished. */
+    public static final String STEP_SPARE_COPIED = "spare_copied";
+
+    /**
+     * Rebuild step recorded once the alias points at the rebuilt index. From this step on the
+     * rebuild only completes — the previous index is deleted — and never rolls back, so the step
+     * survives the index becoming up to date, unlike every other step.
+     */
+    public static final String STEP_ALIAS_FLIPPED = "alias_flipped";
 
     /** Thrown when the alias name is taken by a concrete index the subclass refuses to remove. */
     public static class ConcreteIndexAtAliasName extends IllegalStateException {
@@ -203,5 +236,313 @@ public abstract class AliasedIndex extends WazuhIndex {
                 .indices()
                 .aliases(request)
                 .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+    }
+
+    /**
+     * Returns whether {@code SchemaUpgrader} rebuilds this index itself on a breaking schema change,
+     * by copying the documents into the spare slot and flipping the alias.
+     *
+     * @return false when another component owns the data and its rebuild; the index then stays
+     *     pending here.
+     */
+    public abstract boolean isRebuiltBySetup();
+
+    /**
+     * Returns whether a step recorded in an index record belongs to a rebuild.
+     *
+     * @param step the recorded step, possibly null.
+     * @return true for the steps written by the rebuild sequence.
+     */
+    public static boolean isRebuildStep(String step) {
+        return STEP_SPARE_CREATED.equals(step)
+                || STEP_SPARE_COPIED.equals(step)
+                || STEP_ALIAS_FLIPPED.equals(step);
+    }
+
+    /**
+     * Returns the name of the concrete index the public alias points at right now.
+     *
+     * @return the name of the live index.
+     * @throws IllegalStateException if the alias resolves to no concrete index.
+     */
+    public String getLivePhysicalName() {
+        IndexMetadata live = this.resolveLiveIndex();
+        if (live == null) {
+            throw new IllegalStateException(
+                    "the alias [" + this.index + "] resolves to no concrete index");
+        }
+        return live.getIndex().getName();
+    }
+
+    /**
+     * Returns the name of the slot the alias does not point at: the one a rebuild copies into, or
+     * the one holding the previous index right after a flip.
+     *
+     * @param livePhysical the concrete index the alias points at.
+     * @return the name of the other slot.
+     * @throws IllegalStateException if the live index is in neither the {@value #SUFFIX_A} nor the
+     *     {@value #SUFFIX_B} slot.
+     */
+    public String spareName(String livePhysical) {
+        if (livePhysical.equals(this.index + SUFFIX_A)) {
+            return this.index + SUFFIX_B;
+        }
+        if (livePhysical.equals(this.index + SUFFIX_B)) {
+            return this.index + SUFFIX_A;
+        }
+        throw new IllegalStateException(
+                "["
+                        + livePhysical
+                        + "] behind the alias ["
+                        + this.index
+                        + "] is in neither the "
+                        + SUFFIX_A
+                        + " nor the "
+                        + SUFFIX_B
+                        + " slot");
+    }
+
+    /**
+     * Makes sure the spare slot holds an index at the shipped schema version, ready to be copied
+     * into. A spare left by an interrupted rebuild is kept, with everything already copied into it;
+     * one left by an older package carries outdated mappings, so it is deleted and created again.
+     * The index is created from the stored template, whose patterns cover both slots, and hidden, so
+     * the copy in progress does not show up in wildcard searches next to the live index; {@link
+     * #restoreVisibility(String)} undoes it before the flip.
+     *
+     * @param spare the name of the spare slot.
+     * @param shippedVersion the schema version the shipped template declares.
+     * @return true when an existing spare was kept; false when the spare was created empty.
+     */
+    public boolean prepareSpare(String spare, long shippedVersion) {
+        long timeout = PluginSettings.getTimeout(this.clusterService.getSettings());
+        IndexMetadata existing = this.clusterService.state().metadata().index(spare);
+        if (existing != null) {
+            long version = Index.schemaVersionOf(existing);
+            if (version == shippedVersion) {
+                log.info(
+                        "Reusing the spare [{}] left by an interrupted rebuild, already at schema version {}.",
+                        spare,
+                        version);
+                return true;
+            }
+            log.warn(
+                    "Deleting the spare [{}], left at schema version {} by a previous rebuild; this one needs it at {}.",
+                    spare,
+                    version,
+                    shippedVersion);
+            this.client.admin().indices().delete(new DeleteIndexRequest(spare)).actionGet(timeout);
+        }
+        CreateIndexRequest request =
+                new CreateIndexRequest(spare)
+                        .settings(Settings.builder().put(IndexMetadata.SETTING_INDEX_HIDDEN, true).build());
+        this.client.admin().indices().create(request).actionGet(timeout);
+        log.info("Spare [{}] created hidden from the stored template of [{}].", spare, this.index);
+        return false;
+    }
+
+    /**
+     * Copies every document of one physical index into another with the reindex API, tolerating the
+     * documents the destination mappings reject.
+     *
+     * <p>Each document is copied with its version ({@code external} versioning), so a pass copies
+     * only what the destination does not hold yet, or holds older: the first pass over an empty
+     * destination copies everything, and a later pass over the same pair is an incremental catch-up
+     * that skips the documents unchanged in between. A document the destination rejects (a type
+     * conflict on a field the new mappings changed) does not stop the copy: the reindex terminates on
+     * a rejection, so it is run again excluding the ids already rejected, until a pass ends clean.
+     * The rejected ids are collected and each is logged; only when every document of the source is
+     * rejected does the copy fail. A search failure or timeout fails it too.
+     *
+     * <p>The calls wait with no deadline: copying a large index legitimately outlasts any fixed
+     * client timeout, and failing the wait would leave the reindex running against the spare while
+     * the caller deletes it. The copy runs on the initialization thread, which has nothing else to
+     * do, and the readiness marker stays {@code running} meanwhile.
+     *
+     * @param source the physical index to copy from.
+     * @param destination the physical index to copy into.
+     * @param rejected ids of documents already rejected, excluded from the copy; the ids rejected by
+     *     this copy are added to it.
+     * @throws IllegalStateException if the copy cannot finish.
+     */
+    public void copyDocuments(String source, String destination, Set<String> rejected) {
+        while (true) {
+            ReindexRequest request =
+                    new ReindexRequest()
+                            .setSourceIndices(source)
+                            .setDestIndex(destination)
+                            .setDestVersionType(VersionType.EXTERNAL)
+                            .setAbortOnVersionConflict(false)
+                            .setRefresh(true);
+            if (!rejected.isEmpty()) {
+                request.setSourceQuery(
+                        QueryBuilders.boolQuery()
+                                .mustNot(QueryBuilders.idsQuery().addIds(rejected.toArray(new String[0]))));
+            }
+            BulkByScrollResponse response =
+                    this.client.execute(ReindexAction.INSTANCE, request).actionGet();
+            if (!response.getSearchFailures().isEmpty() || response.isTimedOut()) {
+                throw new IllegalStateException(
+                        "copying ["
+                                + source
+                                + "] into ["
+                                + destination
+                                + "] failed ("
+                                + response.getSearchFailures().size()
+                                + " search failures, timed out: "
+                                + response.isTimedOut()
+                                + ")");
+            }
+            List<BulkItemResponse.Failure> failures = response.getBulkFailures();
+            if (failures.isEmpty()) {
+                log.info(
+                        "Copied [{}] into [{}]: {} documents created, {} updated, {} unchanged, {} rejected so far.",
+                        source,
+                        destination,
+                        response.getCreated(),
+                        response.getUpdated(),
+                        response.getVersionConflicts(),
+                        rejected.size());
+                return;
+            }
+            for (BulkItemResponse.Failure failure : failures) {
+                if (!rejected.add(failure.getId())) {
+                    // The reindex failed on an id it was told to skip; another pass cannot progress.
+                    throw new IllegalStateException(
+                            "copying ["
+                                    + source
+                                    + "] into ["
+                                    + destination
+                                    + "] failed twice on the document ["
+                                    + failure.getId()
+                                    + "]: "
+                                    + failure.getMessage());
+                }
+                log.warn(
+                        "Document [{}] of [{}] cannot be indexed into [{}] and is left behind: {}",
+                        failure.getId(),
+                        source,
+                        destination,
+                        failure.getMessage());
+            }
+            long total = this.countDocuments(source);
+            if (rejected.size() >= total) {
+                throw new IllegalStateException(
+                        "all "
+                                + total
+                                + " documents of ["
+                                + source
+                                + "] were rejected by the mappings of ["
+                                + destination
+                                + "]");
+            }
+        }
+    }
+
+    /**
+     * Blocks or unblocks writes to a physical index ({@code index.blocks.write}). Reads, the alias
+     * flip and the deletion of the index are unaffected.
+     *
+     * @param physical the concrete index.
+     * @param blocked true to block writes, false to remove the block.
+     */
+    public void setWriteBlock(String physical, boolean blocked) {
+        Settings.Builder settings = Settings.builder();
+        if (blocked) {
+            settings.put(IndexMetadata.SETTING_BLOCKS_WRITE, true);
+        } else {
+            settings.putNull(IndexMetadata.SETTING_BLOCKS_WRITE);
+        }
+        this.client
+                .admin()
+                .indices()
+                .updateSettings(new UpdateSettingsRequest(physical).settings(settings.build()))
+                .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+        log.info(blocked ? "Writes to [{}] blocked for the final copy." : "Writes to [{}] unblocked.", physical);
+    }
+
+    /**
+     * Puts the visibility of the spare back to what the shipped template declares, before the alias
+     * flip makes it the live index. {@link #prepareSpare(String, long)} creates it hidden.
+     *
+     * @param spare the name of the spare index.
+     * @throws IOException if the shipped template cannot be read.
+     */
+    public void restoreVisibility(String spare) throws IOException {
+        Settings stored = Settings.builder().loadFromMap(this.loadTemplate().getSettings()).build();
+        String declared = stored.get(IndexMetadata.SETTING_INDEX_HIDDEN);
+        Settings.Builder settings = Settings.builder();
+        if (declared == null) {
+            settings.putNull(IndexMetadata.SETTING_INDEX_HIDDEN);
+        } else {
+            settings.put(IndexMetadata.SETTING_INDEX_HIDDEN, declared);
+        }
+        this.client
+                .admin()
+                .indices()
+                .updateSettings(new UpdateSettingsRequest(spare).settings(settings.build()))
+                .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+    }
+
+    /**
+     * Atomically moves the public alias from one physical index to the other: a single request
+     * removes it from the retired index and adds it to the rebuilt one as the write index, so at no
+     * point does the alias lack a write index or have two.
+     *
+     * @param from the concrete index the alias leaves.
+     * @param to the concrete index the alias lands on.
+     */
+    public void flipAlias(String from, String to) {
+        IndicesAliasesRequest request =
+                new IndicesAliasesRequest()
+                        .addAliasAction(
+                                IndicesAliasesRequest.AliasActions.remove().index(from).alias(this.index))
+                        .addAliasAction(
+                                IndicesAliasesRequest.AliasActions.add()
+                                        .index(to)
+                                        .alias(this.index)
+                                        .writeIndex(true));
+        this.client
+                .admin()
+                .indices()
+                .aliases(request)
+                .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+        log.info("Alias [{}] flipped from [{}] to [{}].", this.index, from, to);
+    }
+
+    /**
+     * Counts the documents of an index, after refreshing it.
+     *
+     * @param index the index, concrete or alias.
+     * @return the number of documents.
+     */
+    public long countDocuments(String index) {
+        long timeout = PluginSettings.getTimeout(this.clusterService.getSettings());
+        this.client.admin().indices().refresh(new RefreshRequest(index)).actionGet(timeout);
+        SearchResponse response =
+                this.client
+                        .search(
+                                new SearchRequest(index)
+                                        .source(new SearchSourceBuilder().size(0).trackTotalHits(true)))
+                        .actionGet(timeout);
+        return response.getHits().getTotalHits().value();
+    }
+
+    /**
+     * Deletes a physical index, tolerating one already deleted.
+     *
+     * @param physical the concrete index to delete.
+     */
+    public void deleteIndexIfExists(String physical) {
+        try {
+            this.client
+                    .admin()
+                    .indices()
+                    .delete(new DeleteIndexRequest(physical))
+                    .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+            log.info("Index [{}] deleted.", physical);
+        } catch (IndexNotFoundException e) {
+            log.debug("Index [{}] does not exist. Nothing to delete.", physical);
+        }
     }
 }

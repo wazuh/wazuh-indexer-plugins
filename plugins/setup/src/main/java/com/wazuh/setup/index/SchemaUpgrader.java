@@ -24,8 +24,10 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.SchemaStatus;
@@ -44,8 +46,21 @@ import com.wazuh.setup.model.SchemaStatus;
  *
  * <p>A data stream that must be rebuilt is rolled over instead: its new write index is created from
  * the stored template, and the previous backing indices keep their definition until retention
- * removes them. Any other index that must be rebuilt stays pending; the rebuilds are not automated
- * here.
+ * removes them.
+ *
+ * <p>An alias-backed index that must be rebuilt, and whose documents belong to this plugin ({@link
+ * AliasedIndex#isRebuiltBySetup()}), is rebuilt blue/green behind its alias: the spare slot is
+ * created from the stored template, the documents are copied into it with writes still flowing,
+ * writes are blocked only for a final incremental catch-up and the atomic alias flip, and the
+ * previous index is deleted once the copy is verified. Each step is recorded ({@code
+ * spare_created}, {@code spare_copied}, {@code alias_flipped}), so an interrupted rebuild resumes
+ * on the next boot: before the flip by copying again into the kept spare, after it by deleting the
+ * previous index, which is all that is left. A rebuild that fails before the flip deletes the spare
+ * and leaves the live index as it was, with writes unblocked; the status stays pending and the next
+ * boot retries. The rebuilds run one at a time, in registration order, so a cluster never pays the
+ * disk and shards of more than one extra copy. The content indices are not rebuilt here: their data
+ * belongs to the Content Manager, which rebuilds them from CTI itself. Any other index that must be
+ * rebuilt stays pending.
  *
  * <p>A step that fails for another reason is logged and left pending, so the upgrade of the other
  * indices goes on. The detection on the next boot classifies the index again from its live version
@@ -91,7 +106,7 @@ public class SchemaUpgrader {
         List<IndexRecord> result = new ArrayList<>();
         for (IndexRecord record : records) {
             if (!record.isPending()) {
-                result.add(record);
+                result.add(this.completeRebuild(record));
                 continue;
             }
             Index index = this.indices.get(record.index());
@@ -129,8 +144,11 @@ public class SchemaUpgrader {
                     if (index instanceof StreamIndex stream) {
                         yield this.rollover(stream, record);
                     }
+                    if (index instanceof AliasedIndex aliased && aliased.isRebuiltBySetup()) {
+                        yield this.rebuild(aliased, record);
+                    }
                     log.warn(
-                            "Index [{}] must be rebuilt from the shipped template, which is not automated. It stays pending.",
+                            "Index [{}] must be rebuilt from the shipped template, which is not automated for it. It stays pending.",
                             name);
                     yield record;
                 }
@@ -222,6 +240,196 @@ public class SchemaUpgrader {
                         record.shipped(),
                         record.compat(),
                         null));
+    }
+
+    /**
+     * Rebuilds an alias-backed index into its spare slot and flips the alias, resuming after the
+     * step the record carries.
+     *
+     * <p>The write block on the live index covers only the final catch-up copy, the count
+     * verification and the flip; any failure under it unblocks the writes, deletes the spare and
+     * leaves the index exactly as it was, still pending. Once the alias is flipped the rebuild only
+     * completes: the previous index — holding its block, which dies with it — is deleted after the
+     * {@code alias_flipped} step is recorded, so a failure from then on is finished by the next boot
+     * instead of retried.
+     *
+     * @param index the aliased index.
+     * @param record its pending record.
+     * @return the record after the rebuild: up to date, with the previous index deleted.
+     * @throws IOException if the shipped template cannot be read.
+     */
+    private IndexRecord rebuild(AliasedIndex index, IndexRecord record) throws IOException {
+        String name = record.index();
+        String step = record.step();
+        log.info(
+                "Rebuilding [{}] from schema version {} to {}{}.",
+                name,
+                record.installed(),
+                record.shipped(),
+                step == null ? "" : ", resuming after step [" + step + "]");
+
+        // A flip a previous boot recorded: the data is already behind the alias and only the
+        // previous index is left to delete. If the record is still pending afterwards, an even
+        // newer template shipped in between, and a fresh rebuild follows.
+        if (AliasedIndex.STEP_ALIAS_FLIPPED.equals(step)) {
+            record = this.write(this.finishRebuild(index, record));
+            if (!record.isPending()) {
+                return record;
+            }
+            step = null;
+        }
+
+        String live = index.getLivePhysicalName();
+        String spare = index.spareName(live);
+
+        // The spare of an interrupted rebuild is reused along with everything already copied into
+        // it; one at another version is replaced, and the copy reruns.
+        boolean copied = AliasedIndex.STEP_SPARE_COPIED.equals(step);
+        if (!index.prepareSpare(spare, record.shipped())) {
+            copied = false;
+            this.write(this.pending(record, AliasedIndex.STEP_SPARE_CREATED));
+        }
+
+        // Ids of the documents the shipped mappings reject; they stay behind in the old index.
+        Set<String> rejected = new LinkedHashSet<>();
+        if (!copied) {
+            // The first copy, with writes still flowing to the live index.
+            try {
+                index.copyDocuments(live, spare, rejected);
+            } catch (Exception e) {
+                this.discardSpare(index, spare, e);
+                throw e;
+            }
+            this.write(this.pending(record, AliasedIndex.STEP_SPARE_COPIED));
+        }
+
+        try {
+            index.setWriteBlock(live, true);
+            index.copyDocuments(live, spare, rejected);
+            long liveCount = index.countDocuments(live);
+            long spareCount = index.countDocuments(spare);
+            if (spareCount < liveCount - rejected.size()) {
+                throw new IllegalStateException(
+                        "["
+                                + spare
+                                + "] holds "
+                                + spareCount
+                                + " documents after the copy; at least "
+                                + (liveCount - rejected.size())
+                                + " were expected from the "
+                                + liveCount
+                                + " of ["
+                                + live
+                                + "] minus the "
+                                + rejected.size()
+                                + " rejected");
+            }
+            index.restoreVisibility(spare);
+            index.flipAlias(live, spare);
+        } catch (Exception e) {
+            try {
+                index.setWriteBlock(live, false);
+            } catch (Exception unblock) {
+                log.error(
+                        "Writes to [{}] could not be unblocked after the failed rebuild of [{}]: {}. Unblock them by hand (index.blocks.write) or restart the node, which retries the rebuild.",
+                        live,
+                        name,
+                        unblock.getMessage());
+                e.addSuppressed(unblock);
+            }
+            this.discardSpare(index, spare, e);
+            throw e;
+        }
+
+        if (!rejected.isEmpty()) {
+            log.warn(
+                    "{} documents of [{}] were rejected by the shipped mappings and stay behind in [{}] until it is deleted: {}",
+                    rejected.size(),
+                    name,
+                    live,
+                    rejected);
+        }
+        this.write(this.pending(record, AliasedIndex.STEP_ALIAS_FLIPPED));
+        index.deleteIndexIfExists(live);
+        return this.write(
+                IndexRecord.of(name, record.shipped(), record.shipped(), record.compat(), null));
+    }
+
+    /**
+     * Completes the rebuild of an index that is already at the shipped version but whose record
+     * still carries a rebuild step: the alias flip happened — on a boot that then went down, or
+     * right before a record write that failed — and only the cleanup is left.
+     *
+     * @param record a record that is not pending.
+     * @return the record after the cleanup, or the record as it was when there is nothing to do or
+     *     the cleanup failed, which the next boot retries.
+     */
+    private IndexRecord completeRebuild(IndexRecord record) {
+        if (!AliasedIndex.isRebuildStep(record.step())) {
+            return record;
+        }
+        if (!(this.indices.get(record.index()) instanceof AliasedIndex aliased)) {
+            log.error(
+                    "No managed aliased index named [{}]; its record is left as it is.", record.index());
+            return record;
+        }
+        try {
+            return this.write(this.finishRebuild(aliased, record));
+        } catch (RecordWriteException e) {
+            throw new IllegalStateException(e.getMessage(), e.getCause());
+        } catch (Exception e) {
+            log.error(
+                    "The rebuild of [{}] could not be completed: {}. The next boot retries the deletion of the retired index.",
+                    record.index(),
+                    e.getMessage(),
+                    e);
+            return record;
+        }
+    }
+
+    /**
+     * Deletes whatever occupies the slot the alias does not point at, and removes the write block an
+     * interrupted rebuild may have left behind.
+     *
+     * @param index the aliased index.
+     * @param record its record.
+     * @return the record after the cleanup, classified from the live index, not yet written.
+     */
+    private IndexRecord finishRebuild(AliasedIndex index, IndexRecord record) {
+        String live = index.getLivePhysicalName();
+        String retired = index.spareName(live);
+        index.deleteIndexIfExists(retired);
+        index.setWriteBlock(live, false);
+        log.info(
+                "Rebuild of [{}] completed: it lives in [{}] and the retired slot is clear.",
+                record.index(),
+                live);
+        return IndexRecord.of(
+                record.index(),
+                index.getInstalledSchemaVersion(),
+                record.shipped(),
+                record.compat(),
+                null);
+    }
+
+    /**
+     * Deletes the spare of a failed rebuild, so the next attempt starts from a clean slot. Its own
+     * failure does not mask the rebuild's: the next rebuild deletes a stale spare anyway.
+     *
+     * @param index the aliased index.
+     * @param spare the name of the spare index.
+     * @param cause the failure that ended the rebuild.
+     */
+    private void discardSpare(AliasedIndex index, String spare, Exception cause) {
+        try {
+            index.deleteIndexIfExists(spare);
+        } catch (Exception e) {
+            log.warn(
+                    "The spare [{}] of the failed rebuild could not be deleted: {}. The next rebuild replaces it.",
+                    spare,
+                    e.getMessage());
+            cause.addSuppressed(e);
+        }
     }
 
     private IndexRecord pending(IndexRecord record, String step) {

@@ -60,7 +60,7 @@ The result is stored in `.wazuh-setup-status`, one document per managed index, w
 }
 ```
 
-`step` is the last step an upgrade in progress completed; it is absent when no upgrade is in progress. Detection keeps the step of an index that is still pending, so an upgrade interrupted by a restart resumes where it stopped, and drops it once the index is up to date. Each index that is not up to date is also reported in the log, with its installed and shipped versions and its status.
+`step` is the last step an upgrade in progress completed; it is absent when no upgrade is in progress. Detection keeps the step of an index that is still pending, so an upgrade interrupted by a restart resumes where it stopped, and drops it once the index is up to date — except a rebuild step: an index reaches the shipped version the moment its alias is flipped, while the previous index may still be owed its deletion, so the step survives until that cleanup completes (see [Schema upgrades](#schema-upgrades)). Each index that is not up to date is also reported in the log, with its installed and shipped versions and its status.
 
 The marker is set to `ready` only when every record is `up_to_date`; while any index is pending it stays `running`. The ISM configuration index (`.opendistro-ism-config`) has no record: the ISM plugin versions that mapping itself. The `.wazuh-setup-status` index is the one exception to "a stored template only applies to indices created afterwards": it holds the records of the running version, so the plugin pushes the shipped mappings to it on every boot before writing them.
 
@@ -78,7 +78,19 @@ The first two steps are recorded in the index's record as `mappings_updated` and
 
 A data stream in `rebuild_required` is rolled over once instead. The new write index is created from the stored template, so it carries the shipped mappings, settings and versions, and ISM attaches the stream's policy to it as it does to every backing index a rollover creates. The previous backing indices keep their definition until the policy deletes them: a data stream is never reindexed. ISM finds the previous write index already rolled over and moves it towards deletion on the policy's usual schedule, as after a rollover it performed itself (see [Retention](./retention.md)).
 
-Any other index in `rebuild_required` (a state, content or internal index) stays pending and is reported in the log; the marker stays `running`. Rebuilding those indices is not automated by this version.
+A stateful index in `rebuild_required` is rebuilt blue/green behind its write alias (see [Alias-backed indices](#alias-backed-indices)), one index at a time, so the cluster never pays the disk and shards of more than one extra copy:
+
+1. The spare slot (`<name>-b` when the alias points at `<name>-a`, and the other way around) is created from the stored template, so it carries the shipped mappings, settings and versions. It is created hidden, so the copy in progress does not show up in wildcard searches (`wazuh-states-*`) next to the live index. A spare left by an interrupted rebuild is reused when it already carries the shipped version, along with everything already copied into it, and replaced when it does not.
+2. The documents are copied into the spare with the reindex API, with writes still flowing to the live index. Each document keeps its version, so a later pass over the same pair copies only what changed in between. A document the shipped mappings reject — a type conflict on a field the schema changed — is counted, logged with its id, and left behind in the old index without failing the rebuild; only when every document is rejected does the rebuild fail.
+3. Writes to the index are blocked and a second, incremental copy picks up the documents written during the first one. This is the only window in which the Wazuh server cannot write to the index: it covers the catch-up copy and the alias flip, not the whole rebuild, and the block is always removed, also when the rebuild fails. Reads are unaffected throughout.
+4. The copy is verified — the spare must hold at least the documents of the live index minus the rejected ones — and the spare's visibility is restored. Then the alias is flipped in one atomic request: at no point does it lack a write index or have two.
+5. The previous index is deleted, and the record ends `up_to_date`.
+
+The steps are recorded in the index's record as `spare_created`, `spare_copied` and `alias_flipped`, so an interrupted rebuild resumes on the next boot: before the flip by copying again into the kept spare, after it by deleting the previous index, which is all that is left. A rebuild that fails before the flip deletes the spare and leaves the live index exactly as it was, writes unblocked and the status still `rebuild_required`; the next boot retries it from the start.
+
+While a rebuild runs the cluster holds two copies of the index (each with its replicas), until the previous index is deleted, so it temporarily needs that much free disk. One anomaly is possible: a document deleted from the live index while the first, unblocked copy runs is not deleted from the spare, so it can come back after the flip, until the module that owns it synchronizes its state again.
+
+The content indices are not rebuilt by the Setup plugin: their data belongs to the Content Manager, which rebuilds them from CTI into the spare slot and swaps the alias itself. Any other index in `rebuild_required` (an internal index without an alias) stays pending and is reported in the log; the marker stays `running`.
 
 A step that fails for another reason, such as a timeout, is logged with the index name. Its record keeps the last step completed, the upgrade of the other indices goes on, and the failed one is retried on the next boot.
 

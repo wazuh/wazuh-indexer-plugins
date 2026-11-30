@@ -329,11 +329,20 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
         assertNull(result.step());
     }
 
-    /** A state index that must be rebuilt is left pending: the rebuild is not automated here. */
-    public void testStateIndexThatMustBeRebuiltStaysPending() throws Exception {
-        IndexRecord record = record(STATE, 50100, null);
+    /**
+     * A content index that must be rebuilt is left pending: its data belongs to the Content Manager,
+     * which rebuilds it from CTI itself. The rebuild of a state index is covered by {@link
+     * SchemaRebuildTests}.
+     */
+    public void testContentIndexThatMustBeRebuiltStaysPending() throws Exception {
+        String alias = "wazuh-threatintel-rules";
+        this.cluster(Metadata.builder().put(index(alias, 50100), false));
+        ContentIndex index = new ContentIndex(alias, TEMPLATE);
+        index.setClient(this.client);
+        index.setClusterService(this.clusterService);
+        IndexRecord record = record(alias, 50100, null);
 
-        IndexRecord result = this.upgradeOne(this.state(50100), record);
+        IndexRecord result = this.upgradeOne(index, record);
 
         assertSame(record, result);
         verifyNoInteractions(this.indicesAdminClient);

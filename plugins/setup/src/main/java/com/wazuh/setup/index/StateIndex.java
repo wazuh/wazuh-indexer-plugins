@@ -19,10 +19,6 @@ package com.wazuh.setup.index;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
-import org.opensearch.action.admin.indices.refresh.RefreshRequest;
-import org.opensearch.action.search.SearchRequest;
-import org.opensearch.action.search.SearchResponse;
-import org.opensearch.search.builder.SearchSourceBuilder;
 
 import com.wazuh.setup.settings.PluginSettings;
 
@@ -60,10 +56,21 @@ public class StateIndex extends AliasedIndex {
      * @param alias the public alias name, which is also the name of the concrete index.
      * @throws ConcreteIndexAtAliasName if the concrete index holds documents.
      */
+    /**
+     * The documents of a state index exist nowhere else, so the plugin itself copies them into the
+     * spare slot when a breaking schema change requires a rebuild.
+     *
+     * @return true.
+     */
+    @Override
+    public boolean isRebuiltBySetup() {
+        return true;
+    }
+
     @Override
     protected void onConcreteIndexAtAliasName(String alias) {
         long timeout = PluginSettings.getTimeout(this.clusterService.getSettings());
-        long documents = this.count(alias, timeout);
+        long documents = this.countDocuments(alias);
         if (documents > 0) {
             throw new ConcreteIndexAtAliasName(
                     "["
@@ -79,23 +86,5 @@ public class StateIndex extends AliasedIndex {
                         + "Deleting it so the alias can be created.",
                 alias);
         this.client.admin().indices().delete(new DeleteIndexRequest(alias)).actionGet(timeout);
-    }
-
-    /**
-     * Counts the documents of an index, after refreshing it.
-     *
-     * @param index the index.
-     * @param timeout how long to wait for each request, in milliseconds.
-     * @return the number of documents.
-     */
-    private long count(String index, long timeout) {
-        this.client.admin().indices().refresh(new RefreshRequest(index)).actionGet(timeout);
-        SearchResponse response =
-                this.client
-                        .search(
-                                new SearchRequest(index)
-                                        .source(new SearchSourceBuilder().size(0).trackTotalHits(true)))
-                        .actionGet(timeout);
-        return response.getHits().getTotalHits().value();
     }
 }

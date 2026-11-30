@@ -65,7 +65,10 @@ public class SchemaDriftDetector {
      *
      * <p>A record that already exists for an index still pending keeps its {@code step}, so an
      * upgrade interrupted on a previous boot resumes where it stopped instead of restarting a step
-     * already recorded as complete. The step is cleared once the index is up to date.
+     * already recorded as complete. The step is cleared once the index is up to date, except a
+     * rebuild step: an index can reach the shipped version by an alias flip whose cleanup — the
+     * deletion of the previous index — is still owed, so the step survives until the upgrader
+     * performs it.
      *
      * @return the records written, one per versioned index.
      * @throws IllegalStateException if the template or the record of an index cannot be read or
@@ -125,7 +128,7 @@ public class SchemaDriftDetector {
                     compatVersion,
                     record.status().getValue(),
                     step == null ? "" : ", resuming after step [" + step + "]");
-        } else if (step != null) {
+        } else if (step != null && !AliasedIndex.isRebuildStep(step)) {
             record = IndexRecord.of(name, installed, shippedVersion, compatVersion, null);
         }
         if (installed > shippedVersion) {

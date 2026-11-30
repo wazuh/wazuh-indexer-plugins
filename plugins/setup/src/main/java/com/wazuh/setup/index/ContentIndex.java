@@ -57,6 +57,17 @@ public class ContentIndex extends AliasedIndex {
     }
 
     /**
+     * The catalog content belongs to the Content Manager, which rebuilds it from CTI into the spare
+     * slot and swaps the alias itself. The Setup plugin never copies a content index.
+     *
+     * @return false.
+     */
+    @Override
+    public boolean isRebuiltBySetup() {
+        return false;
+    }
+
+    /**
      * Deletes a concrete index whose name equals the public alias name.
      *
      * <p>Such an index can only come from a write that reached the alias name before anything created

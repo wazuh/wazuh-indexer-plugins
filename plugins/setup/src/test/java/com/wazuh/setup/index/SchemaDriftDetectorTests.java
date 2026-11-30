@@ -242,6 +242,31 @@ public class SchemaDriftDetectorTests extends OpenSearchTestCase {
         assertEquals(SchemaStatus.UP_TO_DATE, record.status());
     }
 
+    /**
+     * An up-to-date index keeps a rebuild step: the alias flip happened, so the index is at the
+     * shipped version, but the previous index is still owed its deletion, which the upgrader
+     * performs when it sees the step.
+     */
+    public void testUpToDateIndexKeepsARebuildStep() throws Exception {
+        this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50300), false));
+        when(this.statusIndex.getIndexRecord("wazuh-states-sca"))
+                .thenReturn(
+                        Optional.of(
+                                new IndexRecord(
+                                        "wazuh-states-sca",
+                                        50100,
+                                        50300,
+                                        50200,
+                                        SchemaStatus.REBUILD_REQUIRED,
+                                        AliasedIndex.STEP_ALIAS_FLIPPED,
+                                        Instant.now())));
+
+        IndexRecord record = this.detectOne(this.managed("wazuh-states-sca"));
+
+        assertEquals(AliasedIndex.STEP_ALIAS_FLIPPED, record.step());
+        assertEquals(SchemaStatus.UP_TO_DATE, record.status());
+    }
+
     /** Indices that do not take part in the versioning get no record. */
     public void testUnversionedIndexIsSkipped() throws Exception {
         this.cluster(Metadata.builder());
