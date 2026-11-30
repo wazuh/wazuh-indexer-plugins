@@ -176,6 +176,22 @@ public record IndexRecord(
     }
 
     /**
+     * Returns whether this record says the index must be rebuilt to reach a shipped version, and
+     * still applies: the index is at the version it names and the shipped template is the one it was
+     * written against. A rebuild recorded by the upgrader on a mapping conflict outlives the
+     * version-based classification this way.
+     *
+     * @param installed schema version the index carries now.
+     * @param shipped schema version of the template shipped now.
+     * @return true when the record is {@link SchemaStatus#REBUILD_REQUIRED} for these versions.
+     */
+    public boolean needsRebuildOf(long installed, long shipped) {
+        return this.status == SchemaStatus.REBUILD_REQUIRED
+                && this.installed == installed
+                && this.shipped == shipped;
+    }
+
+    /**
      * Index name getter.
      *
      * @return name of the index, data stream or alias.

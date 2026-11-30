@@ -20,6 +20,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +28,7 @@ import java.util.Optional;
 
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.IndexTemplate;
+import com.wazuh.setup.model.SchemaStatus;
 
 /**
  * Compares the schema version every managed index carries against the versions its shipped template
@@ -40,7 +42,11 @@ import com.wazuh.setup.model.IndexTemplate;
  * are run by later steps that read these records.
  *
  * <p>Detection reads version metadata only. It never compares live mappings or settings against the
- * shipped files.
+ * shipped files. The one thing it takes from a previous record besides the step is a {@link
+ * SchemaStatus#REBUILD_REQUIRED} the upgrader wrote when the shipped mappings could not be merged
+ * into the index: the versions alone would classify that index as upgradable in place again, and
+ * the same rejection would follow on every boot. The status stands as long as the index and the
+ * shipped template are at the versions the record names; a new template is classified afresh.
  */
 public class SchemaDriftDetector {
     private static final Logger log = LogManager.getLogger(SchemaDriftDetector.class);
@@ -119,6 +125,20 @@ public class SchemaDriftDetector {
         Optional<IndexRecord> previous = this.statusIndex.getIndexRecord(name);
         String step = previous.map(IndexRecord::step).orElse(null);
         IndexRecord record = IndexRecord.of(name, installed, shippedVersion, compatVersion, step);
+        if (record.status() == SchemaStatus.UPGRADE_IN_PLACE
+                && previous.map(p -> p.needsRebuildOf(installed, shippedVersion)).orElse(false)) {
+            // The versions say in place, but a previous boot found that the shipped mappings cannot
+            // be merged into this index. Nothing changed since, so the rebuild stands.
+            record =
+                    new IndexRecord(
+                            name,
+                            installed,
+                            shippedVersion,
+                            compatVersion,
+                            SchemaStatus.REBUILD_REQUIRED,
+                            step,
+                            Instant.now());
+        }
         if (record.isPending()) {
             log.warn(
                     "Index [{}] is at schema version {}, shipped {} (compatible from {}): {}{}",

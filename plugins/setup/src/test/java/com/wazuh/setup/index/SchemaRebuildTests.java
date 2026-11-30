@@ -23,6 +23,7 @@ import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
+import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
@@ -171,8 +172,7 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
 
     private IndexRecord upgradeOne(IndexRecord record) {
         List<IndexRecord> result =
-                new SchemaUpgrader(List.of(this.stateIndex()), this.statusIndex)
-                        .upgrade(List.of(record));
+                new SchemaUpgrader(List.of(this.stateIndex()), this.statusIndex).upgrade(List.of(record));
         assertEquals(1, result.size());
         return result.get(0);
     }
@@ -269,6 +269,47 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         assertEquals(SchemaStatus.UP_TO_DATE, records.get(3).status());
         assertEquals(50300, records.get(3).installed());
         assertEquals(records.get(3).toMap(), result.toMap());
+    }
+
+    /**
+     * A mapping conflict found by an upgrade in place does not wait for another boot: the settings
+     * are applied, the rejected mappings record the index as rebuild required, and the rebuild
+     * follows at once, ending up to date.
+     */
+    public void testMappingConflictIsRebuiltInTheSameBoot() throws Exception {
+        this.cluster(slot(SLOT_A, 50200, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+        ActionFuture<AcknowledgedResponse> rejected = mock(ActionFuture.class);
+        doThrow(
+                        new IllegalArgumentException(
+                                "mapper [name] cannot be changed from type [keyword] to [text]"))
+                .when(rejected)
+                .actionGet(anyLong());
+        doReturn(rejected).when(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
+
+        IndexRecord result = this.upgradeOne(record(50200, null));
+
+        // The settings went to the alias before the mappings were tried once.
+        List<UpdateSettingsRequest> settings = this.settingsSent();
+        assertArrayEquals(new String[] {ALIAS}, settings.get(0).indices());
+        verify(this.indicesAdminClient, times(1)).putMapping(any(PutMappingRequest.class));
+
+        // Then the rebuild: spare created, copied, flipped, old slot deleted.
+        verify(this.indicesAdminClient).create(any(CreateIndexRequest.class));
+        assertEquals(2, this.reindexRequests.size());
+        verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+
+        List<IndexRecord> records = this.written();
+        assertEquals(Index.STEP_SETTINGS_UPDATED, records.get(0).step());
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, records.get(1).status());
+        assertNull(records.get(1).step());
+        assertEquals(AliasedIndex.STEP_SPARE_CREATED, records.get(2).step());
+        assertEquals(AliasedIndex.STEP_SPARE_COPIED, records.get(3).step());
+        assertEquals(AliasedIndex.STEP_ALIAS_FLIPPED, records.get(4).step());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+        assertEquals(50300, result.installed());
     }
 
     /**
@@ -459,7 +500,8 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         return new BulkItemResponse.Failure(
                 SLOT_B,
                 id,
-                new IllegalArgumentException("mapper [name] cannot be changed from type [keyword] to [long]"));
+                new IllegalArgumentException(
+                        "mapper [name] cannot be changed from type [keyword] to [long]"));
     }
 
     /** Builds a reindex response, clean unless failures are given. */

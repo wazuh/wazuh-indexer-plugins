@@ -142,8 +142,8 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
 
     /**
      * A document the destination mappings reject terminates the reindex naming the document, and a
-     * next pass that excludes its id finishes clean, skipping what the first pass already copied:
-     * the loop the rebuild's copy runs.
+     * next pass that excludes its id finishes clean, skipping what the first pass already copied: the
+     * loop the rebuild's copy runs.
      */
     public void testRejectionNamesTheDocumentAndTheNextPassFinishes() throws IOException {
         String alias = PREFIX + "-rejected";
@@ -172,9 +172,9 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
     }
 
     /**
-     * The write block stops writes through the alias while reads go on, and one aliases request
-     * moves the write index atomically: the next write through the alias lands in the new index,
-     * with the old one still blocked.
+     * The write block stops writes through the alias while reads go on, and one aliases request moves
+     * the write index atomically: the next write through the alias lands in the new index, with the
+     * old one still blocked.
      */
     public void testWriteBlockAndAtomicAliasFlip() throws IOException {
         String alias = PREFIX + "-flip";
@@ -220,8 +220,8 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
     }
 
     /**
-     * A hidden spare does not show up in wildcard searches next to the live index while it is
-     * copied into, and joins them once its visibility is restored before the flip.
+     * A hidden spare does not show up in wildcard searches next to the live index while it is copied
+     * into, and joins them once its visibility is restored before the flip.
      */
     public void testHiddenSpareStaysOutOfWildcardSearches() throws IOException {
         String alias = PREFIX + "-hidden";
@@ -252,7 +252,9 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
         assertEquals(2, this.count(alias + "*"));
     }
 
-    /** Creates the two physical slots with one keyword field each, the alias on the {@code -a} one. */
+    /**
+     * Creates the two physical slots with one keyword field each, the alias on the {@code -a} one.
+     */
     private void createSlots(String alias, String liveType, String spareType) throws IOException {
         Request live = new Request("PUT", "/" + alias + "-a");
         live.setJsonEntity(
@@ -278,8 +280,8 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
 
     /**
      * Runs the reindex the rebuild's copy runs: by external version, proceeding on conflicts. A
-     * rejected document makes the response carry failures and an error status, which is part of
-     * what the tests assert, so the body is returned either way.
+     * rejected document makes the response carry failures and an error status, which is part of what
+     * the tests assert, so the body is returned either way.
      */
     private Map<String, Object> reindex(String source, String destination, String query)
             throws IOException {

@@ -81,9 +81,9 @@ public abstract class AliasedIndex extends WazuhIndex {
     public static final String STEP_SPARE_COPIED = "spare_copied";
 
     /**
-     * Rebuild step recorded once the alias points at the rebuilt index. From this step on the
-     * rebuild only completes — the previous index is deleted — and never rolls back, so the step
-     * survives the index becoming up to date, unlike every other step.
+     * Rebuild step recorded once the alias points at the rebuilt index. From this step on the rebuild
+     * only completes — the previous index is deleted — and never rolls back, so the step survives the
+     * index becoming up to date, unlike every other step.
      */
     public static final String STEP_ALIAS_FLIPPED = "alias_flipped";
 
@@ -275,8 +275,8 @@ public abstract class AliasedIndex extends WazuhIndex {
     }
 
     /**
-     * Returns the name of the slot the alias does not point at: the one a rebuild copies into, or
-     * the one holding the previous index right after a flip.
+     * Returns the name of the slot the alias does not point at: the one a rebuild copies into, or the
+     * one holding the previous index right after a flip.
      *
      * @param livePhysical the concrete index the alias points at.
      * @return the name of the other slot.
@@ -305,9 +305,9 @@ public abstract class AliasedIndex extends WazuhIndex {
     /**
      * Makes sure the spare slot holds an index at the shipped schema version, ready to be copied
      * into. A spare left by an interrupted rebuild is kept, with everything already copied into it;
-     * one left by an older package carries outdated mappings, so it is deleted and created again.
-     * The index is created from the stored template, whose patterns cover both slots, and hidden, so
-     * the copy in progress does not show up in wildcard searches next to the live index; {@link
+     * one left by an older package carries outdated mappings, so it is deleted and created again. The
+     * index is created from the stored template, whose patterns cover both slots, and hidden, so the
+     * copy in progress does not show up in wildcard searches next to the live index; {@link
      * #restoreVisibility(String)} undoes it before the flip.
      *
      * @param spare the name of the spare slot.
@@ -458,7 +458,9 @@ public abstract class AliasedIndex extends WazuhIndex {
                 .indices()
                 .updateSettings(new UpdateSettingsRequest(physical).settings(settings.build()))
                 .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
-        log.info(blocked ? "Writes to [{}] blocked for the final copy." : "Writes to [{}] unblocked.", physical);
+        log.info(
+                blocked ? "Writes to [{}] blocked for the final copy." : "Writes to [{}] unblocked.",
+                physical);
     }
 
     /**

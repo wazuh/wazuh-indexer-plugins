@@ -36,13 +36,15 @@ import com.wazuh.setup.model.SchemaStatus;
  * Brings the indices that {@link SchemaDriftDetector} reported as pending to the shipped schema
  * version, as far as it can be done without copying data.
  *
- * <p>An index that can be upgraded in place receives, in this order, the shipped mappings (without
- * their {@code _meta}), the shipped dynamic settings, and finally the shipped schema versions in
- * its {@code _meta}. The mappings go first because they are the only step OpenSearch can reject: a
- * field whose type changed is a conflict the versioning missed, and the index is then recorded as
- * {@link SchemaStatus#REBUILD_REQUIRED} with nothing else changed. The versions go last because
- * they are what the detection reads, so an upgrade interrupted before them is still pending on the
- * next boot and resumes after the step it recorded.
+ * <p>An index that can be upgraded in place receives, in this order, the shipped dynamic settings,
+ * the shipped mappings (without their {@code _meta}), and finally the shipped schema versions in
+ * its {@code _meta}. The settings go first because a mapping update can depend on them, a raised
+ * field limit for instance, and they are compatible by definition, so nothing harmful is left
+ * behind when the mappings are then rejected. The mappings are the only step OpenSearch can reject:
+ * a field whose type changed is a conflict the versioning missed, and the index is then recorded as
+ * {@link SchemaStatus#REBUILD_REQUIRED} and rebuilt in the same boot, as below. The versions go
+ * last because they are what the detection reads, so an upgrade interrupted before them is still
+ * pending on the next boot and resumes after the step it recorded.
  *
  * <p>A data stream that must be rebuilt is rolled over instead: its new write index is created from
  * the stored template, and the previous backing indices keep their definition until retention
@@ -139,19 +141,15 @@ public class SchemaUpgrader {
         String name = record.index();
         try {
             return switch (record.status()) {
-                case UPGRADE_IN_PLACE -> this.upgradeInPlace(index, record);
-                case REBUILD_REQUIRED -> {
-                    if (index instanceof StreamIndex stream) {
-                        yield this.rollover(stream, record);
-                    }
-                    if (index instanceof AliasedIndex aliased && aliased.isRebuiltBySetup()) {
-                        yield this.rebuild(aliased, record);
-                    }
-                    log.warn(
-                            "Index [{}] must be rebuilt from the shipped template, which is not automated for it. It stays pending.",
-                            name);
-                    yield record;
+                case UPGRADE_IN_PLACE -> {
+                    IndexRecord result = this.upgradeInPlace(index, record);
+                    // A conflict the versioning missed: what a rebuild is for, without waiting for
+                    // another boot.
+                    yield result.status() == SchemaStatus.REBUILD_REQUIRED
+                            ? this.rebuildRequired(index, result)
+                            : result;
                 }
+                case REBUILD_REQUIRED -> this.rebuildRequired(index, record);
                 default -> record;
             };
         } catch (RecordWriteException e) {
@@ -167,7 +165,30 @@ public class SchemaUpgrader {
     }
 
     /**
-     * Applies the shipped mappings, settings and versions to the live index, resuming after the step
+     * Rebuilds an index that must be rebuilt, the way its family allows: a data stream is rolled
+     * over, a state index is rebuilt behind its alias, anything else stays pending.
+     *
+     * @param index the index.
+     * @param record its record, with status {@link SchemaStatus#REBUILD_REQUIRED}.
+     * @return the record after the rebuild, or the record as it was when the rebuild is not automated
+     *     for the index.
+     * @throws IOException if the shipped template cannot be read.
+     */
+    private IndexRecord rebuildRequired(Index index, IndexRecord record) throws IOException {
+        if (index instanceof StreamIndex stream) {
+            return this.rollover(stream, record);
+        }
+        if (index instanceof AliasedIndex aliased && aliased.isRebuiltBySetup()) {
+            return this.rebuild(aliased, record);
+        }
+        log.warn(
+                "Index [{}] must be rebuilt from the shipped template, which is not automated for it. It stays pending.",
+                record.index());
+        return record;
+    }
+
+    /**
+     * Applies the shipped settings, mappings and versions to the live index, resuming after the step
      * the record carries.
      *
      * @param index the index.
@@ -185,7 +206,13 @@ public class SchemaUpgrader {
                 record.shipped(),
                 step == null ? "" : ", resuming after step [" + step + "]");
 
-        if (!Index.STEP_MAPPINGS_UPDATED.equals(step) && !Index.STEP_SETTINGS_UPDATED.equals(step)) {
+        if (!Index.STEP_SETTINGS_UPDATED.equals(step) && !Index.STEP_MAPPINGS_UPDATED.equals(step)) {
+            index.applyShippedSettings();
+            step = Index.STEP_SETTINGS_UPDATED;
+            this.write(this.pending(record, step));
+        }
+
+        if (!Index.STEP_MAPPINGS_UPDATED.equals(step)) {
             try {
                 index.applyShippedMappings();
             } catch (IllegalArgumentException | MapperException e) {
@@ -204,12 +231,6 @@ public class SchemaUpgrader {
                                 Instant.now()));
             }
             step = Index.STEP_MAPPINGS_UPDATED;
-            this.write(this.pending(record, step));
-        }
-
-        if (!Index.STEP_SETTINGS_UPDATED.equals(step)) {
-            index.applyShippedSettings();
-            step = Index.STEP_SETTINGS_UPDATED;
             this.write(this.pending(record, step));
         }
 
@@ -243,8 +264,8 @@ public class SchemaUpgrader {
     }
 
     /**
-     * Rebuilds an alias-backed index into its spare slot and flips the alias, resuming after the
-     * step the record carries.
+     * Rebuilds an alias-backed index into its spare slot and flips the alias, resuming after the step
+     * the record carries.
      *
      * <p>The write block on the live index covers only the final catch-up copy, the count
      * verification and the flip; any failure under it unblocks the writes, deletes the spare and
@@ -356,9 +377,9 @@ public class SchemaUpgrader {
     }
 
     /**
-     * Completes the rebuild of an index that is already at the shipped version but whose record
-     * still carries a rebuild step: the alias flip happened — on a boot that then went down, or
-     * right before a record write that failed — and only the cleanup is left.
+     * Completes the rebuild of an index that is already at the shipped version but whose record still
+     * carries a rebuild step: the alias flip happened — on a boot that then went down, or right
+     * before a record write that failed — and only the cleanup is left.
      *
      * @param record a record that is not pending.
      * @return the record after the cleanup, or the record as it was when there is nothing to do or
@@ -405,11 +426,7 @@ public class SchemaUpgrader {
                 record.index(),
                 live);
         return IndexRecord.of(
-                record.index(),
-                index.getInstalledSchemaVersion(),
-                record.shipped(),
-                record.compat(),
-                null);
+                record.index(), index.getInstalledSchemaVersion(), record.shipped(), record.compat(), null);
     }
 
     /**
