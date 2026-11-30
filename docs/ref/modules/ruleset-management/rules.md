@@ -262,7 +262,7 @@ Values match **whatever their case**, as in Sigma. This applies to plain equalit
 | `process.command_line\|re: "-Encoded"` | `-Encoded` only: a regular expression keeps the case |
 | `process.command_line\|re\|i: "-encoded"` | `-encoded`, `-Encoded`, `-ENCODED` |
 
-Detectors and log test match the same way. A detector created before this behaviour applies it the next time the detector is updated, for example when its rules change. A custom rule that uses `re` and was saved before must be saved again so that `re` keeps matching with its case.
+Detectors and log test match the same way. After an upgrade, no action is needed: the indexer compiles the custom rules again and moves the custom detectors to the new matching when it starts, and the Standard rules and detectors come up to date with the Standard content.
 
 #### `contains`
 
