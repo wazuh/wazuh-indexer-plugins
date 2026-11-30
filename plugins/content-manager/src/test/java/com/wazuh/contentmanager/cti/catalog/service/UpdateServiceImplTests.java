@@ -89,7 +89,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
     private static final String CONSUMER = "test_consumer";
     private static final String CONSUMER_TYPE = "cti:catalog:consumer:ruleset";
     private static final String CONSUMER_URI =
-            "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/rules_dev/consumers/test_consumer";
+            "https://api.cloud.wazuh.com/api/v1/catalog/contexts/rules_dev/consumers/test_consumer";
 
     @Before
     @Override

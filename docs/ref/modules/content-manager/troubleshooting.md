@@ -268,21 +268,21 @@ Example output:
         "_id": "cti:catalog:consumer:ruleset",
         "_source": {
           "name": "public-ruleset-5",
-          "context": "beta-2-ruleset-5",
+          "context": "t1-ruleset-5",
           "type": "cti:catalog:consumer:ruleset",
-          "resource": "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/beta-2-ruleset-5/consumers/public-ruleset-5",
+          "resource": "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5",
           "is_public": true,
           "status": "ready",
-          "local_offset": 3932,
-          "remote_offset": 3932,
+          "local_offset": 2238,
+          "remote_offset": 2238,
           "pending_sync_phases": [],
-          "updated_at": "2026-10-21T12:26:16.581Z"
+          "updated_at": "2026-11-30T14:36:24.380Z"
         }
       },
       {
         "_id": "cti:catalog:global",
         "_source": {
-          "last_checked_at": "2026-10-21T15:30:02.114Z"
+          "last_checked_at": "2026-11-30T14:40:30.748Z"
         }
       }
     ]
