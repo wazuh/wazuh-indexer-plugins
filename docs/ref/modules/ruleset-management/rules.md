@@ -264,6 +264,28 @@ Values match **whatever their case**, as in Sigma. This applies to plain equalit
 
 Detectors and log test match the same way. After an upgrade, no action is needed: the indexer compiles the custom rules again and moves the custom detectors to the new matching when it starts, and the Standard rules and detectors come up to date with the Standard content.
 
+##### Rules written for 5.0
+
+In 5.0, values matched with their case. A rule written for 5.0 keeps working, but it can match a different set of events:
+
+| The rule has | In 5.0 | Now |
+|---|---|---|
+| A plain value, `contains`, `startswith`, `endswith`, a wildcard value or a keyword | The value in its exact case | The value in any case: every event that matched still matches, and so does the same value in another case |
+| `re` | The pattern with its case | The same: no change |
+| A value under `not`, such as `selection and not filter` with `filter: user.name: BackupAdmin` | Excludes `BackupAdmin` only, so `backupadmin` passes the filter | Excludes the value in any case, so `backupadmin` no longer passes it |
+| An aggregation, such as `count() by user.name` | Values with their case | The same: aggregations search the events directly |
+
+A rule can therefore match more events than in 5.0, and a rule that excludes values with `not` can match fewer. To keep the 5.0 behaviour of a value, add [`cased`](#cased) to it:
+
+```yaml
+detection:
+  selection:
+    process.name|startswith: powershell
+  filter:
+    user.name|cased: BackupAdmin
+  condition: selection and not filter
+```
+
 #### `contains`
 
 Matches when the field value contains the specified substring. Wildcards are inserted around the value.
