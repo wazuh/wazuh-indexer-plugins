@@ -165,7 +165,7 @@ detection:
 Each item in the list is an alternative, as if separated by a logical "OR": the rule matches when any of them is found in a searchable field of the event. How a keyword is compared:
 
 - **Against the whole value of a field.** A keyword is not looked up inside a longer value. `OperationalError` matches a field whose value is exactly `OperationalError`, but not a `message` of `psycopg2.OperationalError: connection refused`. To match part of a value, add wildcards, for example `'*OperationalError*'`.
-- **Case-sensitively**, like every string comparison (see [Modifiers](#modifiers)).
+- **Whatever its case**, like every string comparison (see [Case sensitivity](#case-sensitivity)). The `cased` modifier needs a field, so it cannot be used on keywords.
 - **Only against indexed fields.** `event.original` is stored but not indexed, so a keyword never matches it. To match the raw log line, have the decoder copy it into `message` and match that field.
 
 > [!NOTE]
@@ -243,17 +243,26 @@ field_name|modifier: value
 
 Multiple modifiers can be chained: `field|modifier1|modifier2: value`.
 
-> **Case sensitivity**: string comparison is **case-sensitive**. This applies to plain equality and
-> to `contains`, `startswith`, `endswith` and wildcard values alike: a rule matching `UNION SELECT`
-> does not match `union select` or `UNION sElect`. To catch several spellings of a keyword, list them
-> as separate values.
->
 > **Long values**: detection compares only the first 10922 characters of a `message`, `error.message` or `file.diff` value. A `contains`, `startswith` or wildcard match within them is found; an exact value, an `endswith`, or a match that extends past them is not. The event keeps the whole value, so a search on the events still finds any word of it.
 >
 > Both evaluation paths agree: a deployed detector and
 > [logtest](../content-manager/rule-testing.md) compile a rule with the same backend and match it
 > with the same percolator, so a logtest result predicts what the detector will do rather than
 > approximating it.
+
+#### Case sensitivity
+
+Values match **whatever their case**, as in Sigma. This applies to plain equality and to `contains`, `startswith`, `endswith`, wildcard values and keywords alike: a rule matching `-encodedcommand` also matches `-EncodedCommand` and `-ENCODEDCOMMAND`. The case of the value in the rule does not change this; only the [`cased`](#cased) modifier does.
+
+| The rule says | Matches |
+|---|---|
+| `process.command_line\|contains: "-encodedcommand"` | `-encodedcommand`, `-EncodedCommand`, `-ENCODEDCOMMAND` |
+| `process.command_line\|contains: "-EncodedCommand"` | `-encodedcommand`, `-EncodedCommand`, `-ENCODEDCOMMAND` |
+| `process.command_line\|contains\|cased: "-EncodedCommand"` | `-EncodedCommand` only |
+| `process.command_line\|re: "-Encoded"` | `-Encoded` only: a regular expression keeps the case |
+| `process.command_line\|re\|i: "-encoded"` | `-encoded`, `-Encoded`, `-ENCODED` |
+
+Detectors and log test match the same way. A detector created before this behaviour applies it the next time the detector is updated, for example when its rules change. A custom rule that uses `re` and was saved before must be saved again so that `re` keeps matching with its case.
 
 #### `contains`
 
@@ -313,17 +322,29 @@ process.command_line|windash|contains: " -enc "
 
 #### `re`
 
-Matches the field value against a regular expression.
+Matches the field value against a regular expression. As in Sigma, a regular expression is **case-sensitive**: `[A-Z]` and `Repair` mean what they say.
 
 ```yaml
 process.thread.name|re: "^Repair"
 ```
 
-Submodifiers can be chained with `re|<flag>`:
+Flags can be chained with `re|<flag>`:
 
-- `i` — case-insensitive matching.
-- `m` — multi-line mode (`^`/`$` match the start/end of each line).
-- `s` — single-line mode (`.` also matches newline characters).
+- `i` — case-insensitive matching: `process.thread.name|re|i: "^repair"` matches `Repair` and `REPAIR`.
+- `s` — accepted and changes nothing: `.` always matches newline characters too.
+- `m` — refused: `^` and `$` always anchor the pattern to the whole value.
+
+Inline groups that start with `(?`, such as the flags `(?i)`, non-capturing groups `(?:...)` and look-arounds, are refused when the rule is created, with an error that names the group. Use a plain group `(...)`, and the `i` flag instead of `(?i)`.
+
+#### `cased`
+
+Matches the value with its case. Without it, values match whatever their case (see [Case sensitivity](#case-sensitivity)). It applies to string values, with any of the modifiers above, in any order:
+
+```yaml
+process.command_line|contains|cased: "-EncodedCommand"
+```
+
+It needs a field: a rule with `cased` on a keyword is refused.
 
 #### `cidr`
 
