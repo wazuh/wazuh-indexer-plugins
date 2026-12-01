@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.exc.ValueInstantiationException;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
@@ -43,6 +44,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,8 +54,6 @@ import java.util.stream.Collectors;
 import com.wazuh.contentmanager.action.MessageStatusResponse;
 import com.wazuh.contentmanager.action.PostPromoteAction;
 import com.wazuh.contentmanager.action.PostPromoteRequest;
-import com.wazuh.contentmanager.action.ReloadEngineContentAction;
-import com.wazuh.contentmanager.action.ReloadEngineContentRequest;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
@@ -802,13 +802,14 @@ public class TransportPostPromoteAction
                                                         sapSyncAsync(
                                                                 context,
                                                                 ActionListener.wrap(
-                                                                        v3 -> afterConsolidationPhase(context, listener),
-                                                                        e -> {
-                                                                            log.warn(
-                                                                                    "SAP sync error during consolidation: {}",
-                                                                                    e.getMessage());
-                                                                            afterConsolidationPhase(context, listener);
-                                                                        })),
+                                                                        v3 -> {
+                                                                            if (context.sapRefusals.isEmpty()) {
+                                                                                this.afterConsolidationPhase(context, listener);
+                                                                            } else {
+                                                                                this.rollbackAfterSapRefusals(context, listener);
+                                                                            }
+                                                                        },
+                                                                        e -> this.rollbackAndFail(context, e, listener))),
                                                 e -> rollbackAndFail(context, e, listener))),
                         e -> rollbackAndFail(context, e, listener)));
     }
@@ -861,46 +862,43 @@ public class TransportPostPromoteAction
                         listener::onFailure));
     }
 
-    // ── SAP synchronization (best-effort) ────────────────────────────────────
+    // ── SAP synchronization ──────────────────────────────────────────────────
 
+    /**
+     * Sends the promoted rules and integrations to Security Analytics, one at a time. A resource that
+     * Security Analytics refuses for lack of permissions is recorded in {@link
+     * PromotionContext#sapRefusals} and the sync goes on with the next one, so the answer can name
+     * every refused resource; the caller rolls the promotion back when any was refused, because the
+     * user may not make that change. Other failures are only logged.
+     */
     private void sapSyncAsync(PromotionContext context, ActionListener<Void> listener) {
-        Space targetSpaceEnum = Space.fromValue(context.targetSpace);
-
         List<String> rulesToDelete = new ArrayList<>(context.rulesToDelete);
         List<String> integrationsToDelete = new ArrayList<>(context.integrationsToDelete);
 
-        sapDeleteAsync(
+        this.sapDeleteAsync(
+                context,
                 rulesToDelete,
                 0,
                 "rule",
-                targetSpaceEnum,
-                context.targetSpace,
                 ActionListener.wrap(
                         v ->
-                                sapDeleteAsync(
+                                this.sapDeleteAsync(
+                                        context,
                                         integrationsToDelete,
                                         0,
                                         "integration",
-                                        targetSpaceEnum,
-                                        context.targetSpace,
                                         ActionListener.wrap(
                                                 v2 ->
-                                                        upsertSapResourcesAsync(
+                                                        this.upsertSapResourcesAsync(
+                                                                context,
                                                                 context.integrationsToApply,
-                                                                context.oldVersions.getOrDefault(
-                                                                        Constants.KEY_INTEGRATIONS, Collections.emptyMap()),
                                                                 Constants.KEY_INTEGRATIONS,
-                                                                targetSpaceEnum,
-                                                                context.targetSpace,
                                                                 ActionListener.wrap(
                                                                         v3 ->
-                                                                                upsertSapResourcesAsync(
+                                                                                this.upsertSapResourcesAsync(
+                                                                                        context,
                                                                                         context.rulesToApply,
-                                                                                        context.oldVersions.getOrDefault(
-                                                                                                Constants.KEY_RULES, Collections.emptyMap()),
                                                                                         Constants.KEY_RULES,
-                                                                                        targetSpaceEnum,
-                                                                                        context.targetSpace,
                                                                                         listener),
                                                                         listener::onFailure)),
                                                 listener::onFailure)),
@@ -908,11 +906,10 @@ public class TransportPostPromoteAction
     }
 
     private void sapDeleteAsync(
+            PromotionContext context,
             List<String> ids,
             int idx,
             String kind,
-            Space targetSpaceEnum,
-            String targetSpace,
             ActionListener<Void> listener) {
         if (idx >= ids.size()) {
             listener.onResponse(null);
@@ -921,17 +918,23 @@ public class TransportPostPromoteAction
         String id = ids.get(idx);
         ActionListener<ActionResponse> itemListener =
                 ActionListener.wrap(
-                        r -> sapDeleteAsync(ids, idx + 1, kind, targetSpaceEnum, targetSpace, listener),
+                        r -> this.sapDeleteAsync(context, ids, idx + 1, kind, listener),
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_DELETE_RESOURCE_FAILED,
                                     kind,
                                     id,
-                                    targetSpace,
+                                    context.targetSpace,
                                     e.getMessage());
-                            sapDeleteAsync(ids, idx + 1, kind, targetSpaceEnum, targetSpace, listener);
+                            OpenSearchSecurityException refusal =
+                                    TransportActionHelper.extractSecurityException(e);
+                            if (refusal != null) {
+                                context.sapRefusals.put(kind + " " + id, refusal);
+                            }
+                            this.sapDeleteAsync(context, ids, idx + 1, kind, listener);
                         });
 
+        Space targetSpaceEnum = Space.fromValue(context.targetSpace);
         if ("rule".equals(kind)) {
             this.securityAnalyticsService.deleteRule(id, targetSpaceEnum, itemListener);
         } else {
@@ -940,24 +943,19 @@ public class TransportPostPromoteAction
     }
 
     private void upsertSapResourcesAsync(
+            PromotionContext context,
             Map<String, Map<String, Object>> resources,
-            Map<String, Map<String, Object>> oldVersionsForType,
             String resourceType,
-            Space targetSpaceEnum,
-            String targetSpace,
             ActionListener<Void> listener) {
         List<Map.Entry<String, Map<String, Object>>> entries = new ArrayList<>(resources.entrySet());
-        upsertSapEntryAsync(
-                entries, 0, oldVersionsForType, resourceType, targetSpaceEnum, targetSpace, listener);
+        this.upsertSapEntryAsync(context, entries, 0, resourceType, listener);
     }
 
     private void upsertSapEntryAsync(
+            PromotionContext context,
             List<Map.Entry<String, Map<String, Object>>> entries,
             int idx,
-            Map<String, Map<String, Object>> oldVersionsForType,
             String resourceType,
-            Space targetSpaceEnum,
-            String targetSpace,
             ActionListener<Void> listener) {
         if (idx >= entries.size()) {
             listener.onResponse(null);
@@ -967,52 +965,40 @@ public class TransportPostPromoteAction
         Map<String, Object> doc = entry.getValue();
 
         if (!doc.containsKey(Constants.KEY_DOCUMENT)) {
-            upsertSapEntryAsync(
-                    entries,
-                    idx + 1,
-                    oldVersionsForType,
-                    resourceType,
-                    targetSpaceEnum,
-                    targetSpace,
-                    listener);
+            this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener);
             return;
         }
 
         @SuppressWarnings("unchecked")
         Map<String, Object> document = (Map<String, Object>) doc.get(Constants.KEY_DOCUMENT);
         RestRequest.Method method =
-                oldVersionsForType.get(entry.getKey()) == null
+                context.oldVersions.getOrDefault(resourceType, Collections.emptyMap()).get(entry.getKey())
+                                == null
                         ? RestRequest.Method.POST
                         : RestRequest.Method.PUT;
 
         ActionListener<ActionResponse> itemListener =
                 ActionListener.wrap(
-                        r ->
-                                upsertSapEntryAsync(
-                                        entries,
-                                        idx + 1,
-                                        oldVersionsForType,
-                                        resourceType,
-                                        targetSpaceEnum,
-                                        targetSpace,
-                                        listener),
+                        r -> this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener),
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_SYNC_RESOURCE_FAILED,
                                     resourceType,
                                     entry.getKey(),
-                                    targetSpace,
+                                    context.targetSpace,
                                     e.getMessage());
-                            upsertSapEntryAsync(
-                                    entries,
-                                    idx + 1,
-                                    oldVersionsForType,
-                                    resourceType,
-                                    targetSpaceEnum,
-                                    targetSpace,
-                                    listener);
+                            OpenSearchSecurityException refusal =
+                                    TransportActionHelper.extractSecurityException(e);
+                            if (refusal != null) {
+                                context.sapRefusals.put(
+                                        (Constants.KEY_INTEGRATIONS.equals(resourceType) ? "integration " : "rule ")
+                                                + entry.getKey(),
+                                        refusal);
+                            }
+                            this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener);
                         });
 
+        Space targetSpaceEnum = Space.fromValue(context.targetSpace);
         if (Constants.KEY_INTEGRATIONS.equals(resourceType)) {
             this.securityAnalyticsService.upsertIntegration(
                     MAPPER.valueToTree(document), targetSpaceEnum, method, itemListener);
@@ -1035,27 +1021,41 @@ public class TransportPostPromoteAction
                             // now-consolidated content into its own Engine, keyed off the target space's
                             // freshly recomputed hash. Reuses the same node-local, hash-gated loader as the
                             // STANDARD path; nodes that are down converge later via the cluster-state listener.
-                            broadcastEngineReload();
+                            TransportActionHelper.broadcastEngineReload(this.client);
                             listener.onResponse(
                                     new MessageStatusResponse(Constants.S_200_PROMOTION_COMPLETED, RestStatus.OK));
                         },
                         e -> respondWithError(listener, e)));
     }
 
-    /**
-     * Fires the cluster-wide Engine reload broadcast (fire-and-forget). Each node reloads any tracked
-     * space whose hash changed; failures are logged and never affect the promote response.
-     */
-    private void broadcastEngineReload() {
-        this.client.execute(
-                ReloadEngineContentAction.INSTANCE,
-                new ReloadEngineContentRequest(),
-                ActionListener.wrap(
-                        r -> log.debug(Constants.D_LOG_ENGINE_RELOAD_BROADCAST_SENT),
-                        e -> log.warn(Constants.W_LOG_ENGINE_RELOAD_BROADCAST_FAILED, e.getMessage())));
-    }
-
     // ── Rollback ─────────────────────────────────────────────────────────────
+
+    /**
+     * Rolls back a promotion that Security Analytics refused for lack of permissions, and answers
+     * with the refusal's status, naming every refused resource. Otherwise the target space would hold
+     * changes Security Analytics never got, and detectors would keep the old rules while the
+     * promotion was reported as done. Neither the hash update nor the Engine reload runs.
+     */
+    private void rollbackAfterSapRefusals(
+            PromotionContext context, ActionListener<MessageStatusResponse> listener) {
+        OpenSearchSecurityException first = context.sapRefusals.values().iterator().next();
+        String message =
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        String.join(", ", context.sapRefusals.keySet()),
+                        first.getMessage());
+        RestStatus status = first.status();
+        log.error(Constants.E_LOG_CONSOLIDATION_FAILED, message);
+        this.rollbackChangesAsync(
+                context,
+                ActionListener.wrap(
+                        v -> listener.onResponse(new MessageStatusResponse(message, status)),
+                        rollbackError -> {
+                            log.error("Rollback also failed: {}", rollbackError.getMessage());
+                            listener.onResponse(new MessageStatusResponse(message, status));
+                        }));
+    }
 
     private void rollbackAndFail(
             PromotionContext context, Exception cause, ActionListener<MessageStatusResponse> listener) {
@@ -1633,6 +1633,12 @@ public class TransportPostPromoteAction
         final Map<String, Map<String, Map<String, Object>>> oldVersions = new HashMap<>();
         final Map<String, Map<String, Map<String, Object>>> deleteSnapshots = new HashMap<>();
         final List<RollbackStep> rollbackSteps = new ArrayList<>();
+
+        /**
+         * Resources Security Analytics refused for lack of permissions, as "rule <id>" or "integration
+         * <id>", in order.
+         */
+        final Map<String, OpenSearchSecurityException> sapRefusals = new LinkedHashMap<>();
 
         PromotionContext(
                 JsonNode enginePayload,

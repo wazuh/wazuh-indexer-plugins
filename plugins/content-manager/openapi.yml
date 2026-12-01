@@ -1355,6 +1355,12 @@ paths:
         If the rollback itself encounters errors on individual steps, those steps are logged
         and skipped so that remaining steps can still proceed.
 
+        The same rollback runs when SAP refuses a promoted rule or integration because the user
+        lacks one of the SAP actions the promotion runs (granted by
+        `plugin:content_manager/promote/post`). Every rule and integration is still sent, and the
+        endpoint answers `403` with a message naming each refused resource. Neither the space hash
+        nor the Engine is updated. Any other SAP failure is logged and the promotion completes.
+
         A space can be promoted regardless of its policy's `enabled` value — promoting a space
         whose policy has `enabled: false` is expected behavior, not an error condition.
       operationId: promote

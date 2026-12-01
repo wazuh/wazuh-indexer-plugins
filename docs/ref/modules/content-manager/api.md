@@ -2239,6 +2239,15 @@ If any Content Manager index mutation fails during the consolidation phase, the 
 
 Individual rollback or reconciliation step failures are logged but do not prevent remaining steps from executing. On rollback, the endpoint returns a `500` status.
 
+The same rollback runs when Ruleset Management refuses a promoted rule or integration because the user lacks one of the Ruleset Management actions the promotion runs (granted by `plugin:content_manager/promote/post`). Every rule and integration is still sent, and the endpoint answers `403` with a message naming each refused resource. Neither the space hash nor the Engine is updated. Any other Ruleset Management failure is logged and the promotion completes.
+
+```json
+{
+  "message": "The promotion was rolled back: Security Analytics refused integration 5f2eed2f-b509-4900-b102-6264130b9025, rule 83ecd5b0-2045-4b5f-a93a-b6d3aed221cd. Reason: no permissions for [cluster:admin/wazuh/securityanalytics/logtype/write] and User [name=promoter, backend_roles=[], requestedTenant=null]",
+  "status": 403
+}
+```
+
 #### Request
 
 - Method: `POST`
@@ -2300,6 +2309,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 
 - **200** — promotion successful.
 - **400** — invalid request body, missing `space` field, a policy `id` that is not the space policy's `document.id`, or Engine validation failure.
+- **403** — the user lacks a permission the promotion needs. When the refusal comes from Ruleset Management, the promotion is rolled back (see [Rollback on failure](#rollback-on-failure)).
 - **409** — a promoted resource already exists in the target space (use an `update` operation instead).
 - **500** — Engine communication error or internal error.
 

@@ -106,6 +106,8 @@ public class Constants {
     public static final String E_400_PROMOTION_EMPTIES_DETECTORS =
             "This promotion would leave %d detectors without enabled rules: %s. "
                     + "Disable or delete them, or keep one of their rules enabled.";
+    public static final String E_PROMOTION_SAP_REFUSED =
+            "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
 
     public static final String E_400_NO_OFFLINE_SNAPSHOTS =
             "No snapshot file to load in [%s] on node [%s]. Place the new snapshot files in that"
@@ -157,7 +159,6 @@ public class Constants {
     public static final String I_LOG_SUCCESS = "{} {} successfully (id={})";
     public static final String D_LOG_OPERATION = "{} {} (id={})";
     public static final String E_LOG_ENGINE_IS_NULL = "Engine instance unavailable.";
-    public static final String E_LOG_INDEX_NOT_FOUND = "Index [{}] not found.";
     public static final String E_LOG_SAP_SYNC_FAILED = "Failed to sync {} in Security Analytics: {}";
     public static final String E_LOG_OPERATION_FAILED = "Error {} {}: {}";
     public static final String E_LOG_FAILED_TO =
