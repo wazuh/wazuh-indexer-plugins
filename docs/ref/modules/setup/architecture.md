@@ -20,8 +20,8 @@ The marker transitions once per boot:
 
 | Value     | Meaning                                                                                                                                                                          |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `running` | Index initialization is in progress (set at the start of index initialization, overwriting any marker left over from a previous boot), or at least one index still needs a schema upgrade (see [Schema versions](#schema-versions)). |
-| `ready`   | All index templates, indices and data streams have been created successfully, and every index is at the shipped schema version.                                                  |
+| `running` | Index initialization is in progress (set at the start of index initialization, overwriting any marker left over from a previous boot), or at least one index the Content Manager uses still needs a schema upgrade (see [Schema versions](#schema-versions)). The stateful indices do not hold the marker: the Content Manager does not read them. |
+| `ready`   | All index templates, indices and data streams have been created successfully, and every index the marker gates is at the shipped schema version.                                 |
 | `failed`  | Index initialization could not complete: the configuration file is invalid, or an unhandled exception was thrown while initializing one of the indices or while detecting the schema version of one of them. The log names the key, the file or the index. |
 
 Writing the marker is best-effort: a failure to persist it is logged but never interrupts node startup.
@@ -62,7 +62,7 @@ The result is stored in `.wazuh-setup-status`, one document per managed index, w
 
 `step` is the last step an upgrade in progress completed; it is absent when no upgrade is in progress. Detection keeps the step of an index that is still pending, so an upgrade interrupted by a restart resumes where it stopped, and drops it once the index is up to date — except a rebuild step: an index reaches the shipped version the moment its alias is flipped, while the previous index may still be owed its deletion, so the step survives until that cleanup completes (see [Schema upgrades](#schema-upgrades)). Each index that is not up to date is also reported in the log, with its installed and shipped versions and its status.
 
-The marker is set to `ready` only when every record is `up_to_date`; while any index is pending it stays `running`. The ISM configuration index (`.opendistro-ism-config`) has no record: the ISM plugin versions that mapping itself. The `.wazuh-setup-status` index is the one exception to "a stored template only applies to indices created afterwards": it holds the records of the running version, so the plugin pushes the shipped mappings to it on every boot before writing them.
+The marker is set to `ready` only when every record of an index that gates it is `up_to_date`; while one of those is pending it stays `running`. The stateful indices do not gate it: the Content Manager, which waits for the marker, does not read them, so a pending or failed rebuild of a state index is reported in its record and in the log, retried on the next boot, and does not hold the marker. The ISM configuration index (`.opendistro-ism-config`) has no record: the ISM plugin versions that mapping itself. The `.wazuh-setup-status` index is the one exception to "a stored template only applies to indices created afterwards": it holds the records of the running version, so the plugin pushes the shipped mappings to it on every boot before writing them.
 
 ### Schema upgrades
 
@@ -92,7 +92,7 @@ While a rebuild runs the cluster holds two copies of the index (each with its re
 
 The initialization runs on the elected cluster manager. If another node is elected while a rebuild runs, the new one runs the initialization from the records and resumes the rebuild; the node that lost the election stops at its next step, without blocking, flipping or deleting anything, and without touching the records or the marker, which the new cluster manager owns from then on. Independently of that, the index the alias points at is never deleted, whatever a rebuild believes about the slots: the alias is resolved again right before every deletion. A spare that cannot be deleted safely after a failure is kept, and the next rebuild reuses or replaces it.
 
-The content indices are not rebuilt by the Setup plugin: their data belongs to the Content Manager, which rebuilds them from CTI into the spare slot and swaps the alias itself. Any other index in `rebuild_required` (an internal index without an alias) stays pending and is reported in the log; the marker stays `running`.
+The content indices are not rebuilt by the Setup plugin: their data belongs to the Content Manager, which rebuilds them from CTI into the spare slot and swaps the alias itself. Any other index in `rebuild_required` (an internal index without an alias) stays pending and is reported in the log; the marker stays `running` for those, since the Content Manager uses them, and not for a stateful index.
 
 A step that fails for another reason, such as a timeout, is logged with the index name. Its record keeps the last step completed, the upgrade of the other indices goes on, and the failed one is retried on the next boot.
 

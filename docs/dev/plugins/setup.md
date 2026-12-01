@@ -204,7 +204,7 @@ See [Architecture](../../ref/modules/setup/architecture.md#schema-versions) for 
 
 ## Schema upgrade
 
-`SchemaUpgrader` takes the records the detection wrote and upgrades every pending index it can without copying data, writing the records as it goes. `SetupPlugin` runs it right after the detection and computes the readiness marker from the records it returns.
+`SchemaUpgrader` takes the records the detection wrote and upgrades every pending index it can without copying data, writing the records as it goes. `SetupPlugin` runs it right after the detection and computes the readiness marker from the records it returns, counting only the indices whose `gatesReadiness()` is true: `StateIndex` answers false, since the Content Manager, which waits for the marker, does not read the state indices, so a state rebuild still pending is logged and retried on the next boot without holding the marker.
 
 An `upgrade_in_place` record drives three `Index` methods, in this order, each addressed to the index's public name so OpenSearch resolves the alias of a state or content index to the concrete index behind it, whichever slot is live, and a data stream to every backing index:
 

@@ -47,6 +47,18 @@ public class StateIndex extends AliasedIndex {
     }
 
     /**
+     * A state index does not gate the readiness marker: the Content Manager, which waits for the
+     * marker, does not read the state indices and must not. A rebuild still pending or failed is
+     * reported in the index's record and in the log, and retried on the next boot.
+     *
+     * @return false.
+     */
+    @Override
+    public boolean gatesReadiness() {
+        return false;
+    }
+
+    /**
      * A concrete index named after the alias is not expected: the plugin creates the alias before any
      * writer can reach the name, and the user the Wazuh server writes with cannot create indices, so
      * no write auto-creates one. An empty one is deleted so the alias can take the name. One that

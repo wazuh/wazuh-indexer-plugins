@@ -123,6 +123,20 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
     /** Default constructor */
     public SetupPlugin() {}
 
+    /**
+     * Returns whether a pending upgrade of the named index holds the readiness marker.
+     *
+     * @param name the index name.
+     * @return what the index says ({@link Index#gatesReadiness()}); true for a name not managed.
+     */
+    boolean gatesReadiness(String name) {
+        return this.indices.stream()
+                .filter(index -> name.equals(index.getIndexName()))
+                .findFirst()
+                .map(Index::gatesReadiness)
+                .orElse(true);
+    }
+
     @Override
     public Collection<Object> createComponents(
             Client client,
@@ -312,11 +326,26 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
                                                                                         .nodes()
                                                                                         .isLocalNodeElectedClusterManager())
                                                                 .upgrade(records);
+                                                // Only the indices the plugins waiting for the marker use
+                                                // hold it; the others are reported and retried next boot.
                                                 List<String> pending =
                                                         records.stream()
                                                                 .filter(IndexRecord::isPending)
                                                                 .map(IndexRecord::index)
+                                                                .filter(SetupPlugin.this::gatesReadiness)
                                                                 .toList();
+                                                List<String> deferred =
+                                                        records.stream()
+                                                                .filter(IndexRecord::isPending)
+                                                                .map(IndexRecord::index)
+                                                                .filter(name -> !SetupPlugin.this.gatesReadiness(name))
+                                                                .toList();
+                                                if (!deferred.isEmpty()) {
+                                                    log.warn(
+                                                            "{} indices still need a schema upgrade, retried on the next boot; the readiness marker does not wait for them: {}",
+                                                            deferred.size(),
+                                                            deferred);
+                                                }
                                                 if (pending.isEmpty()) {
                                                     SetupPlugin.this.setupStatusIndex.markReady();
                                                 } else {

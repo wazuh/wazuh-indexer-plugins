@@ -258,6 +258,18 @@ public abstract class Index implements IndexInitializer {
     }
 
     /**
+     * Returns whether a pending upgrade of this index holds the readiness marker at {@code running}.
+     * The marker is what the Content Manager waits for before it touches the indices it uses, so only
+     * those gate it. An index nothing waits for still gets its record and its log line, and its
+     * upgrade is retried on the next boot like any other.
+     *
+     * @return true by default.
+     */
+    public boolean gatesReadiness() {
+        return true;
+    }
+
+    /**
      * Reads the index template this index is created from.
      *
      * @return the parsed template.
