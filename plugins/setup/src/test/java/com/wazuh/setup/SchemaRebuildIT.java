@@ -271,6 +271,31 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
         client().performRequest(spare);
     }
 
+    /**
+     * A reindex copies only the documents a search can see: a write acknowledged but not refreshed
+     * yet is missed, and copied once the source is refreshed. The rebuild refreshes the live index
+     * right after blocking writes, before the catch-up copy, for that reason.
+     */
+    public void testUnrefreshedWritesAreCopiedOnlyAfterARefresh() throws IOException {
+        String source = PREFIX + "-unrefreshed-source";
+        String target = PREFIX + "-unrefreshed-target";
+        Request create = new Request("PUT", "/" + source);
+        create.setJsonEntity("{\"settings\": {\"index\": {\"refresh_interval\": \"-1\"}}}");
+        client().performRequest(create);
+        client().performRequest(new Request("PUT", "/" + target));
+        Request write = new Request("PUT", "/" + source + "/_doc/1");
+        write.setJsonEntity("{\"name\": \"acknowledged, not refreshed\"}");
+        client().performRequest(write);
+
+        Map<String, Object> missed = this.reindex(source, target, null);
+        assertEquals(missed.toString(), 0, number(missed, "created"));
+
+        client().performRequest(new Request("POST", "/" + source + "/_refresh"));
+        Map<String, Object> copied = this.reindex(source, target, null);
+        assertEquals(copied.toString(), 1, number(copied, "created"));
+        assertEquals(1, this.count(target));
+    }
+
     /** Writes a document through the write alias. */
     private void write(String alias, String id, String body) throws IOException {
         Request request = new Request("PUT", "/" + alias + "/_doc/" + id + "?refresh=true");

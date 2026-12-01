@@ -57,6 +57,7 @@ import com.wazuh.setup.action.PutSettingsAction;
 import com.wazuh.setup.config.SetupConfig;
 import com.wazuh.setup.index.AiAssistantSessionsIndex;
 import com.wazuh.setup.index.AiAssistantSettingsAdminIndex;
+import com.wazuh.setup.index.ClusterManagerChangedException;
 import com.wazuh.setup.index.ContentIndex;
 import com.wazuh.setup.index.Index;
 import com.wazuh.setup.index.IndexStateManagement;
@@ -302,7 +303,14 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
                                                                 .detect();
                                                 records =
                                                         new SchemaUpgrader(
-                                                                        SetupPlugin.this.indices, SetupPlugin.this.setupStatusIndex)
+                                                                        SetupPlugin.this.indices,
+                                                                        SetupPlugin.this.setupStatusIndex,
+                                                                        () ->
+                                                                                SetupPlugin.this
+                                                                                        .clusterService
+                                                                                        .state()
+                                                                                        .nodes()
+                                                                                        .isLocalNodeElectedClusterManager())
                                                                 .upgrade(records);
                                                 List<String> pending =
                                                         records.stream()
@@ -318,6 +326,10 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
                                                             pending.size(),
                                                             pending);
                                                 }
+                                            } catch (ClusterManagerChangedException e) {
+                                                // The new cluster manager runs the initialization from the
+                                                // records and owns the marker from now on.
+                                                log.warn("Setup initialization stopped: {}", e.getMessage());
                                             } catch (Exception e) {
                                                 log.error("Setup initialization failed: {}", e.getMessage(), e);
                                                 SetupPlugin.this.setupStatusIndex.markFailed();

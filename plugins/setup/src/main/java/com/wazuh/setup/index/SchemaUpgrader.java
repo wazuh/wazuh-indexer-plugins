@@ -28,6 +28,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.SchemaStatus;
@@ -76,6 +77,7 @@ public class SchemaUpgrader {
 
     private final Map<String, Index> indices;
     private final SetupStatusIndex statusIndex;
+    private final BooleanSupplier clusterManager;
 
     /** A record that could not be written, which fails the initialization instead of the index. */
     private static class RecordWriteException extends RuntimeException {
@@ -91,9 +93,24 @@ public class SchemaUpgrader {
      * @param statusIndex the index holding the records.
      */
     public SchemaUpgrader(List<Index> indices, SetupStatusIndex statusIndex) {
+        this(indices, statusIndex, () -> true);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param indices every index the plugin manages.
+     * @param statusIndex the index holding the records.
+     * @param clusterManager answers whether this node is still the elected cluster manager. The
+     *     upgrade stops as soon as it is not: another node then runs it from the records, and a
+     *     demoted node that went on could delete or flip what the new one works on.
+     */
+    public SchemaUpgrader(
+            List<Index> indices, SetupStatusIndex statusIndex, BooleanSupplier clusterManager) {
         this.indices = new HashMap<>();
         indices.forEach(index -> this.indices.put(index.getIndexName(), index));
         this.statusIndex = statusIndex;
+        this.clusterManager = clusterManager;
     }
 
     /**
@@ -103,10 +120,12 @@ public class SchemaUpgrader {
      * @return the records after the upgrade, in the same order. A record stays pending when its index
      *     could not be upgraded.
      * @throws IllegalStateException if a record cannot be written. The message names the index.
+     * @throws ClusterManagerChangedException if this node stopped being the elected cluster manager.
      */
     public List<IndexRecord> upgrade(List<IndexRecord> records) {
         List<IndexRecord> result = new ArrayList<>();
         for (IndexRecord record : records) {
+            this.ensureClusterManager("the upgrade of [" + record.index() + "]");
             if (!record.isPending()) {
                 result.add(this.completeRebuild(record));
                 continue;
@@ -154,6 +173,8 @@ public class SchemaUpgrader {
             };
         } catch (RecordWriteException e) {
             throw new IllegalStateException(e.getMessage(), e.getCause());
+        } catch (ClusterManagerChangedException e) {
+            throw e;
         } catch (Exception e) {
             log.error(
                     "Upgrade of [{}] stopped: {}. The next boot classifies the index again from its live version and resumes from there.",
@@ -326,7 +347,13 @@ public class SchemaUpgrader {
 
         try {
             index.setWriteBlock(live, true);
+            // The block stops new writes; the ones acknowledged in the last refresh interval are
+            // still invisible to a search, and to the reindex, until the index is refreshed.
+            index.refresh(live);
             index.copyDocuments(live, spare, rejected);
+            // A copy by version cannot notice a document deleted from the live index while the
+            // first, unblocked copy ran; it would come back after the flip.
+            index.purgeDeletedDocuments(live, spare);
             long liveCount = index.countDocuments(live);
             long spareCount = index.countDocuments(spare);
             if (spareCount < liveCount - rejected.size()) {
@@ -347,6 +374,10 @@ public class SchemaUpgrader {
             }
             index.restoreVisibility(spare);
             index.flipAlias(live, spare);
+        } catch (ClusterManagerChangedException e) {
+            // Nothing here may be undone from a node that is no longer the cluster manager: the
+            // block, if it was set, is removed by the node that finishes the rebuild.
+            throw e;
         } catch (Exception e) {
             try {
                 index.setWriteBlock(live, false);
@@ -431,7 +462,9 @@ public class SchemaUpgrader {
 
     /**
      * Deletes the spare of a failed rebuild, so the next attempt starts from a clean slot. Its own
-     * failure does not mask the rebuild's: the next rebuild deletes a stale spare anyway.
+     * failure does not mask the rebuild's: the next rebuild deletes a stale spare anyway. The spare
+     * is kept when deleting it is not safe: the alias points at it, which means another cluster
+     * manager flipped it meanwhile, or this node is no longer the cluster manager.
      *
      * @param index the aliased index.
      * @param spare the name of the spare index.
@@ -442,10 +475,16 @@ public class SchemaUpgrader {
             index.deleteIndexIfExists(spare);
         } catch (Exception e) {
             log.warn(
-                    "The spare [{}] of the failed rebuild could not be deleted: {}. The next rebuild replaces it.",
+                    "The spare [{}] of the failed rebuild is kept: {}. The next rebuild reuses or replaces it.",
                     spare,
                     e.getMessage());
             cause.addSuppressed(e);
+        }
+    }
+
+    private void ensureClusterManager(String operation) {
+        if (!this.clusterManager.getAsBoolean()) {
+            throw new ClusterManagerChangedException(operation);
         }
     }
 
@@ -455,6 +494,7 @@ public class SchemaUpgrader {
     }
 
     private IndexRecord write(IndexRecord record) {
+        this.ensureClusterManager("writing the record of [" + record.index() + "]");
         try {
             this.statusIndex.putIndexRecord(record);
         } catch (Exception e) {

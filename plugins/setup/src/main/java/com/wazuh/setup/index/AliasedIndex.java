@@ -27,19 +27,28 @@ import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
+import org.opensearch.action.bulk.BulkRequest;
+import org.opensearch.action.bulk.BulkResponse;
+import org.opensearch.action.delete.DeleteRequest;
+import org.opensearch.action.search.ClearScrollRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.reindex.BulkByScrollResponse;
 import org.opensearch.index.reindex.ReindexAction;
 import org.opensearch.index.reindex.ReindexRequest;
+import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -86,6 +95,15 @@ public abstract class AliasedIndex extends WazuhIndex {
      * index becoming up to date, unlike every other step.
      */
     public static final String STEP_ALIAS_FLIPPED = "alias_flipped";
+
+    /**
+     * Documents compared per page when the spare is purged of the documents deleted from the live
+     * index.
+     */
+    static final int DIFF_PAGE_SIZE = 5000;
+
+    /** How long a page of the purge scroll stays open. */
+    private static final TimeValue DIFF_SCROLL_KEEP_ALIVE = TimeValue.timeValueMinutes(1);
 
     /** Thrown when the alias name is taken by a concrete index the subclass refuses to remove. */
     public static class ConcreteIndexAtAliasName extends IllegalStateException {
@@ -331,8 +349,9 @@ public abstract class AliasedIndex extends WazuhIndex {
                     spare,
                     version,
                     shippedVersion);
-            this.client.admin().indices().delete(new DeleteIndexRequest(spare)).actionGet(timeout);
+            this.deleteIndexIfExists(spare);
         }
+        this.ensureClusterManager("creating the spare [" + spare + "]");
         CreateIndexRequest request =
                 new CreateIndexRequest(spare)
                         .settings(Settings.builder().put(IndexMetadata.SETTING_INDEX_HIDDEN, true).build());
@@ -447,6 +466,8 @@ public abstract class AliasedIndex extends WazuhIndex {
      * @param blocked true to block writes, false to remove the block.
      */
     public void setWriteBlock(String physical, boolean blocked) {
+        this.ensureClusterManager(
+                (blocked ? "blocking" : "unblocking") + " writes to [" + physical + "]");
         Settings.Builder settings = Settings.builder();
         if (blocked) {
             settings.put(IndexMetadata.SETTING_BLOCKS_WRITE, true);
@@ -495,6 +516,7 @@ public abstract class AliasedIndex extends WazuhIndex {
      * @param to the concrete index the alias lands on.
      */
     public void flipAlias(String from, String to) {
+        this.ensureClusterManager("flipping the alias [" + this.index + "]");
         IndicesAliasesRequest request =
                 new IndicesAliasesRequest()
                         .addAliasAction(
@@ -531,11 +553,148 @@ public abstract class AliasedIndex extends WazuhIndex {
     }
 
     /**
-     * Deletes a physical index, tolerating one already deleted.
+     * Refreshes a physical index, so every write acknowledged so far is visible to a search, and to
+     * the reindex that copies it.
+     *
+     * @param physical the concrete index.
+     */
+    public void refresh(String physical) {
+        this.client
+                .admin()
+                .indices()
+                .refresh(new RefreshRequest(physical))
+                .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+    }
+
+    /**
+     * Removes from the spare the documents that no longer exist in the live index: those deleted from
+     * it while the first, unblocked copy ran, which a copy by version cannot notice. Meant to run
+     * under the write block, after the catch-up copy, so the live index is stable and the spare ends
+     * as an exact copy of it.
+     *
+     * <p>The ids of the spare are read page by page with a scroll, each page is looked up in the live
+     * index in one query, and the ids absent from it are deleted from the spare in one bulk.
+     *
+     * @param live the concrete index the alias points at.
+     * @param spare the concrete index being rebuilt.
+     * @return how many documents were removed from the spare.
+     * @throws IllegalStateException if a deletion fails.
+     */
+    public long purgeDeletedDocuments(String live, String spare) {
+        long timeout = PluginSettings.getTimeout(this.clusterService.getSettings());
+        long removed = 0;
+        SearchResponse page =
+                this.client
+                        .search(
+                                new SearchRequest(spare)
+                                        .scroll(DIFF_SCROLL_KEEP_ALIVE)
+                                        .source(
+                                                new SearchSourceBuilder()
+                                                        .size(DIFF_PAGE_SIZE)
+                                                        .fetchSource(false)
+                                                        .sort("_doc")))
+                        .actionGet(timeout);
+        String scrollId = page.getScrollId();
+        try {
+            while (page.getHits().getHits().length > 0) {
+                List<String> ids = new ArrayList<>();
+                for (SearchHit hit : page.getHits().getHits()) {
+                    ids.add(hit.getId());
+                }
+                Set<String> present = new HashSet<>();
+                SearchResponse found =
+                        this.client
+                                .search(
+                                        new SearchRequest(live)
+                                                .source(
+                                                        new SearchSourceBuilder()
+                                                                .size(ids.size())
+                                                                .fetchSource(false)
+                                                                .query(
+                                                                        QueryBuilders.idsQuery().addIds(ids.toArray(new String[0])))))
+                                .actionGet(timeout);
+                for (SearchHit hit : found.getHits().getHits()) {
+                    present.add(hit.getId());
+                }
+                BulkRequest deletions = new BulkRequest();
+                for (String id : ids) {
+                    if (!present.contains(id)) {
+                        deletions.add(new DeleteRequest(spare, id));
+                    }
+                }
+                if (deletions.numberOfActions() > 0) {
+                    BulkResponse response = this.client.bulk(deletions).actionGet(timeout);
+                    if (response.hasFailures()) {
+                        throw new IllegalStateException(
+                                "removing from ["
+                                        + spare
+                                        + "] the documents deleted from ["
+                                        + live
+                                        + "] failed: "
+                                        + response.buildFailureMessage());
+                    }
+                    removed += deletions.numberOfActions();
+                }
+                if (scrollId == null) {
+                    break;
+                }
+                page =
+                        this.client
+                                .searchScroll(new SearchScrollRequest(scrollId).scroll(DIFF_SCROLL_KEEP_ALIVE))
+                                .actionGet(timeout);
+                scrollId = page.getScrollId();
+            }
+        } finally {
+            if (scrollId != null) {
+                ClearScrollRequest clear = new ClearScrollRequest();
+                clear.addScrollId(scrollId);
+                try {
+                    this.client.clearScroll(clear).actionGet(timeout);
+                } catch (Exception e) {
+                    log.debug("The purge scroll of [{}] could not be cleared: {}", spare, e.getMessage());
+                }
+            }
+        }
+        if (removed > 0) {
+            this.refresh(spare);
+        }
+        log.info(
+                "Removed from [{}] {} documents deleted from [{}] during the copy.", spare, removed, live);
+        return removed;
+    }
+
+    /**
+     * Stops a step when this node is no longer the elected cluster manager: another node has taken
+     * the initialization over and is rebuilding from the records, so nothing here may change the
+     * cluster any more. The requests below are forwarded to whichever node is the cluster manager and
+     * execute there, so the check is the only thing that keeps a demoted node from deleting or
+     * flipping what the new one works on.
+     *
+     * @param operation what was about to be done, named in the exception.
+     * @throws ClusterManagerChangedException if the node is not the elected cluster manager.
+     */
+    public void ensureClusterManager(String operation) {
+        if (!this.clusterService.state().nodes().isLocalNodeElectedClusterManager()) {
+            throw new ClusterManagerChangedException(operation);
+        }
+    }
+
+    /**
+     * Deletes a physical index, tolerating one already deleted. The index the alias points at is
+     * never deleted, whatever the caller believes: the alias is resolved again right here, so a flip
+     * performed meanwhile by another node is honoured.
      *
      * @param physical the concrete index to delete.
+     * @throws IllegalStateException if the alias points at the index.
+     * @throws ClusterManagerChangedException if the node is not the elected cluster manager.
      */
     public void deleteIndexIfExists(String physical) {
+        this.ensureClusterManager("deleting [" + physical + "]");
+        IndexMetadata live = this.resolveLiveIndex();
+        if (live != null && physical.equals(live.getIndex().getName())) {
+            throw new IllegalStateException(
+                    "refusing to delete [" + physical + "]: the alias [" + this.index + "] points at it");
+        }
         try {
             this.client
                     .admin()

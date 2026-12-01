@@ -27,17 +27,25 @@ import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
+import org.opensearch.action.bulk.BulkRequest;
+import org.opensearch.action.bulk.BulkResponse;
+import org.opensearch.action.search.ClearScrollRequest;
+import org.opensearch.action.search.ClearScrollResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.reindex.BulkByScrollResponse;
 import org.opensearch.index.reindex.ReindexAction;
@@ -106,6 +114,20 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     /** Every reindex request sent, in order. */
     private final List<ReindexRequest> reindexRequests = new ArrayList<>();
 
+    /** Ids the spare holds, as the purge scroll reads them. */
+    private final List<String> spareIds = new ArrayList<>();
+
+    /** Ids the live index holds, as the purge looks them up. */
+    private final List<String> liveIds = new ArrayList<>();
+
+    /** Every bulk request sent, in order. */
+    private final List<BulkRequest> bulkRequests = new ArrayList<>();
+
+    /** The indices of the cluster state in place, and whether this node is the cluster manager. */
+    private IndexMetadata[] clusterIndices = new IndexMetadata[0];
+
+    private boolean clusterManager = true;
+
     /** Responses the reindex stub gives, in order; empty means a clean copy. */
     private final Deque<BulkByScrollResponse> reindexResponses = new ArrayDeque<>();
 
@@ -151,11 +173,30 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     }
 
     private void cluster(IndexMetadata... indices) {
+        this.cluster(true, indices);
+    }
+
+    /** A cluster state with these indices, this node being the elected cluster manager or not. */
+    private void cluster(boolean clusterManager, IndexMetadata... indices) {
+        this.clusterIndices = indices;
+        this.clusterManager = clusterManager;
         Metadata.Builder metadata = Metadata.builder();
         for (IndexMetadata index : indices) {
             metadata.put(index, false);
         }
-        ClusterState state = ClusterState.builder(ClusterName.DEFAULT).metadata(metadata).build();
+        DiscoveryNode local =
+                new DiscoveryNode("local", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNode other =
+                new DiscoveryNode("other", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNodes nodes =
+                DiscoveryNodes.builder()
+                        .add(local)
+                        .add(other)
+                        .localNodeId(local.getId())
+                        .clusterManagerNodeId(clusterManager ? local.getId() : other.getId())
+                        .build();
+        ClusterState state =
+                ClusterState.builder(ClusterName.DEFAULT).nodes(nodes).metadata(metadata).build();
         when(this.clusterService.state()).thenReturn(state);
     }
 
@@ -255,6 +296,10 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         order.verify(this.indicesAdminClient).create(any(CreateIndexRequest.class));
         order.verify(this.client).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
         order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
+        // Writes acknowledged before the block become visible to the catch-up copy.
+        ArgumentCaptor<RefreshRequest> refreshed = ArgumentCaptor.forClass(RefreshRequest.class);
+        order.verify(this.indicesAdminClient).refresh(refreshed.capture());
+        assertArrayEquals(new String[] {SLOT_A}, refreshed.getValue().indices());
         order.verify(this.client).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
         order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
         order.verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
@@ -495,6 +540,91 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("status index down"));
     }
 
+    /**
+     * A document deleted from the live index while the first copy ran is removed from the spare under
+     * the write block, after the catch-up copy and before the flip, so it does not come back.
+     */
+    public void testDocumentsDeletedDuringTheCopyArePurgedFromTheSpare() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 2L);
+        this.counts.put(SLOT_B, 2L);
+        this.spareIds.addAll(List.of("1", "2", "3"));
+        this.liveIds.addAll(List.of("1", "3"));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(1, this.bulkRequests.size());
+        BulkRequest deletions = this.bulkRequests.get(0);
+        assertEquals(1, deletions.numberOfActions());
+        assertEquals(SLOT_B, deletions.requests().get(0).index());
+        assertEquals("2", deletions.requests().get(0).id());
+
+        InOrder order = inOrder(this.client, this.indicesAdminClient);
+        order
+                .verify(this.client, times(2))
+                .execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
+        order.verify(this.client).bulk(any(BulkRequest.class));
+        order.verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        verify(this.client).clearScroll(any(ClearScrollRequest.class));
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+    }
+
+    /**
+     * A node that stops being the cluster manager during the copy goes no further: it neither blocks
+     * writes, nor flips, nor deletes anything, and leaves the spare for the new cluster manager to
+     * reuse. The initialization ends with the dedicated exception.
+     */
+    public void testDemotedNodeStopsBeforeTouchingTheCluster() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+        // Another node is elected while the first copy runs.
+        this.reindexResponses.push(copyResponse());
+        when(this.client.execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            this.cluster(false, slot(SLOT_A, 50100, true), slot(SLOT_B, 50300, false));
+                            ActionFuture<BulkByScrollResponse> future = mock(ActionFuture.class);
+                            doReturn(copyResponse()).when(future).actionGet();
+                            return future;
+                        });
+
+        expectThrows(ClusterManagerChangedException.class, () -> this.upgradeOne(record(50100, null)));
+
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
+    }
+
+    /**
+     * The index the alias points at is never deleted, whatever the rebuild believes: when another
+     * cluster manager flipped the alias onto the spare meanwhile, the failed catch-up keeps it.
+     */
+    public void testTheIndexTheAliasPointsAtIsNeverDeleted() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+        // The catch-up fails after another node flipped the alias onto the spare.
+        when(this.client.execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            this.reindexRequests.add(invocation.getArgument(1));
+                            ActionFuture<BulkByScrollResponse> future = mock(ActionFuture.class);
+                            if (this.reindexRequests.size() == 1) {
+                                doReturn(copyResponse()).when(future).actionGet();
+                            } else {
+                                this.cluster(slot(SLOT_B, 50300, true));
+                                doThrow(new IndexNotFoundException(SLOT_A)).when(future).actionGet();
+                            }
+                            return future;
+                        });
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
+        assertTrue(result.isPending());
+    }
+
     /** Builds a rejection of one document, as the destination mappings produce it. */
     private BulkItemResponse.Failure rejection(String id) {
         return new BulkItemResponse.Failure(
@@ -538,8 +668,27 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         ActionFuture<AcknowledgedResponse> future = mock(ActionFuture.class);
         doReturn(acknowledged).when(future).actionGet(anyLong());
         doReturn(future).when(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
-        doReturn(future).when(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
         doReturn(future).when(this.indicesAdminClient).refresh(any(RefreshRequest.class));
+        // A flip moves the alias in the cluster state, as OpenSearch does before answering.
+        when(this.indicesAdminClient.aliases(any(IndicesAliasesRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            String to = null;
+                            for (IndicesAliasesRequest.AliasActions action :
+                                    ((IndicesAliasesRequest) invocation.getArgument(0)).getAliasActions()) {
+                                if (action.actionType() == IndicesAliasesRequest.AliasActions.Type.ADD) {
+                                    to = action.indices()[0];
+                                }
+                            }
+                            IndexMetadata[] flipped = new IndexMetadata[this.clusterIndices.length];
+                            for (int i = 0; i < flipped.length; i++) {
+                                String name = this.clusterIndices[i].getIndex().getName();
+                                flipped[i] =
+                                        slot(name, Index.schemaVersionOf(this.clusterIndices[i]), name.equals(to));
+                            }
+                            this.cluster(this.clusterManager, flipped);
+                            return future;
+                        });
 
         CreateIndexResponse created = mock(CreateIndexResponse.class);
         doReturn(SLOT_B).when(created).index();
@@ -551,23 +700,75 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         doReturn(deleted).when(this.indicesAdminClient).delete(any(DeleteIndexRequest.class));
     }
 
-    /** Stubs the search used to count documents, answering from {@link #counts}. */
+    /**
+     * Stubs the searches: the count of an index from {@link #counts}, the purge scroll over the spare
+     * from {@link #spareIds} (one page), and the lookup of ids in the live index from {@link
+     * #liveIds}. Also the scroll continuation, its clearing, and the bulk deletions, recorded in
+     * {@link #bulkRequests}.
+     */
     @SuppressWarnings("unchecked")
     private void stubCount() {
         when(this.client.search(any(SearchRequest.class)))
                 .thenAnswer(
                         invocation -> {
-                            String index = ((SearchRequest) invocation.getArgument(0)).indices()[0];
+                            SearchRequest request = invocation.getArgument(0);
+                            String index = request.indices()[0];
+                            List<String> ids;
+                            String scrollId = null;
+                            if (request.scroll() != null) {
+                                ids = this.spareIds;
+                                scrollId = "scroll-1";
+                            } else if (request.source() != null && request.source().query() != null) {
+                                ids = new ArrayList<>(this.liveIds);
+                                ids.retainAll(
+                                        ((org.opensearch.index.query.IdsQueryBuilder) request.source().query()).ids());
+                            } else {
+                                ids = List.of();
+                            }
+                            SearchHit[] hits = new SearchHit[ids.size()];
+                            for (int i = 0; i < hits.length; i++) {
+                                hits[i] = new SearchHit(i, ids.get(i), Map.of(), Map.of());
+                            }
                             SearchResponse response = mock(SearchResponse.class);
                             when(response.getHits())
                                     .thenReturn(
                                             new SearchHits(
-                                                    new SearchHit[0],
+                                                    hits,
                                                     new TotalHits(
-                                                            this.counts.getOrDefault(index, 0L), TotalHits.Relation.EQUAL_TO),
+                                                            request.scroll() != null || !ids.isEmpty()
+                                                                    ? ids.size()
+                                                                    : this.counts.getOrDefault(index, 0L),
+                                                            TotalHits.Relation.EQUAL_TO),
                                                     0f));
+                            when(response.getScrollId()).thenReturn(scrollId);
                             ActionFuture<SearchResponse> future = mock(ActionFuture.class);
                             doReturn(response).when(future).actionGet(anyLong());
+                            return future;
+                        });
+        when(this.client.searchScroll(any(SearchScrollRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            SearchResponse response = mock(SearchResponse.class);
+                            when(response.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    new SearchHit[0], new TotalHits(0, TotalHits.Relation.EQUAL_TO), 0f));
+                            when(response.getScrollId()).thenReturn("scroll-1");
+                            ActionFuture<SearchResponse> future = mock(ActionFuture.class);
+                            doReturn(response).when(future).actionGet(anyLong());
+                            return future;
+                        });
+        ActionFuture<ClearScrollResponse> cleared = mock(ActionFuture.class);
+        doReturn(new ClearScrollResponse(true, 1)).when(cleared).actionGet(anyLong());
+        doReturn(cleared).when(this.client).clearScroll(any(ClearScrollRequest.class));
+        when(this.client.bulk(any(BulkRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            this.bulkRequests.add(invocation.getArgument(0));
+                            ActionFuture<BulkResponse> future = mock(ActionFuture.class);
+                            doReturn(new BulkResponse(new BulkItemResponse[0], 0))
+                                    .when(future)
+                                    .actionGet(anyLong());
                             return future;
                         });
     }
