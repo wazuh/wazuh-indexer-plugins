@@ -16,6 +16,8 @@
  */
 package com.wazuh.setup.index;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ResourceAlreadyExistsException;
@@ -24,6 +26,7 @@ import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
+import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
@@ -37,20 +40,28 @@ import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.reindex.BulkByScrollResponse;
 import org.opensearch.index.reindex.ReindexAction;
 import org.opensearch.index.reindex.ReindexRequest;
+import org.opensearch.script.Script;
+import org.opensearch.script.ScriptType;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.wazuh.setup.model.IndexTemplate;
 import com.wazuh.setup.settings.PluginSettings;
@@ -361,17 +372,113 @@ public abstract class AliasedIndex extends WazuhIndex {
     }
 
     /**
-     * Copies every document of one physical index into another with the reindex API, tolerating the
+     * What the copies of one rebuild learned about the documents the destination rejects, so every
+     * later pass applies it: the fields the shipped mappings no longer hold, stripped from the
+     * documents on the way; the fields whose new type some stored values do not fit, made lenient on
+     * the spare for the duration of the copy; and the ids of the documents rejected for a reason
+     * neither answers, excluded from the copy and kept in the previous index.
+     */
+    public static final class CopyPlan {
+        private final Set<String> strippedPaths = new LinkedHashSet<>();
+        private final Set<String> lenientFields = new LinkedHashSet<>();
+        private final Set<String> rejected = new LinkedHashSet<>();
+
+        /** Default constructor. */
+        public CopyPlan() {}
+
+        /**
+         * Paths removed from every document copied.
+         *
+         * @return the paths, in the order they were found.
+         */
+        public Set<String> strippedPaths() {
+            return this.strippedPaths;
+        }
+
+        /**
+         * Fields made lenient ({@code ignore_malformed}) on the spare while the copy runs.
+         *
+         * @return the field paths, in the order they were found.
+         */
+        public Set<String> lenientFields() {
+            return this.lenientFields;
+        }
+
+        /**
+         * Ids of the documents rejected for a reason the plan cannot address.
+         *
+         * @return the ids, in the order they were rejected.
+         */
+        public Set<String> rejected() {
+            return this.rejected;
+        }
+    }
+
+    /** Painless script that removes the paths given as {@code params.paths} from the source. */
+    public static final String STRIP_SCRIPT =
+            "for (String p : params.paths) {"
+                    + " String[] parts = p.splitOnToken('.');"
+                    + " List nodes = new ArrayList(); nodes.add(ctx._source);"
+                    + " for (int i = 0; i < parts.length - 1; i++) {"
+                    + "  List next = new ArrayList();"
+                    + "  for (def n : nodes) {"
+                    + "   if (n instanceof Map) {"
+                    + "    def c = n.get(parts[i]);"
+                    + "    if (c instanceof List) { for (def e : c) { if (e instanceof Map) { next.add(e); } } }"
+                    + "    else if (c instanceof Map) { next.add(c); }"
+                    + "   }"
+                    + "  }"
+                    + "  nodes = next;"
+                    + " }"
+                    + " for (def n : nodes) { if (n instanceof Map) { n.remove(parts[parts.length - 1]); } }"
+                    + "}";
+
+    /** A field the strict mappings of the destination do not declare, named by its rejection. */
+    private static final Pattern STRICT_REJECTION =
+            Pattern.compile("dynamic introduction of \\[([^\\]]+)\\] within \\[([^\\]]+)\\]");
+
+    /** A stored value the new type of a field does not fit, named by its rejection. */
+    private static final Pattern PARSE_REJECTION =
+            Pattern.compile("failed to parse field \\[([^\\]]+)\\] of type \\[([^\\]]+)\\]");
+
+    /** The field types that accept {@code ignore_malformed}. */
+    private static final Set<String> LENIENT_TYPES =
+            Set.of(
+                    "long",
+                    "integer",
+                    "short",
+                    "byte",
+                    "double",
+                    "float",
+                    "half_float",
+                    "scaled_float",
+                    "unsigned_long",
+                    "date",
+                    "date_nanos",
+                    "ip",
+                    "geo_point",
+                    "geo_shape");
+
+    /**
+     * Copies every document of one physical index into another with the reindex API, adapting to the
      * documents the destination mappings reject.
      *
      * <p>Each document is copied with its version ({@code external} versioning), so a pass copies
      * only what the destination does not hold yet, or holds older: the first pass over an empty
      * destination copies everything, and a later pass over the same pair is an incremental catch-up
-     * that skips the documents unchanged in between. A document the destination rejects (a type
-     * conflict on a field the new mappings changed) does not stop the copy: the reindex terminates on
-     * a rejection, so it is run again excluding the ids already rejected, until a pass ends clean.
-     * The rejected ids are collected and each is logged; only when every document of the source is
-     * rejected does the copy fail. A search failure or timeout fails it too.
+     * that skips the documents unchanged in between.
+     *
+     * <p>The reindex stops at the first batch holding a rejection, and the rejection names what the
+     * new mappings cannot hold. A field they no longer declare ({@code dynamic: strict}) is stripped
+     * from every document by a script in the passes that follow: the schema dropped it, so the
+     * document is copied without it. A stored value that does not fit the new type of a field is
+     * kept: the field is made lenient on the destination ({@code ignore_malformed}) for the rest of
+     * the copy, so the value stays in the source of the document without being indexed, and {@link
+     * #restoreStrictness(String, CopyPlan)} puts the shipped mapping back before the flip. The passes
+     * are therefore bounded by the number of fields the schema changed, not by the number of
+     * documents. A document rejected for a reason neither answers is excluded from the copy and its
+     * id kept in the plan; only when every document of the source is rejected that way does the copy
+     * fail. A search failure or timeout fails it too.
      *
      * <p>The calls wait with no deadline: copying a large index legitimately outlasts any fixed
      * client timeout, and failing the wait would leave the reindex running against the spare while
@@ -380,11 +487,11 @@ public abstract class AliasedIndex extends WazuhIndex {
      *
      * @param source the physical index to copy from.
      * @param destination the physical index to copy into.
-     * @param rejected ids of documents already rejected, excluded from the copy; the ids rejected by
-     *     this copy are added to it.
+     * @param plan what earlier passes learned, applied to this one and extended by it.
      * @throws IllegalStateException if the copy cannot finish.
+     * @throws IOException if the shipped template cannot be read.
      */
-    public void copyDocuments(String source, String destination, Set<String> rejected) {
+    public void copyDocuments(String source, String destination, CopyPlan plan) throws IOException {
         while (true) {
             ReindexRequest request =
                     new ReindexRequest()
@@ -393,10 +500,18 @@ public abstract class AliasedIndex extends WazuhIndex {
                             .setDestVersionType(VersionType.EXTERNAL)
                             .setAbortOnVersionConflict(false)
                             .setRefresh(true);
-            if (!rejected.isEmpty()) {
+            if (!plan.strippedPaths.isEmpty()) {
+                request.setScript(
+                        new Script(
+                                ScriptType.INLINE,
+                                "painless",
+                                STRIP_SCRIPT,
+                                Map.of("paths", new ArrayList<>(plan.strippedPaths))));
+            }
+            if (!plan.rejected.isEmpty()) {
                 request.setSourceQuery(
                         QueryBuilders.boolQuery()
-                                .mustNot(QueryBuilders.idsQuery().addIds(rejected.toArray(new String[0]))));
+                                .mustNot(QueryBuilders.idsQuery().addIds(plan.rejected.toArray(new String[0]))));
             }
             BulkByScrollResponse response =
                     this.client.execute(ReindexAction.INSTANCE, request).actionGet();
@@ -415,37 +530,35 @@ public abstract class AliasedIndex extends WazuhIndex {
             List<BulkItemResponse.Failure> failures = response.getBulkFailures();
             if (failures.isEmpty()) {
                 log.info(
-                        "Copied [{}] into [{}]: {} documents created, {} updated, {} unchanged, {} rejected so far.",
+                        "Copied [{}] into [{}]: {} documents created, {} updated, {} unchanged; {} fields stripped, {} lenient, {} documents rejected.",
                         source,
                         destination,
                         response.getCreated(),
                         response.getUpdated(),
                         response.getVersionConflicts(),
-                        rejected.size());
+                        plan.strippedPaths.size(),
+                        plan.lenientFields.size(),
+                        plan.rejected.size());
                 return;
             }
+            boolean learned = false;
             for (BulkItemResponse.Failure failure : failures) {
-                if (!rejected.add(failure.getId())) {
-                    // The reindex failed on an id it was told to skip; another pass cannot progress.
-                    throw new IllegalStateException(
-                            "copying ["
-                                    + source
-                                    + "] into ["
-                                    + destination
-                                    + "] failed twice on the document ["
-                                    + failure.getId()
-                                    + "]: "
-                                    + failure.getMessage());
-                }
-                log.warn(
-                        "Document [{}] of [{}] cannot be indexed into [{}] and is left behind: {}",
-                        failure.getId(),
-                        source,
-                        destination,
-                        failure.getMessage());
+                learned |= this.learn(source, destination, failure, plan);
+            }
+            if (!learned) {
+                // Every rejection of this pass was already answered; another pass cannot progress.
+                throw new IllegalStateException(
+                        "copying ["
+                                + source
+                                + "] into ["
+                                + destination
+                                + "] failed again on ["
+                                + failures.get(0).getId()
+                                + "]: "
+                                + failures.get(0).getMessage());
             }
             long total = this.countDocuments(source);
-            if (rejected.size() >= total) {
+            if (plan.rejected.size() >= total) {
                 throw new IllegalStateException(
                         "all "
                                 + total
@@ -456,6 +569,121 @@ public abstract class AliasedIndex extends WazuhIndex {
                                 + "]");
             }
         }
+    }
+
+    /**
+     * Turns one rejection into something the next pass does differently.
+     *
+     * @return true when the plan changed; false when the rejection was already answered.
+     */
+    private boolean learn(
+            String source, String destination, BulkItemResponse.Failure failure, CopyPlan plan)
+            throws IOException {
+        String message = failure.getMessage();
+        Matcher strict = STRICT_REJECTION.matcher(message);
+        if (strict.find()) {
+            String path =
+                    "_doc".equals(strict.group(2))
+                            ? strict.group(1)
+                            : strict.group(2) + "." + strict.group(1);
+            if (plan.strippedPaths.add(path)) {
+                log.warn(
+                        "The shipped mappings of [{}] do not declare the field [{}] that documents of [{}] carry. It is stripped from the documents copied into [{}].",
+                        this.index,
+                        path,
+                        source,
+                        destination);
+                return true;
+            }
+            return false;
+        }
+        Matcher parse = PARSE_REJECTION.matcher(message);
+        if (parse.find() && LENIENT_TYPES.contains(parse.group(2))) {
+            String path = parse.group(1);
+            Map<String, Object> declared = this.fieldDefinition(path);
+            if (declared != null && !plan.lenientFields.contains(path)) {
+                this.setIgnoreMalformed(destination, path, declared, true);
+                plan.lenientFields.add(path);
+                log.warn(
+                        "Some values of the field [{}] in [{}] do not fit its new type [{}]. The field is lenient on [{}] while the copy runs: those values stay in the documents, not indexed.",
+                        path,
+                        source,
+                        parse.group(2),
+                        destination);
+                return true;
+            }
+        }
+        if (!plan.rejected.add(failure.getId())) {
+            return false;
+        }
+        log.warn(
+                "Document [{}] of [{}] cannot be indexed into [{}] and is kept in [{}]: {}",
+                failure.getId(),
+                source,
+                destination,
+                source,
+                message);
+        return true;
+    }
+
+    /**
+     * Puts the shipped mapping of the fields made lenient during the copy back on the spare, before
+     * it becomes the live index. The values that did not fit stay in the documents, unindexed.
+     *
+     * @param spare the name of the spare index.
+     * @param plan the plan of the copy.
+     * @throws IOException if the shipped template cannot be read.
+     */
+    public void restoreStrictness(String spare, CopyPlan plan) throws IOException {
+        for (String path : plan.lenientFields) {
+            this.setIgnoreMalformed(spare, path, this.fieldDefinition(path), false);
+        }
+    }
+
+    /**
+     * Returns the definition of a field in the shipped mappings, or null when the path is not
+     * declared there (a field a dynamic template mapped, for instance).
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> fieldDefinition(String path) throws IOException {
+        Object node = this.loadTemplate().getMappings();
+        for (String part : path.split("\\.")) {
+            if (!(node instanceof Map)
+                    || !(((Map<String, Object>) node).get("properties") instanceof Map)) {
+                return null;
+            }
+            node = ((Map<String, Object>) ((Map<String, Object>) node).get("properties")).get(part);
+        }
+        return node instanceof Map ? (Map<String, Object>) node : null;
+    }
+
+    /**
+     * Updates one field of the spare with its shipped definition plus the given leniency, nested
+     * under its path so the rest of the mapping is untouched.
+     */
+    private void setIgnoreMalformed(
+            String spare, String path, Map<String, Object> declared, boolean lenient) throws IOException {
+        Map<String, Object> field = new HashMap<>(declared);
+        if (lenient) {
+            field.put("ignore_malformed", true);
+        } else {
+            field.remove("ignore_malformed");
+            if (declared.containsKey("ignore_malformed")) {
+                field.put("ignore_malformed", declared.get("ignore_malformed"));
+            }
+        }
+        String[] parts = path.split("\\.");
+        Map<String, Object> node = field;
+        for (int i = parts.length - 1; i >= 0; i--) {
+            node = Map.of("properties", Map.of(parts[i], node));
+        }
+        this.client
+                .admin()
+                .indices()
+                .putMapping(
+                        new PutMappingRequest(spare)
+                                .source(new ObjectMapper().writeValueAsString(node), XContentType.JSON))
+                .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
     }
 
     /**

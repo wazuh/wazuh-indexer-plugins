@@ -23,6 +23,9 @@
         },
         "message": {
           "type": "text"
+        },
+        "count": {
+          "type": "long"
         }
       },
       "_meta": {

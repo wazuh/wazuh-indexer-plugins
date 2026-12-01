@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import com.wazuh.setup.index.AliasedIndex;
 import com.wazuh.setup.index.SetupStatusIndex;
 
 import static org.hamcrest.Matchers.containsString;
@@ -141,12 +142,12 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
     }
 
     /**
-     * A document the destination mappings reject terminates the reindex naming the document, and a
-     * next pass that excludes its id finishes clean, skipping what the first pass already copied: the
-     * loop the rebuild's copy runs.
+     * A value the new type of a field does not fit is rejected, copied once the field is lenient on
+     * the spare, kept in the source of the document, and the strict mapping goes back afterwards with
+     * the document still there.
      */
-    public void testRejectionNamesTheDocumentAndTheNextPassFinishes() throws IOException {
-        String alias = PREFIX + "-rejected";
+    public void testAValueTheNewTypeDoesNotFitIsKeptWhenTheFieldIsLenient() throws IOException {
+        String alias = PREFIX + "-lenient";
         // The breaking change under test: name turns from keyword into long.
         this.createSlots(alias, "keyword", "long");
 
@@ -159,16 +160,66 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
         List<Map<String, Object>> failures = (List<Map<String, Object>>) first.get("failures");
         assertEquals(first.toString(), 1, failures.size());
         assertEquals("bad", failures.get(0).get("id"));
+        assertThat(
+                failures.get(0).toString(), containsString("failed to parse field [name] of type [long]"));
+
+        this.putMapping(
+                alias + "-b",
+                "{\"properties\": {\"name\": {\"type\": \"long\", \"ignore_malformed\": true}}}");
+        Map<String, Object> second = this.reindex(alias + "-a", alias + "-b", null);
+        assertEquals(List.of(), second.get("failures"));
+        assertEquals(1, number(second, "created"));
+        assertEquals(2, number(second, "version_conflicts"));
+
+        this.putMapping(alias + "-b", "{\"properties\": {\"name\": {\"type\": \"long\"}}}");
+        assertEquals(3, this.count(alias + "-b"));
+        Map<String, Object> kept =
+                entityAsMap(client().performRequest(new Request("GET", "/" + alias + "-b/_doc/bad")));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> source = (Map<String, Object>) kept.get("_source");
+        assertEquals("not a number", source.get("name"));
+    }
+
+    /**
+     * A field the strict mappings of the spare do not declare is rejected by name, and the strip
+     * script removes it, at the top level and inside nested objects and arrays of objects, so the
+     * documents are copied without it.
+     */
+    public void testAFieldTheStrictMappingsDoNotDeclareIsStrippedByTheScript() throws IOException {
+        String alias = PREFIX + "-strip";
+        Request live = new Request("PUT", "/" + alias + "-a");
+        live.setJsonEntity("{\"aliases\": {\"" + alias + "\": {\"is_write_index\": true}}}");
+        client().performRequest(live);
+        Request spare = new Request("PUT", "/" + alias + "-b");
+        spare.setJsonEntity(
+                "{\"mappings\": {\"dynamic\": \"strict\", \"properties\": {"
+                        + "\"name\": {\"type\": \"keyword\"},"
+                        + " \"a\": {\"properties\": {\"b\": {\"properties\": {\"kept\": {\"type\": \"keyword\"}}}}}}}}");
+        client().performRequest(spare);
+        this.write(alias, "flat", "{\"name\": \"one\", \"legacy\": \"gone\"}");
+        this.write(
+                alias,
+                "nested",
+                "{\"name\": \"two\", \"a\": {\"b\": [{\"kept\": \"k1\", \"x\": 1}, {\"kept\": \"k2\", \"x\": 2}]}}");
+
+        Map<String, Object> first = this.reindex(alias + "-a", alias + "-b", null);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> failures = (List<Map<String, Object>>) first.get("failures");
+        assertFalse(first.toString(), failures.isEmpty());
+        assertThat(failures.toString(), containsString("dynamic introduction of ["));
 
         Map<String, Object> second =
-                this.reindex(
-                        alias + "-a",
-                        alias + "-b",
-                        "{\"bool\": {\"must_not\": {\"ids\": {\"values\": [\"bad\"]}}}}");
-        assertEquals(List.of(), second.get("failures"));
-        assertEquals(0, number(second, "created"));
-        assertEquals(2, number(second, "version_conflicts"));
+                this.reindexStripping(alias + "-a", alias + "-b", List.of("legacy", "a.b.x"));
+        assertEquals(second.toString(), List.of(), second.get("failures"));
         assertEquals(2, this.count(alias + "-b"));
+        Map<String, Object> nested =
+                entityAsMap(client().performRequest(new Request("GET", "/" + alias + "-b/_doc/nested")));
+        String nestedSource = String.valueOf(nested.get("_source"));
+        assertThat(nestedSource, containsString("k1"));
+        assertFalse(nestedSource, nestedSource.contains("x="));
+        Map<String, Object> flat =
+                entityAsMap(client().performRequest(new Request("GET", "/" + alias + "-b/_doc/flat")));
+        assertFalse(flat.toString(), String.valueOf(flat.get("_source")).contains("legacy"));
     }
 
     /**
@@ -321,6 +372,40 @@ public class SchemaRebuildIT extends OpenSearchRestTestCase {
                         + "\"dest\": {\"index\": \""
                         + destination
                         + "\", \"version_type\": \"external\"}}");
+        try {
+            return entityAsMap(client().performRequest(request));
+        } catch (ResponseException e) {
+            assertThat(e.getMessage(), containsString("failures"));
+            return entityAsMap(e.getResponse());
+        }
+    }
+
+    private void putMapping(String index, String body) throws IOException {
+        Request request = new Request("PUT", "/" + index + "/_mapping");
+        request.setJsonEntity(body);
+        client().performRequest(request);
+    }
+
+    /** Runs the copy with the strip script of the rebuild, removing the given paths. */
+    private Map<String, Object> reindexStripping(
+            String source, String destination, List<String> paths) throws IOException {
+        Request request = new Request("POST", "/_reindex?refresh=true");
+        StringBuilder quoted = new StringBuilder();
+        for (String path : paths) {
+            quoted.append(quoted.length() == 0 ? "" : ", ").append('"').append(path).append('"');
+        }
+        request.setJsonEntity(
+                "{\"conflicts\": \"proceed\", \"source\": {\"index\": \""
+                        + source
+                        + "\"}, \"dest\": {\"index\": \""
+                        + destination
+                        + "\", \"version_type\": \"external\"}, \"script\": {\"lang\": \"painless\", \"source\": "
+                        + "\""
+                        + AliasedIndex.STRIP_SCRIPT.replace("\\", "\\\\").replace("\"", "\\\"")
+                        + "\""
+                        + ", \"params\": {\"paths\": ["
+                        + quoted
+                        + "]}}}");
         try {
             return entityAsMap(client().performRequest(request));
         } catch (ResponseException e) {

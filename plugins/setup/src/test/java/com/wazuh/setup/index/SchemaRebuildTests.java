@@ -358,11 +358,11 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     }
 
     /**
-     * A document the shipped mappings reject does not stop the rebuild: the copy runs again without
-     * it, the count verification discounts it, and the flip happens. It stays behind in the old
-     * index.
+     * A document rejected for a reason the copy cannot answer is excluded from it and kept: the
+     * rebuild flips, but the previous index is not deleted and no step is left that would delete it
+     * on a later boot.
      */
-    public void testRejectedDocumentsAreToleratedAndLeftBehind() throws Exception {
+    public void testUnexplainedRejectionKeepsTheDocumentInThePreviousIndex() throws Exception {
         this.cluster(slot(SLOT_A, 50100, true));
         this.counts.put(SLOT_A, 10L);
         this.counts.put(SLOT_B, 9L);
@@ -379,6 +379,79 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
                     request.getSearchRequest().source().query().toString().contains("bad1"));
         }
         verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+        for (IndexRecord written : this.written()) {
+            assertNotEquals(AliasedIndex.STEP_ALIAS_FLIPPED, written.step());
+        }
+    }
+
+    /**
+     * A field the strict mappings of the spare do not declare is stripped from every document by the
+     * passes that follow the rejection, nested paths included, and nothing is left behind.
+     */
+    public void testAFieldTheMappingsDoNotDeclareIsStrippedFromTheCopy() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.counts.put(SLOT_B, 10L);
+        this.reindexResponses.add(
+                copyResponse(strictRejection("d1", "legacy", "_doc"), strictRejection("d2", "x", "a.b")));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(3, this.reindexRequests.size());
+        assertNull(this.reindexRequests.get(0).getScript());
+        for (ReindexRequest request : this.reindexRequests.subList(1, 3)) {
+            assertNotNull(request.getScript());
+            assertEquals(AliasedIndex.STRIP_SCRIPT, request.getScript().getIdOrCode());
+            assertEquals(List.of("legacy", "a.b.x"), request.getScript().getParams().get("paths"));
+            assertNull(request.getSearchRequest().source().query());
+        }
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+    }
+
+    /**
+     * A stored value the new type of a field does not fit makes the field lenient on the spare for
+     * the rest of the copy, so the document is copied with the value kept, and the shipped mapping is
+     * put back before the flip.
+     */
+    public void testAValueTheNewTypeDoesNotFitMakesTheFieldLenientUntilTheFlip() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.counts.put(SLOT_B, 10L);
+        this.reindexResponses.add(
+                copyResponse(
+                        new BulkItemResponse.Failure(
+                                SLOT_B,
+                                "d3",
+                                new IllegalArgumentException(
+                                        "failed to parse field [count] of type [long] in document with id 'd3'"))));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        ArgumentCaptor<PutMappingRequest> mappings = ArgumentCaptor.forClass(PutMappingRequest.class);
+        verify(this.indicesAdminClient, times(2)).putMapping(mappings.capture());
+        for (PutMappingRequest request : mappings.getAllValues()) {
+            assertArrayEquals(new String[] {SLOT_B}, request.indices());
+        }
+        String lenient = mappings.getAllValues().get(0).source();
+        assertTrue(lenient, lenient.contains("\"count\""));
+        assertTrue(lenient, lenient.contains("\"ignore_malformed\":true"));
+        assertTrue(lenient, lenient.contains("\"type\":\"long\""));
+        String strict = mappings.getAllValues().get(1).source();
+        assertFalse(strict, strict.contains("ignore_malformed"));
+        assertTrue(strict, strict.contains("\"type\":\"long\""));
+
+        InOrder order = inOrder(this.client, this.indicesAdminClient);
+        order.verify(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
+        order
+                .verify(this.client, times(2))
+                .execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
+        order.verify(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
+        order.verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
+        assertEquals(3, this.reindexRequests.size());
+        assertNull(this.reindexRequests.get(2).getSearchRequest().source().query());
         assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
         assertEquals(SchemaStatus.UP_TO_DATE, result.status());
     }
@@ -625,6 +698,19 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         assertTrue(result.isPending());
     }
 
+    /** Builds the rejection of a document carrying a field the strict mappings do not declare. */
+    private static BulkItemResponse.Failure strictRejection(String id, String field, String within) {
+        return new BulkItemResponse.Failure(
+                SLOT_B,
+                id,
+                new IllegalArgumentException(
+                        "mapping set to strict, dynamic introduction of ["
+                                + field
+                                + "] within ["
+                                + within
+                                + "] is not allowed"));
+    }
+
     /** Builds a rejection of one document, as the destination mappings produce it. */
     private BulkItemResponse.Failure rejection(String id) {
         return new BulkItemResponse.Failure(
@@ -669,6 +755,7 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         doReturn(acknowledged).when(future).actionGet(anyLong());
         doReturn(future).when(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
         doReturn(future).when(this.indicesAdminClient).refresh(any(RefreshRequest.class));
+        doReturn(future).when(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
         // A flip moves the alias in the cluster state, as OpenSearch does before answering.
         when(this.indicesAdminClient.aliases(any(IndicesAliasesRequest.class)))
                 .thenAnswer(

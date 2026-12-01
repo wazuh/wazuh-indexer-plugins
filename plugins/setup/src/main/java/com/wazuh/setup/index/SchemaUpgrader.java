@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -332,12 +331,12 @@ public class SchemaUpgrader {
             this.write(this.pending(record, AliasedIndex.STEP_SPARE_CREATED));
         }
 
-        // Ids of the documents the shipped mappings reject; they stay behind in the old index.
-        Set<String> rejected = new LinkedHashSet<>();
+        // What the copies learn about the documents the shipped mappings reject.
+        AliasedIndex.CopyPlan plan = new AliasedIndex.CopyPlan();
         if (!copied) {
             // The first copy, with writes still flowing to the live index.
             try {
-                index.copyDocuments(live, spare, rejected);
+                index.copyDocuments(live, spare, plan);
             } catch (Exception e) {
                 this.discardSpare(index, spare, e);
                 throw e;
@@ -350,12 +349,13 @@ public class SchemaUpgrader {
             // The block stops new writes; the ones acknowledged in the last refresh interval are
             // still invisible to a search, and to the reindex, until the index is refreshed.
             index.refresh(live);
-            index.copyDocuments(live, spare, rejected);
+            index.copyDocuments(live, spare, plan);
             // A copy by version cannot notice a document deleted from the live index while the
             // first, unblocked copy ran; it would come back after the flip.
             index.purgeDeletedDocuments(live, spare);
             long liveCount = index.countDocuments(live);
             long spareCount = index.countDocuments(spare);
+            Set<String> rejected = plan.rejected();
             if (spareCount < liveCount - rejected.size()) {
                 throw new IllegalStateException(
                         "["
@@ -372,6 +372,7 @@ public class SchemaUpgrader {
                                 + rejected.size()
                                 + " rejected");
             }
+            index.restoreStrictness(spare, plan);
             index.restoreVisibility(spare);
             index.flipAlias(live, spare);
         } catch (ClusterManagerChangedException e) {
@@ -393,13 +394,18 @@ public class SchemaUpgrader {
             throw e;
         }
 
-        if (!rejected.isEmpty()) {
+        if (!plan.rejected().isEmpty()) {
+            // The previous index is the only copy of those documents: it is kept, read-only, with
+            // no step recorded, so no later boot deletes it; the next rebuild replaces it.
             log.warn(
-                    "{} documents of [{}] were rejected by the shipped mappings and stay behind in [{}] until it is deleted: {}",
-                    rejected.size(),
+                    "{} documents of [{}] could not be copied into [{}] and are kept in [{}], which stays read-only until the next rebuild of the index: {}",
+                    plan.rejected().size(),
                     name,
+                    spare,
                     live,
-                    rejected);
+                    plan.rejected());
+            return this.write(
+                    IndexRecord.of(name, record.shipped(), record.shipped(), record.compat(), null));
         }
         this.write(this.pending(record, AliasedIndex.STEP_ALIAS_FLIPPED));
         index.deleteIndexIfExists(live);
