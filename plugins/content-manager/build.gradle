@@ -25,7 +25,6 @@ buildscript {
     job_scheduler_version = System.getProperty("job_scheduler.version", opensearch_build)
     version_json = new JsonSlurper().parse(new File(projectDir, "../../VERSION.json"))
     w_version = System.getProperty("version") ?: version_json.version
-    w_stage = System.getProperty("stage") ?: version_json.stage
     revision = System.getProperty("revision", "0")
   }
 
@@ -306,7 +305,7 @@ integTestClusters.configureEach {
   jvmArgs '-da:org.opensearch.transport.Transports'
   systemProperty "INDEXER_TEST_ENV", "true"
   environment "DEPLOY_KEY", ""
-  systemProperty "wazuh.version", "v${w_version}-${w_stage}"
+  systemProperty "wazuh.version", "v${w_version}"
   setting 'plugins.content_manager.catalog.update_on_start', 'false'
   setting 'plugins.content_manager.catalog.update_on_schedule', 'false'
   setting 'plugins.content_manager.catalog.create_detectors', 'false'
