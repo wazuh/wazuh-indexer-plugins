@@ -68,8 +68,7 @@ import static org.mockito.Mockito.verify;
  */
 public class ApiClientRetryTests extends OpenSearchTestCase {
 
-    private static final String URI =
-            "https://api.pre.cloud.wazuh.com/changes?from_offset=0&to_offset=1";
+    private static final String URI = "https://api.cloud.wazuh.com/changes?from_offset=0&to_offset=1";
 
     @Override
     public void setUp() throws Exception {

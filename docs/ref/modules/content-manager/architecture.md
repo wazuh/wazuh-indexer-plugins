@@ -237,11 +237,11 @@ Before any writes, the system captures:
 
 Each successful index mutation is recorded as a rollback step. On failure, steps are replayed in strict reverse (LIFO) order:
 
-| Forward operation | Old version | Rollback action |
-|---|---|---|
-| Add (apply) | none | Delete the newly created document |
-| Update (apply) | exists | Restore the previous version |
-| Delete | snapshot | Re-index the snapshotted document |
+| Forward operation | Old version | Rollback action                   |
+| ----------------- | ----------- | --------------------------------- |
+| Add (apply)       | none        | Delete the newly created document |
+| Update (apply)    | exists      | Restore the previous version      |
+| Delete            | snapshot    | Re-index the snapshotted document |
 
 Individual rollback step failures are logged and skipped so remaining steps can proceed.
 
@@ -288,12 +288,12 @@ The change is all or nothing: if one changing consumer cannot be prepared, for e
 
 From the moment the shadow download starts, every changing consumer reports `running` in `.wazuh-cti-consumers`, already under its new data source (`name`, `context`, `resource` and `is_public`). All of them change in the same write, so they are never shown on different plans. Their offsets show how much of the new content is live: `local_offset` is `0` until the switch and the snapshot offset after it, and `remote_offset` is the latest offset of the new data source. After the switch, each consumer applies the changes published after its snapshot, runs its post-sync work and reports `ready` with `local_offset` equal to `remote_offset`.
 
-| Moment | Each changing consumer |
-|---|---|
+| Moment            | Each changing consumer                 |
+| ----------------- | -------------------------------------- |
 | Before the change | previous data source · `ready` · `L/L` |
-| Shadow download | new data source · `running` · `0/H` |
-| After the switch | new data source · `running` · `S/H` |
-| Done | new data source · `ready` · `H/H` |
+| Shadow download   | new data source · `running` · `0/H`    |
+| After the switch  | new data source · `running` · `S/H`    |
+| Done              | new data source · `ready` · `H/H`      |
 
 `L` is the previous local offset, `H` the latest offset of the new data source and `S` its snapshot offset. Components that wait for `ready` before reading the content, such as the Engine and the vulnerability detector, keep the content they already loaded while a consumer is `running`; the live content does not change until the switch.
 
@@ -311,9 +311,9 @@ The staging indices of every changing consumer exist next to the live ones until
 
 Each content index (e.g., `wazuh-threatintel-rules`) is backed by an **alias**. The public alias name is the stable identifier used by all queries, dashboards, and REST APIs. The actual data lives in a physical index suffixed with `-a` or `-b`:
 
-| Public alias (stable name) | Physical index (actual storage) |
-|---|---|
-| `wazuh-threatintel-rules` | `wazuh-threatintel-rules-a` or `wazuh-threatintel-rules-b` |
+| Public alias (stable name) | Physical index (actual storage)                            |
+| -------------------------- | ---------------------------------------------------------- |
+| `wazuh-threatintel-rules`  | `wazuh-threatintel-rules-a` or `wazuh-threatintel-rules-b` |
 
 Only one physical index is live at a time. The other is reserved as the staging slot for the next plan-change swap. Administrators and users should always address indices by their alias name — the physical suffix is an internal implementation detail.
 
@@ -355,17 +355,18 @@ The `.wazuh-cti-consumers` index stores one document per consumer type, and one 
 {
   "_index": ".wazuh-cti-consumers",
   "_id": "cti:catalog:consumer:ruleset",
+  "_score": 1,
   "_source": {
     "name": "public-ruleset-5",
-    "context": "beta-2-ruleset-5",
+    "context": "t1-ruleset-5",
     "type": "cti:catalog:consumer:ruleset",
-    "resource": "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/beta-2-ruleset-5/consumers/public-ruleset-5",
+    "resource": "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5",
     "is_public": true,
     "status": "ready",
-    "local_offset": 3932,
-    "remote_offset": 3932,
+    "local_offset": 2238,
+    "remote_offset": 2238,
     "pending_sync_phases": [],
-    "updated_at": "2026-10-21T12:26:16.581Z"
+    "updated_at": "2026-11-30T14:36:24.380Z"
   }
 }
 ```
@@ -375,7 +376,7 @@ The `.wazuh-cti-consumers` index stores one document per consumer type, and one 
   "_index": ".wazuh-cti-consumers",
   "_id": "cti:catalog:global",
   "_source": {
-    "last_checked_at": "2026-10-21T15:30:02.114Z"
+    "last_checked_at": "2026-11-30T14:40:30.748Z"
   }
 }
 ```
@@ -401,11 +402,11 @@ list it with `GET _cat/indices/.wazuh-content-manager-resource-locks?expand_wild
 
 The `status` field reflects the consumer's synchronization lifecycle:
 
-| Value | Meaning |
-| --------- | ----------------------------------------------------------------------- |
-| `ready` | Sync is complete; content indices are up-to-date and safe to read. |
+| Value     | Meaning                                                                |
+| --------- | ---------------------------------------------------------------------- |
+| `ready`   | Sync is complete; content indices are up-to-date and safe to read.     |
 | `running` | Sync is in progress; content may be partially written or inconsistent. |
-| `failed` | The previous sync cycle was interrupted by an unexpected exception. |
+| `failed`  | The previous sync cycle was interrupted by an unexpected exception.    |
 
 The status is set to `running` at the start of a sync cycle, before any content is applied, and transitions to `ready` after all post-sync work finishes — including hash recalculation, Ruleset Management synchronization, and Engine IoC notification — or to `failed` if an unexpected exception interrupts the cycle. The job scheduler logs the failure and retries on the next scheduled run regardless of the consumer's status.
 
