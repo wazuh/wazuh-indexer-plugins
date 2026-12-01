@@ -23,6 +23,7 @@ import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionType;
 import org.opensearch.core.action.ActionListener;
@@ -37,8 +38,10 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -47,12 +50,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.securityanalytics.action.WDeleteDetectorAction;
 import com.wazuh.securityanalytics.action.WDeleteIntegrationAction;
+import com.wazuh.securityanalytics.action.WEvaluateRulesResponse;
 import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -74,7 +80,9 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
     private AutoCloseable closeable;
 
     @Mock private Client client;
+    @Mock private ThreadPool threadPool;
     @Mock private SearchRequestBuilder searchRequestBuilder;
+    private ThreadContext threadContext;
 
     private static final String RULE_1 = "5312c4d3-0aa6-4690-b2d9-e8175416d889";
     private static final String RULE_2 = "d1638368-27f8-4071-a22c-7b0e4e05cbe8";
@@ -90,6 +98,9 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
         super.setUp();
         this.closeable = MockitoAnnotations.openMocks(this);
         PluginSettings.getInstance(Settings.EMPTY);
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        when(this.threadPool.getThreadContext()).thenReturn(this.threadContext);
+        when(this.client.threadPool()).thenReturn(this.threadPool);
         this.service = new SecurityAnalyticsServiceImpl(this.client);
     }
 
@@ -645,6 +656,150 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
         assertEquals(
                 List.of(WDeleteDetectorAction.INSTANCE.name(), WDeleteIntegrationAction.INSTANCE.name()),
                 executed);
+    }
+
+    // --- The caller's thread context around a Security Analytics call --------------------------
+
+    private static final String CALLER_TRANSIENT = "caller_context_test";
+    private static final String CALLER = "the-caller";
+
+    /**
+     * Stands in for the Security Analytics actions, which run on this node, switch to the plugin's
+     * thread context and do not switch back. The action records the caller's transient as it sees
+     * it, switches to the plugin's context, and answers either on the calling thread or from another
+     * one, which starts with an empty context.
+     *
+     * @param answer what the action does with its listener.
+     * @param fromAnotherThread whether the action answers from another thread.
+     * @return the caller's transient as the action saw it when it was called.
+     */
+    @SuppressWarnings("unchecked")
+    private AtomicReference<Object> whenActionsSwitchToThePluginAndAnswer(
+            Consumer<ActionListener<Object>> answer, boolean fromAnotherThread) {
+        AtomicReference<Object> seenByTheAction = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Object> listener = invocation.getArgument(2);
+                            seenByTheAction.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                            this.threadContext.stashContext();
+                            if (fromAnotherThread) {
+                                Thread thread = new Thread(() -> answer.accept(listener));
+                                thread.start();
+                                thread.join();
+                            } else {
+                                answer.accept(listener);
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any());
+        return seenByTheAction;
+    }
+
+    /**
+     * Upserts a rule as the caller and asserts that the caller's context reached Security Analytics,
+     * the listener, and the calling thread after the call.
+     *
+     * @param fromAnotherThread whether the action answers from another thread.
+     * @param succeed whether the action answers with a response or a failure.
+     */
+    private void assertRuleUpsertKeepsTheCallersContext(boolean fromAnotherThread, boolean succeed)
+            throws Exception {
+        AtomicReference<Object> seenByTheAction =
+                this.whenActionsSwitchToThePluginAndAnswer(
+                        listener -> {
+                            if (succeed) {
+                                listener.onResponse(null);
+                            } else {
+                                listener.onFailure(
+                                        new OpenSearchStatusException("invented failure", RestStatus.FORBIDDEN));
+                            }
+                        },
+                        fromAnotherThread);
+        AtomicReference<Object> seenByTheListener = new AtomicReference<>();
+        AtomicReference<Boolean> succeeded = new AtomicReference<>();
+        JsonNode rule =
+                MAPPER.readTree(
+                        "{\"id\":\"rule-1\",\"metadata\":{\"title\":\"Invented rule\"},"
+                                + "\"logsource\":{\"product\":\"invented-product\"}}");
+        this.threadContext.putTransient(CALLER_TRANSIENT, CALLER);
+
+        this.service.upsertRule(
+                rule,
+                Space.DRAFT,
+                Method.POST,
+                ActionListener.wrap(
+                        response -> {
+                            succeeded.set(true);
+                            seenByTheListener.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                        },
+                        e -> {
+                            succeeded.set(false);
+                            seenByTheListener.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                        }));
+
+        Assert.assertEquals("the listener was not notified as expected", succeed, succeeded.get());
+        Assert.assertEquals(
+                "Security Analytics must check the caller's permissions", CALLER, seenByTheAction.get());
+        Assert.assertEquals("the listener must run as the caller", CALLER, seenByTheListener.get());
+        Assert.assertEquals(
+                "the calling thread must go on as the caller",
+                CALLER,
+                this.threadContext.getTransient(CALLER_TRANSIENT));
+    }
+
+    public void testUpsertRule_answeredOnTheCallingThread_keepsTheCallersContext()
+            throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(false, true);
+    }
+
+    public void testUpsertRule_answeredFromAnotherThread_keepsTheCallersContext() throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(true, true);
+    }
+
+    public void testUpsertRule_failingOnTheCallingThread_keepsTheCallersContext() throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(false, false);
+    }
+
+    public void testUpsertRule_failingFromAnotherThread_keepsTheCallersContext() throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(true, false);
+    }
+
+    /**
+     * Rule evaluation for the log test goes through its own call site; the caller's context must
+     * survive it too, whichever thread answers.
+     */
+    public void testEvaluateRules_keepsTheCallersContext() throws Exception {
+        for (boolean fromAnotherThread : List.of(false, true)) {
+            this.threadContext = new ThreadContext(Settings.EMPTY);
+            when(this.threadPool.getThreadContext()).thenReturn(this.threadContext);
+            AtomicReference<Object> seenByTheAction =
+                    this.whenActionsSwitchToThePluginAndAnswer(
+                            listener -> listener.onResponse(new WEvaluateRulesResponse("{\"matches\":[]}")),
+                            fromAnotherThread);
+            AtomicReference<String> result = new AtomicReference<>();
+            AtomicReference<Object> seenByTheListener = new AtomicReference<>();
+            this.threadContext.putTransient(CALLER_TRANSIENT, CALLER);
+
+            this.service.evaluateRulesAsync(
+                    "{}",
+                    List.of(),
+                    "integration-1",
+                    "invented-product",
+                    List.of(),
+                    ActionListener.wrap(
+                            json -> {
+                                result.set(json);
+                                seenByTheListener.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                            },
+                            e -> Assert.fail("unexpected failure: " + e)));
+
+            String where = fromAnotherThread ? "from another thread" : "on the calling thread";
+            Assert.assertEquals("{\"matches\":[]}", result.get());
+            Assert.assertEquals(where, CALLER, seenByTheAction.get());
+            Assert.assertEquals(where, CALLER, seenByTheListener.get());
+            Assert.assertEquals(where, CALLER, this.threadContext.getTransient(CALLER_TRANSIENT));
+        }
     }
 
 }
