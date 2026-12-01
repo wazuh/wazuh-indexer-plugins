@@ -4,7 +4,7 @@ Wazuh Indexer uses the [OpenSearch Security plugin](https://docs.opensearch.org/
 
 ## Configuration files
 
-The configuration files for the security plugin are located under the `/etc/wazuh-indexer/opensearch-security/` directory by default.
+The configuration files for the security plugin are located under the `/etc/wazuh-indexer/wazuh-indexer-security/` directory by default.
 
 <div class="warning">
 

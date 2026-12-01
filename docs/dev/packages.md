@@ -95,13 +95,13 @@ it to `artifacts/dist/` under the name given with `-n`.
    read from `artifacts/plugins/`. The Security plugin is in the last list: it is installed from
    `artifacts/plugins/wazuh-indexer-security-<version>.<revision>.zip`, built from the
    [`wazuh-indexer-security`](plugins/security-plugin.md) fork, not from Maven Central. The plugin
-   installer leaves its configuration under `etc/wazuh-indexer/wazuh-indexer-security/`, and the
-   script moves it to `etc/wazuh-indexer/opensearch-security/`, where the plugin reads it.
+   installer leaves its configuration under `etc/wazuh-indexer/wazuh-indexer-security/`, where the
+   plugin reads it.
 3. Copies the Content Manager's Cyber Threat Intelligence (CTI) snapshots, when
    `artifacts/snapshots/` exists, into `plugins/wazuh-indexer-content-manager/snapshots/`.
 4. Installs the Wazuh Engine from the tarball in `artifacts/engine/` into `engine/`.
 5. Applies the Wazuh configuration. Once the Security plugin has created its default files in
-   `opensearch-security/`, the script appends Wazuh's `*.wazuh.yml` files to them (see
+   `wazuh-indexer-security/`, the script appends Wazuh's `*.wazuh.yml` files to them (see
    [Security](plugins/security.md)), deletes the demo users and role mappings the product does not
    use, replaces the `admin` and `kibanaserver` hashes with credential placeholders (see
    [How a password reaches the cluster](#how-a-password-reaches-the-cluster)) and disables
@@ -292,7 +292,7 @@ The package manager never overwrites a configuration file the operator changed. 
 handle the conflict differently:
 
 - **RPM** — the files marked `%config(noreplace)` in `%files`: `opensearch.yml`, `jvm.options`,
-  `log4j2.properties`, the `opensearch-security/` files, `/etc/sysconfig/wazuh-indexer` and a few
+  `log4j2.properties`, the `wazuh-indexer-security/` files, `/etc/sysconfig/wazuh-indexer` and a few
   others. An upgrade replaces an unmodified file. A modified one is kept, and when the packaged
   version changed, the new version is written beside it with the `.rpmnew` suffix. On erase, a
   modified file is saved with the `.rpmsave` suffix.
@@ -572,7 +572,7 @@ kept would be wrong.
 The purge deletes only what the package itself created:
 
 - `tmp/`, and each of the four directories once nothing else is left in it. On RPM,
-  `opensearch-security/` and the product directory go as well: rpm could not remove them while the
+  `wazuh-indexer-security/` and the product directory go as well: rpm could not remove them while the
   `.rpmsave` file and the engine's runtime files that `%postun` deletes were still in them.
 - `/tmp/hsperfdata_wazuh-indexer`, when the account owns it. A Java Virtual Machine (JVM) keeps
   its performance data there, and a node the SysV script starts runs outside the unit's private

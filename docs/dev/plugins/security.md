@@ -118,7 +118,7 @@ You can follow any of these paths:
 
 ### C. Applying the new configuration to an existing Wazuh Indexer deployment (using configuration files)
 
-1. Add the new configuration to the affected file within `/etc/wazuh-indexer/opensearch-security/`.
+1. Add the new configuration to the affected file within `/etc/wazuh-indexer/wazuh-indexer-security/`.
 2. Run the `/usr/share/wazuh-indexer/bin/indexer-security-init.sh` script to load the new configuration.
 
 <div class="warning">
