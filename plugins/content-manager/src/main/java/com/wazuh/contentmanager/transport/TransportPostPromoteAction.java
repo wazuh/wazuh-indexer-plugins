@@ -228,32 +228,75 @@ public class TransportPostPromoteAction
                                             new ResourceChangeEntry(
                                                     changes.getRules(), Constants.KEY_RULES, rulesToApply, rulesToDelete));
 
+                            ChangeCheck check = new ChangeCheck();
                             processAllResourceTypesAsync(
                                     entries,
                                     0,
                                     sourceSpace.toString(),
                                     targetSpace.toString(),
+                                    check,
                                     ActionListener.wrap(
-                                            v ->
-                                                    buildPayloadAndCapture(
-                                                            policyDocument,
-                                                            targetSpace,
-                                                            policyToApply,
-                                                            integrationsToApply,
-                                                            kvdbsToApply,
-                                                            decodersToApply,
-                                                            filtersToApply,
-                                                            rulesToApply,
-                                                            integrationsToDelete,
-                                                            kvdbsToDelete,
-                                                            decodersToDelete,
-                                                            filtersToDelete,
-                                                            rulesToDelete,
-                                                            spaceDiff,
-                                                            listener),
+                                            v -> {
+                                                if (respondToFailedCheck(check, listener)) {
+                                                    return;
+                                                }
+                                                buildPayloadAndCapture(
+                                                        policyDocument,
+                                                        targetSpace,
+                                                        policyToApply,
+                                                        integrationsToApply,
+                                                        kvdbsToApply,
+                                                        decodersToApply,
+                                                        filtersToApply,
+                                                        rulesToApply,
+                                                        integrationsToDelete,
+                                                        kvdbsToDelete,
+                                                        decodersToDelete,
+                                                        filtersToDelete,
+                                                        rulesToDelete,
+                                                        spaceDiff,
+                                                        listener);
+                                            },
                                             e -> respondWithError(listener, e)));
                         },
                         e -> respondWithError(listener, e)));
+    }
+
+    /**
+     * Answers a promotion whose changes do not fit the spaces, and tells whether it did.
+     *
+     * <p>Called once the gathering phase has looked up every change and before anything is written,
+     * so a rejected promotion leaves both spaces as they were. Ids missing from the space they must
+     * be in come first: they are all named in a single {@code 400}, since they usually come from a
+     * stale promotion preview and a fresh one fixes every one of them at once. Only when there is
+     * none, an {@code add} of an id the target space already holds keeps its {@code 409}, reporting
+     * the first one in processing order as it always did.
+     *
+     * <p>The check reflects the spaces as they were read: a change made to them between this check
+     * and the consolidation is not detected.
+     *
+     * @param check the outcome of the gathering phase.
+     * @param listener receives the {@code 400} or {@code 409}, if any.
+     * @return {@code true} when the promotion was answered and must stop.
+     */
+    private boolean respondToFailedCheck(
+            ChangeCheck check, ActionListener<MessageStatusResponse> listener) {
+        if (!check.missing.isEmpty()) {
+            String message =
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_STALE_CHANGES,
+                            String.join("; ", check.missing));
+            log.warn(Constants.W_LOG_VALIDATION_FAILED, message);
+            listener.onResponse(new MessageStatusResponse(message, RestStatus.BAD_REQUEST));
+            return true;
+        }
+        if (check.firstConflict != null) {
+            respondWithError(
+                    listener, new OpenSearchStatusException(check.firstConflict, RestStatus.CONFLICT));
+            return true;
+        }
+        return false;
     }
 
     private void buildPayloadAndCapture(
@@ -326,6 +369,7 @@ public class TransportPostPromoteAction
             int idx,
             String sourceSpace,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         if (idx >= entries.size()) {
             listener.onResponse(null);
@@ -347,8 +391,11 @@ public class TransportPostPromoteAction
                 entry.resourcesToDelete,
                 sourceSpace,
                 targetSpace,
+                check,
                 ActionListener.wrap(
-                        v -> processAllResourceTypesAsync(entries, idx + 1, sourceSpace, targetSpace, listener),
+                        v ->
+                                processAllResourceTypesAsync(
+                                        entries, idx + 1, sourceSpace, targetSpace, check, listener),
                         listener::onFailure));
     }
 
@@ -361,6 +408,7 @@ public class TransportPostPromoteAction
             Set<String> resourcesToDelete,
             String sourceSpace,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         if (idx >= items.size()) {
             listener.onResponse(null);
@@ -381,6 +429,7 @@ public class TransportPostPromoteAction
                                         resourcesToDelete,
                                         sourceSpace,
                                         targetSpace,
+                                        check,
                                         listener),
                         listener::onFailure);
 
@@ -393,15 +442,28 @@ public class TransportPostPromoteAction
                             resourcesToApply,
                             sourceSpace,
                             targetSpace,
+                            check,
                             next);
             case UPDATE ->
                     processUpdateAsync(
-                            resourceId, resourceType, indexName, resourcesToApply, sourceSpace, next);
+                            resourceId,
+                            resourceType,
+                            indexName,
+                            resourcesToApply,
+                            sourceSpace,
+                            targetSpace,
+                            check,
+                            next);
             case REMOVE ->
-                    processRemoveAsync(resourceId, indexName, resourcesToDelete, targetSpace, next);
+                    processRemoveAsync(
+                            resourceId, resourceType, indexName, resourcesToDelete, targetSpace, check, next);
         }
     }
 
+    /**
+     * Stages an {@code add}. An id missing from the source space is recorded in {@code check} and the
+     * target space is not looked at; an id the target space already holds is recorded as a conflict.
+     */
     private void processAddAsync(
             String resourceId,
             String indexName,
@@ -409,6 +471,7 @@ public class TransportPostPromoteAction
             Map<String, Map<String, Object>> resourcesToApply,
             String sourceSpace,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         this.spaceService.getDocumentAsync(
                 indexName,
@@ -417,13 +480,8 @@ public class TransportPostPromoteAction
                 ActionListener.wrap(
                         (Map<String, Object> sourceDoc) -> {
                             if (sourceDoc == null) {
-                                listener.onFailure(
-                                        new IOException(
-                                                "Resource '"
-                                                        + resourceId
-                                                        + "' not found in "
-                                                        + resourceType
-                                                        + " for ADD operation"));
+                                check.notInSpace(resourceType, SpaceDiff.Operation.ADD, resourceId, sourceSpace);
+                                listener.onResponse(null);
                                 return;
                             }
                             validateSourceSpace(sourceDoc, resourceId, sourceSpace);
@@ -441,14 +499,13 @@ public class TransportPostPromoteAction
                                                                     targetDoc.getOrDefault(Constants.KEY_SPACE, new HashMap<>());
                                                     String targetDocSpaceName = targetDocSpace.get(Constants.KEY_NAME);
                                                     if (targetSpace.equals(targetDocSpaceName)) {
-                                                        listener.onFailure(
-                                                                new OpenSearchStatusException(
-                                                                        "Resource '"
-                                                                                + resourceId
-                                                                                + "' already exists in target space '"
-                                                                                + targetSpace
-                                                                                + "', use UPDATE operation instead",
-                                                                        RestStatus.CONFLICT));
+                                                        check.conflict(
+                                                                "Resource '"
+                                                                        + resourceId
+                                                                        + "' already exists in target space '"
+                                                                        + targetSpace
+                                                                        + "', use UPDATE operation instead");
+                                                        listener.onResponse(null);
                                                         return;
                                                     }
                                                 }
@@ -460,37 +517,76 @@ public class TransportPostPromoteAction
                         listener::onFailure));
     }
 
+    /**
+     * Stages an {@code update}. An id missing from the source space, or present there but missing
+     * from the target space, is recorded in {@code check}: an update never creates a resource.
+     *
+     * <p>The policy is left out of that check: its id is matched against the source space's policy
+     * (see {@link #processPolicyUpdateAsync}) and the target policy is resolved by space, which
+     * always holds one.
+     */
     private void processUpdateAsync(
             String resourceId,
             String resourceType,
             String indexName,
             Map<String, Map<String, Object>> resourcesToApply,
             String sourceSpace,
+            String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
-        ActionListener<Map<String, Object>> docListener =
+        if (resourceType.equals(Constants.KEY_POLICY)) {
+            processPolicyUpdateAsync(
+                    resourceId,
+                    sourceSpace,
+                    ActionListener.wrap(
+                            (Map<String, Object> sourcePolicy) -> {
+                                if (sourcePolicy == null) {
+                                    listener.onFailure(
+                                            new IOException(
+                                                    "Resource '"
+                                                            + resourceId
+                                                            + "' not found in "
+                                                            + resourceType
+                                                            + " for UPDATE operation"));
+                                    return;
+                                }
+                                validateSourceSpace(sourcePolicy, resourceId, sourceSpace);
+                                resourcesToApply.put(resourceId, sourcePolicy);
+                                listener.onResponse(null);
+                            },
+                            listener::onFailure));
+            return;
+        }
+
+        this.spaceService.getDocumentAsync(
+                indexName,
+                sourceSpace,
+                resourceId,
                 ActionListener.wrap(
                         (Map<String, Object> sourceDoc) -> {
                             if (sourceDoc == null) {
-                                listener.onFailure(
-                                        new IOException(
-                                                "Resource '"
-                                                        + resourceId
-                                                        + "' not found in "
-                                                        + resourceType
-                                                        + " for UPDATE operation"));
+                                check.notInSpace(resourceType, SpaceDiff.Operation.UPDATE, resourceId, sourceSpace);
+                                listener.onResponse(null);
                                 return;
                             }
                             validateSourceSpace(sourceDoc, resourceId, sourceSpace);
-                            resourcesToApply.put(resourceId, sourceDoc);
-                            listener.onResponse(null);
-                        },
-                        listener::onFailure);
 
-        if (resourceType.equals(Constants.KEY_POLICY)) {
-            processPolicyUpdateAsync(resourceId, sourceSpace, docListener);
-        } else {
-            this.spaceService.getDocumentAsync(indexName, sourceSpace, resourceId, docListener);
-        }
+                            this.spaceService.getDocumentAsync(
+                                    indexName,
+                                    targetSpace,
+                                    resourceId,
+                                    ActionListener.wrap(
+                                            (Map<String, Object> targetDoc) -> {
+                                                if (targetDoc == null) {
+                                                    check.updateNotInTarget(resourceType, resourceId, targetSpace);
+                                                } else {
+                                                    resourcesToApply.put(resourceId, sourceDoc);
+                                                }
+                                                listener.onResponse(null);
+                                            },
+                                            listener::onFailure));
+                        },
+                        listener::onFailure));
     }
 
     /**
@@ -542,11 +638,14 @@ public class TransportPostPromoteAction
         return null;
     }
 
+    /** Stages a {@code remove}. An id missing from the target space is recorded in {@code check}. */
     private void processRemoveAsync(
             String resourceId,
+            String resourceType,
             String indexName,
             Set<String> resourcesToDelete,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         this.spaceService.getDocumentAsync(
                 indexName,
@@ -554,19 +653,22 @@ public class TransportPostPromoteAction
                 resourceId,
                 ActionListener.wrap(
                         (Map<String, Object> targetDoc) -> {
-                            if (targetDoc != null) {
-                                @SuppressWarnings("unchecked")
-                                Map<String, String> targetDocSpace =
-                                        (Map<String, String>)
-                                                targetDoc.getOrDefault(Constants.KEY_SPACE, new HashMap<>());
-                                String targetDocSpaceName = targetDocSpace.get(Constants.KEY_NAME);
-                                if (!targetSpace.equals(targetDocSpaceName)) {
-                                    log.warn(
-                                            Constants.W_LOG_RESOURCE_NOT_IN_TARGET_SPACE,
-                                            resourceId,
-                                            targetDocSpaceName,
-                                            targetSpace);
-                                }
+                            if (targetDoc == null) {
+                                check.notInSpace(resourceType, SpaceDiff.Operation.REMOVE, resourceId, targetSpace);
+                                listener.onResponse(null);
+                                return;
+                            }
+                            @SuppressWarnings("unchecked")
+                            Map<String, String> targetDocSpace =
+                                    (Map<String, String>)
+                                            targetDoc.getOrDefault(Constants.KEY_SPACE, new HashMap<>());
+                            String targetDocSpaceName = targetDocSpace.get(Constants.KEY_NAME);
+                            if (!targetSpace.equals(targetDocSpaceName)) {
+                                log.warn(
+                                        Constants.W_LOG_RESOURCE_NOT_IN_TARGET_SPACE,
+                                        resourceId,
+                                        targetDocSpaceName,
+                                        targetSpace);
                             }
                             resourcesToDelete.add(resourceId);
                             log.debug(Constants.D_LOG_RESOURCE_MARKED_FOR_DELETION, resourceId, targetSpace);
@@ -1607,6 +1709,45 @@ public class TransportPostPromoteAction
     private record EmptiedDetector(String detectorName, String culpritRule) {}
 
     // ── Inner classes ────────────────────────────────────────────────────────
+
+    /**
+     * What the gathering phase found wrong with the requested changes, in processing order (resource
+     * type order of the gathering phase, then payload order).
+     */
+    private static final class ChangeCheck {
+        /** One entry per change whose id is missing from the space it must be in. */
+        final List<String> missing = new ArrayList<>();
+
+        /** The message for the first {@code add} of an id the target space already holds, if any. */
+        String firstConflict;
+
+        void conflict(String message) {
+            if (this.firstConflict == null) {
+                this.firstConflict = message;
+            }
+        }
+
+        void notInSpace(String resourceType, SpaceDiff.Operation operation, String id, String space) {
+            this.missing.add(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_CHANGE_NOT_IN_SPACE,
+                            resourceType,
+                            operation,
+                            id,
+                            space));
+        }
+
+        void updateNotInTarget(String resourceType, String id, String targetSpace) {
+            this.missing.add(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_UPDATE_NOT_IN_TARGET,
+                            resourceType,
+                            id,
+                            targetSpace));
+        }
+    }
 
     private record ResourceChangeEntry(
             List<SpaceDiff.OperationItem> items,

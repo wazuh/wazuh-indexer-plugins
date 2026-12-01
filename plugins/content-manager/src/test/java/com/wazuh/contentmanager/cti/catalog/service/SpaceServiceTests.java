@@ -620,6 +620,102 @@ public class SpaceServiceTests extends OpenSearchTestCase {
                 query.contains(Constants.Q_DOCUMENT_ID));
     }
 
+    // ── Promotion lookups refuse partial results (wazuh-indexer-plugins#1852) ──
+
+    /** Answers every search with no hits, capturing the requests. */
+    private ArgumentCaptor<SearchRequest> mockEmptySearches() {
+        ArgumentCaptor<SearchRequest> searchCaptor = ArgumentCaptor.forClass(SearchRequest.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<SearchResponse>>getArgument(1)
+                                    .onResponse(emptySearchResponse());
+                            return null;
+                        })
+                .when(this.client)
+                .search(searchCaptor.capture(), any());
+        return searchCaptor;
+    }
+
+    /**
+     * The lookup by space the promotion checks every change with refuses partial results, so a {@code
+     * null} answer means the space does not hold the document, not that its shard failed.
+     */
+    public void testDocumentLookupBySpaceRefusesPartialResults() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+
+        AtomicReference<Map<String, Object>> found = new AtomicReference<>(Map.of());
+        this.policyHashService.getDocumentAsync(
+                RULE_IDX,
+                "test",
+                "rule-doc-id",
+                ActionListener.wrap(found::set, e -> fail(e.getMessage())));
+
+        assertNull(found.get());
+        assertEquals(Boolean.FALSE, searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /** The promotion writes resolve their target documents refusing partial results too. */
+    public void testPromotionWritesResolveRefusingPartialResults() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+        mockSuccessfulBulk();
+
+        this.policyHashService.promoteSpaceAsync(
+                RULE_IDX,
+                promotableResource("rule-doc-id"),
+                "test",
+                ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertEquals(Boolean.FALSE, searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /** The promotion deletions resolve their target documents refusing partial results too. */
+    public void testPromotionDeletesResolveRefusingPartialResults() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+
+        this.policyHashService.deleteResourcesAsync(
+                RULE_IDX,
+                Set.of("rule-doc-id"),
+                "test",
+                ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertEquals(Boolean.FALSE, searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /**
+     * The public lookup keeps the cluster default: its other callers (user overrides, policy update)
+     * are outside the promotion and keep their behaviour.
+     */
+    public void testPublicDocumentIdLookupKeepsTheClusterDefault() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+
+        this.policyHashService.findDocumentIdAsync(
+                RULE_IDX, "test", "rule-doc-id", ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertNull(searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /** A failed search fails the lookup by space; it is never answered as "not found". */
+    public void testFailedDocumentLookupBySpaceIsNotAnsweredAsNotFound() {
+        Exception failure = allShardsFailed(new NodeClosedException((DiscoveryNode) null));
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
+
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        this.policyHashService.getDocumentAsync(
+                RULE_IDX,
+                "test",
+                "rule-doc-id",
+                ActionListener.wrap(r -> fail("answered " + r), failed::set));
+
+        assertSame(failure, failed.get());
+    }
+
     // ── Engine payload (wazuh-indexer#2026) ──────────────────────────────────
 
     /**
