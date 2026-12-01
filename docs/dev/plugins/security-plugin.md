@@ -66,7 +66,13 @@ Install the zip on a Wazuh Indexer or OpenSearch 3.6.0 node to try it:
 bin/opensearch-plugin install file:///path/to/wazuh-indexer-security-5.0.0.0.zip
 ```
 
-The plugin expects its configuration under `opensearch-security/` in the node's configuration directory. A Wazuh Indexer package already provides it; on a bare OpenSearch node, copy the plugin's `config/` directory there or run `plugins/wazuh-indexer-security/tools/install_demo_configuration.sh` as the upstream developer guide describes.
+The plugin reads its configuration from `opensearch-security/` in the node's configuration directory, but `opensearch-plugin install` places a plugin's bundled configuration under the plugin's name, `wazuh-indexer-security/`. The Wazuh Indexer packages move it during assembly; on a bare OpenSearch node, move it yourself:
+
+```bash
+mv config/wazuh-indexer-security config/opensearch-security
+```
+
+Alternatively, run `plugins/wazuh-indexer-security/tools/install_demo_configuration.sh` as the upstream developer guide describes.
 
 The `build` task also installs the `tools/pre-commit` hook, which runs `spotlessCheck` before every commit.
 

@@ -94,7 +94,9 @@ it to `artifacts/dist/` under the name given with `-n`.
    `buildSrc/version.properties`; `internal_plugins`, built by `build.sh`; and `wazuh_plugins`,
    read from `artifacts/plugins/`. The Security plugin is in the last list: it is installed from
    `artifacts/plugins/wazuh-indexer-security-<version>.<revision>.zip`, built from the
-   [`wazuh-indexer-security`](plugins/security-plugin.md) fork, not from Maven Central.
+   [`wazuh-indexer-security`](plugins/security-plugin.md) fork, not from Maven Central. The plugin
+   installer leaves its configuration under `etc/wazuh-indexer/wazuh-indexer-security/`, and the
+   script moves it to `etc/wazuh-indexer/opensearch-security/`, where the plugin reads it.
 3. Copies the Content Manager's Cyber Threat Intelligence (CTI) snapshots, when
    `artifacts/snapshots/` exists, into `plugins/wazuh-indexer-content-manager/snapshots/`.
 4. Installs the Wazuh Engine from the tarball in `artifacts/engine/` into `engine/`.
