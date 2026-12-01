@@ -205,6 +205,9 @@ GET /promote?space=draft
   → Returns changes preview (adds, updates, deletes per content type)
 
 POST /promote
+  → Check every change against the spaces, before anything is written:
+      → 400 naming every id missing from the space it must be in
+      → 409 for an add of an id the target space already holds
   → Capture pre-promotion snapshots of target-space resources
   → Engine validates configuration (both draft → test and test → custom, when
     the changeset includes decoders, kvdbs, or filters, and also when it does

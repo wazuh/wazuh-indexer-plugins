@@ -866,17 +866,20 @@ public class SpaceService {
     /**
      * Asynchronously retrieves a document by its logical ID (document.id) within a space.
      *
+     * <p>The lookup refuses partial search results: a failed shard fails it instead of answering
+     * {@code null}, so {@code null} only ever means the space does not hold the document.
+     *
      * @param indexName The name of the index to search.
      * @param space The space name.
      * @param documentId The logical document ID.
-     * @param listener receives the document as a Map, or null if not found.
+     * @param listener receives the document as a Map, or null if the space does not hold it.
      */
     public void getDocumentAsync(
             String indexName,
             String space,
             String documentId,
             ActionListener<Map<String, Object>> listener) {
-        findDocumentIdAsync(
+        this.findCompleteDocumentIdAsync(
                 indexName,
                 space,
                 documentId,
@@ -893,6 +896,9 @@ public class SpaceService {
 
     /**
      * Asynchronously consolidates resources by applying ADD/UPDATE operations.
+     *
+     * <p>Each target document is resolved refusing partial search results, so a failed shard fails
+     * the write instead of indexing a second copy of a document it holds.
      *
      * @param indexName The index to update.
      * @param resourcesToConsolidate Map of resource ID (document.id) to resource document.
@@ -964,6 +970,9 @@ public class SpaceService {
 
     /**
      * Asynchronously deletes resources from the target space.
+     *
+     * <p>Each document is resolved refusing partial search results, so a failed shard fails the
+     * deletion instead of skipping a document it holds.
      *
      * @param indexName The index to delete from.
      * @param resourceIdsToDelete Set of resource IDs (document.id) to delete.
@@ -1045,7 +1054,7 @@ public class SpaceService {
             // nothing, and the policy is then indexed as a second policy document for the space.
             findPolicyIdAsync(spaceName, idListener);
         } else {
-            findDocumentIdAsync(indexName, spaceName, docIds.get(idx), idListener);
+            this.findCompleteDocumentIdAsync(indexName, spaceName, docIds.get(idx), idListener);
         }
     }
 
@@ -1150,6 +1159,30 @@ public class SpaceService {
      */
     public void findDocumentIdAsync(
             String indexName, String spaceName, String documentId, ActionListener<String> listener) {
+        this.findDocumentIdAsync(indexName, spaceName, documentId, false, listener);
+    }
+
+    /**
+     * Like {@link #findDocumentIdAsync(String, String, String, ActionListener)}, but refusing partial
+     * search results, so {@code null} only ever means the space does not hold the document.
+     *
+     * <p>With partial results, a failed shard answers "not found" for the documents it holds. The
+     * promotion reads that as a fact: it would report a change as not matching the spaces, index a
+     * duplicate instead of updating, skip a delete, or snapshot nothing for the rollback. A failed
+     * shard fails the lookup instead (wazuh-indexer-plugins#1852). The other callers keep the lenient
+     * lookup.
+     */
+    private void findCompleteDocumentIdAsync(
+            String indexName, String spaceName, String documentId, ActionListener<String> listener) {
+        this.findDocumentIdAsync(indexName, spaceName, documentId, true, listener);
+    }
+
+    private void findDocumentIdAsync(
+            String indexName,
+            String spaceName,
+            String documentId,
+            boolean complete,
+            ActionListener<String> listener) {
         SearchRequest searchRequest = new SearchRequest(indexName);
         SearchSourceBuilder sourceBuilder = new SearchSourceBuilder();
         sourceBuilder.query(
@@ -1159,6 +1192,9 @@ public class SpaceService {
         sourceBuilder.size(1);
         sourceBuilder.fetchSource(false);
         searchRequest.source(sourceBuilder);
+        if (complete) {
+            searchRequest.allowPartialSearchResults(false);
+        }
 
         this.client.search(
                 searchRequest,
