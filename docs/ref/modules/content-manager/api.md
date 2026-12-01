@@ -2263,6 +2263,28 @@ The `changes` object contains arrays for each content type (`policy`, `integrati
 
 The `policy` entry only accepts the `update` operation, and its `id` must be the source space policy's `document.id`, as returned by the preview — any other value is rejected. A space holds exactly one policy, and the promotion updates the target space's policy in place.
 
+#### Changes that do not match the spaces
+
+Before anything is written, every change is checked against the spaces:
+
+- `add` and `update` need the id in the source space.
+- `update` and `remove` need the id in the target space. An `update` never creates a resource: use `add`.
+
+If any change does not fit, usually because the preview is stale, nothing is promoted and the endpoint answers a single `400` that names every offending change. Refresh the preview with `GET /promote` and try again:
+
+```json
+{
+  "message": "The promotion does not match the content of the spaces: [kvdbs] add [00000000-0000-4000-8000-000000000000] is not in the 'draft' space; [rules] update [9f3b5c1e-2d4a-4b8e-9c6f-7a1d2e3f4b5c] is not in the 'test' space, use add. Refresh the promotion preview (GET /promote) and try again.",
+  "status": 400
+}
+```
+
+This check comes before the `409`: an `add` of an id the target space already holds answers `409` only when no change is missing from its space, and the `409` names the first such resource in processing order (`integrations`, `kvdbs`, `decoders`, `filters`, `rules`, then the order of the request).
+
+Two rejections are answered on their own, before this check, so the missing ids are not listed with them: a policy `id` that does not match the source space policy (the policy is not part of this check), and a promotion into `custom` that would leave a detector without enabled rules. If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
+
+A preview requested right after a resource is deleted from the `draft` space can still list it until the index refreshes, and promoting that preview answers this `400`. Requesting the preview again a moment later fixes it.
+
 #### Example request
 
 ```bash
@@ -2309,9 +2331,9 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 #### Status codes
 
 - **200** — promotion successful.
-- **400** — invalid request body, missing `space` field, a policy `id` that is not the space policy's `document.id`, or Engine validation failure.
+- **400** — invalid request body, missing `space` field, a policy `id` that is not the space policy's `document.id`, changes that do not match the spaces (see [Changes that do not match the spaces](#changes-that-do-not-match-the-spaces)), or Engine validation failure.
 - **403** — the user lacks a permission the promotion needs. When the refusal comes from Ruleset Management, the promotion is rolled back (see [Rollback on failure](#rollback-on-failure)).
-- **409** — a promoted resource already exists in the target space (use an `update` operation instead).
+- **409** — an `add` of a resource that already exists in the target space (use an `update` operation instead), when no change is missing from its space.
 - **500** — Engine communication error or internal error.
 
 ---

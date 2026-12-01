@@ -27,10 +27,13 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
@@ -38,14 +41,19 @@ import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 import org.junit.Assert;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import com.wazuh.contentmanager.action.MessageStatusResponse;
 import com.wazuh.contentmanager.action.PostPromoteRequest;
@@ -57,17 +65,23 @@ import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.utils.Constants;
+import org.mockito.ArgumentCaptor;
 
+import static com.wazuh.contentmanager.utils.TransientFailuresTests.allShardsFailed;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * Unit tests for {@link TransportPostPromoteAction}: its detector guard, its request validation,
- * and the Security Analytics sync of the consolidation phase.
+ * Unit tests for {@link TransportPostPromoteAction}: the detector guard, the policy id check, the
+ * check of each change against the spaces, request body validation, and the Security Analytics sync
+ * of the consolidation phase.
  */
 public class TransportPostPromoteActionTests extends OpenSearchTestCase {
 
@@ -307,6 +321,560 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         MessageStatusResponse response = promotePolicyUpdate("policy-doc-id");
 
         assertEquals(REACHED_PAYLOAD_BUILD, response.getMessage());
+    }
+
+    // ── Changes that do not fit the spaces (#1852) ───────────────────────────
+
+    private static final String DRAFT = "draft";
+    private static final String TEST = "test";
+
+    /** Resource types in the order a promotion processes them. */
+    private static final List<String> PROCESSING_ORDER =
+            List.of(
+                    Constants.KEY_POLICY,
+                    Constants.KEY_INTEGRATIONS,
+                    Constants.KEY_KVDBS,
+                    Constants.KEY_DECODERS,
+                    Constants.KEY_FILTERS,
+                    Constants.KEY_RULES);
+
+    /**
+     * A draft and a test space holding the given resources, behind a mocked {@link SpaceService}.
+     * Lookups resolve by (index, space, document.id), so an id held under one resource type is not
+     * found under another. The payload build is stubbed to fail with {@link #REACHED_PAYLOAD_BUILD},
+     * so a promotion that passes the gathering phase answers with that marker and nothing past it
+     * runs. Unstubbed {@link SpaceService} methods, the writes among them, never answer.
+     */
+    private static final class Spaces {
+        final SpaceService service = mock(SpaceService.class);
+        final EngineService engine = mock(EngineService.class);
+        final SecurityAnalyticsService securityAnalytics = mock(SecurityAnalyticsService.class);
+        final Client client = mock(Client.class);
+        private final Set<String> held = new HashSet<>();
+        private Exception lookupFailure;
+        private String failingSpace;
+        private final Map<String, Exception> failingLookups = new HashMap<>();
+
+        @SuppressWarnings("unchecked")
+        Spaces() {
+            when(this.service.getIndexForResourceType(anyString())).thenCallRealMethod();
+            doAnswer(
+                            invocation -> {
+                                String space = (String) invocation.getArguments()[0];
+                                ((ActionListener<Map<String, Object>>) invocation.getArguments()[1])
+                                        .onResponse(resource("policy-doc-id", space));
+                                return null;
+                            })
+                    .when(this.service)
+                    .getPolicy(anyString(), any(ActionListener.class));
+            doAnswer(
+                            invocation -> {
+                                Object[] args = invocation.getArguments();
+                                ActionListener<Map<String, Object>> listener =
+                                        (ActionListener<Map<String, Object>>) args[3];
+                                Exception failure = this.failingLookups.get(key(args));
+                                if (failure != null) {
+                                    listener.onFailure(failure);
+                                } else if (this.lookupFailure != null
+                                        && (this.failingSpace == null || this.failingSpace.equals(args[1]))) {
+                                    listener.onFailure(this.lookupFailure);
+                                } else if (this.holds(args)) {
+                                    listener.onResponse(resource((String) args[2], (String) args[1]));
+                                } else {
+                                    listener.onResponse(null);
+                                }
+                                return null;
+                            })
+                    .when(this.service)
+                    .getDocumentAsync(anyString(), anyString(), anyString(), any(ActionListener.class));
+            doAnswer(
+                            invocation -> {
+                                ((ActionListener<?>) invocation.getArguments()[10])
+                                        .onFailure(new IllegalArgumentException(REACHED_PAYLOAD_BUILD));
+                                return null;
+                            })
+                    .when(this.service)
+                    .buildEnginePayload(
+                            any(), anyString(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        }
+
+        /** Puts resources of {@code type} with the given ids in {@code space}. */
+        Spaces hold(String space, String type, String... ids) {
+            for (String id : ids) {
+                this.held.add(Constants.RESOURCE_INDICES.get(type) + "|" + space + "|" + id);
+            }
+            return this;
+        }
+
+        /** Makes every resource lookup fail with {@code failure}. */
+        Spaces failLookups(Exception failure) {
+            this.lookupFailure = failure;
+            return this;
+        }
+
+        /** Makes the resource lookups in {@code space} fail with {@code failure}. */
+        Spaces failLookupsIn(String space, Exception failure) {
+            this.failingSpace = space;
+            return this.failLookups(failure);
+        }
+
+        /**
+         * Makes the lookup of one resource of {@code type} in {@code space} fail with {@code failure}.
+         */
+        Spaces failLookup(String space, String type, String id, Exception failure) {
+            this.failingLookups.put(
+                    Constants.RESOURCE_INDICES.get(type) + "|" + space + "|" + id, failure);
+            return this;
+        }
+
+        private static String key(Object[] lookupArgs) {
+            return lookupArgs[0] + "|" + lookupArgs[1] + "|" + lookupArgs[2];
+        }
+
+        private boolean holds(Object[] lookupArgs) {
+            return this.held.contains(key(lookupArgs));
+        }
+
+        private static Map<String, Object> resource(String id, String space) {
+            return Map.of(
+                    Constants.KEY_DOCUMENT,
+                    Map.of(Constants.KEY_ID, id),
+                    Constants.KEY_SPACE,
+                    Map.of(Constants.KEY_NAME, space));
+        }
+
+        /**
+         * Promotes draft to test with the given changes, each written {@code type:operation:id}. The
+         * changes object lists the types in the order they first appear, then the remaining ones empty,
+         * so a test can order the payload differently from the processing order.
+         */
+        MessageStatusResponse promote(String... changes) {
+            Map<String, List<String>> byType = new LinkedHashMap<>();
+            for (String change : changes) {
+                String[] parts = change.split(":");
+                byType
+                        .computeIfAbsent(parts[0], k -> new ArrayList<>())
+                        .add("{\"operation\":\"" + parts[1] + "\",\"id\":\"" + parts[2] + "\"}");
+            }
+            PROCESSING_ORDER.forEach(type -> byType.putIfAbsent(type, List.of()));
+            String changesJson =
+                    byType.entrySet().stream()
+                            .map(e -> "\"" + e.getKey() + "\":[" + String.join(",", e.getValue()) + "]")
+                            .collect(Collectors.joining(","));
+
+            TransportPostPromoteAction action =
+                    new TransportPostPromoteAction(
+                            mock(TransportService.class),
+                            mock(ActionFilters.class),
+                            this.service,
+                            this.engine,
+                            this.securityAnalytics,
+                            this.client);
+            AtomicReference<MessageStatusResponse> response = new AtomicReference<>();
+            AtomicInteger answers = new AtomicInteger();
+            action.doExecute(
+                    mock(Task.class),
+                    new PostPromoteRequest("{\"space\":\"draft\",\"changes\":{" + changesJson + "}}"),
+                    ActionListener.wrap(
+                            r -> {
+                                answers.incrementAndGet();
+                                response.set(r);
+                            },
+                            e -> fail(e.getMessage())));
+            assertEquals("the promotion must be answered exactly once", 1, answers.get());
+            return response.get();
+        }
+
+        /**
+         * Asserts the promotion stopped in the gathering phase: no payload build, no write to the
+         * content indices, and no Engine, Security Analytics or client call.
+         */
+        @SuppressWarnings("unchecked")
+        void assertNothingPromoted() {
+            verify(this.service, never())
+                    .buildEnginePayload(
+                            any(), anyString(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            verify(this.service, never())
+                    .promoteSpaceAsync(anyString(), any(Map.class), anyString(), any(ActionListener.class));
+            verify(this.service, never())
+                    .deleteResourcesAsync(
+                            anyString(), any(Set.class), anyString(), any(ActionListener.class));
+            verify(this.service, never()).calculateAndUpdate(any(List.class), any(ActionListener.class));
+            verifyNoInteractions(this.engine, this.securityAnalytics, this.client);
+        }
+    }
+
+    /** The 400 answered for the given entries, in order. */
+    private static String staleChanges(String... entries) {
+        return String.format(
+                Locale.ROOT, Constants.E_400_PROMOTION_STALE_CHANGES, String.join("; ", entries));
+    }
+
+    /** An add of an id missing from the source space is a 400, not a 500. */
+    public void testAddOfIdMissingFromSourceIsRejected() {
+        Spaces spaces = new Spaces();
+
+        MessageStatusResponse response = spaces.promote("kvdbs:add:k1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[kvdbs] add [k1] is not in the 'draft' space"), response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /** An update of an id missing from the source space is a 400, not a 500. */
+    public void testUpdateOfIdMissingFromSourceIsRejected() {
+        Spaces spaces = new Spaces().hold(TEST, Constants.KEY_DECODERS, "d1");
+
+        MessageStatusResponse response = spaces.promote("decoders:update:d1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[decoders] update [d1] is not in the 'draft' space"), response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /** An update of an id the target space does not hold is a 400: it used to add the resource. */
+    public void testUpdateOfIdMissingFromTargetIsRejected() {
+        Spaces spaces = new Spaces().hold(DRAFT, Constants.KEY_RULES, "r1");
+
+        MessageStatusResponse response = spaces.promote("rules:update:r1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[rules] update [r1] is not in the 'test' space, use add"),
+                response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /** A remove of an id the target space does not hold is a 400: it used to pass with warnings. */
+    public void testRemoveOfIdMissingFromTargetIsRejected() {
+        Spaces spaces = new Spaces();
+
+        MessageStatusResponse response = spaces.promote("integrations:remove:i1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[integrations] remove [i1] is not in the 'test' space"),
+                response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * Every offending id is named in one message, in processing order (resource type, then payload
+     * order) whatever the order of the payload, and the message asks to refresh the preview.
+     */
+    public void testEveryOffendingIdIsNamedInOneMessage() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_RULES, "r1")
+                        .hold(DRAFT, Constants.KEY_FILTERS, "f1");
+
+        MessageStatusResponse response =
+                spaces.promote(
+                        "rules:update:r1",
+                        "filters:add:f1",
+                        "kvdbs:add:k1",
+                        "integrations:remove:i1",
+                        "decoders:update:d1",
+                        "kvdbs:add:k2");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                "The promotion does not match the content of the spaces: "
+                        + "[integrations] remove [i1] is not in the 'test' space; "
+                        + "[kvdbs] add [k1] is not in the 'draft' space; "
+                        + "[kvdbs] add [k2] is not in the 'draft' space; "
+                        + "[decoders] update [d1] is not in the 'draft' space; "
+                        + "[rules] update [r1] is not in the 'test' space, use add. "
+                        + "Refresh the promotion preview (GET /promote) and try again.",
+                response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * Valid changes processed before an offending one are not promoted: the whole promotion is
+     * refused before anything is written.
+     */
+    public void testValidChangesAreNotPromotedWhenOneIdIsMissing() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_RULES, "r1", "r2", "r3")
+                        .hold(TEST, Constants.KEY_RULES, "r1");
+
+        MessageStatusResponse response =
+                spaces.promote("rules:add:r2", "rules:add:r3", "rules:update:r1", "rules:add:r4");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[rules] add [r4] is not in the 'draft' space"), response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /** An id is looked up in its own resource type: a decoder's id does not satisfy a kvdb add. */
+    @SuppressWarnings("unchecked")
+    public void testIdIsLookedUpInItsOwnResourceType() {
+        Spaces spaces = new Spaces().hold(DRAFT, Constants.KEY_DECODERS, "x1");
+
+        MessageStatusResponse response = spaces.promote("kvdbs:add:x1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[kvdbs] add [x1] is not in the 'draft' space"), response.getMessage());
+        verify(spaces.service)
+                .getDocumentAsync(
+                        eq(Constants.INDEX_KVDBS), eq(DRAFT), eq("x1"), any(ActionListener.class));
+    }
+
+    /** An add of an id the target space already holds keeps its 409 and message. */
+    public void testAddOfIdAlreadyInTargetKeepsItsConflict() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_INTEGRATIONS, "i1")
+                        .hold(TEST, Constants.KEY_INTEGRATIONS, "i1");
+
+        MessageStatusResponse response = spaces.promote("integrations:add:i1");
+
+        assertEquals(RestStatus.CONFLICT, response.getStatus());
+        assertEquals(
+                "Resource 'i1' already exists in target space 'test', use UPDATE operation instead",
+                response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /** With several conflicting adds, the first one in processing order is reported, as before. */
+    public void testFirstConflictIsReported() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_INTEGRATIONS, "i1")
+                        .hold(TEST, Constants.KEY_INTEGRATIONS, "i1")
+                        .hold(DRAFT, Constants.KEY_RULES, "r1")
+                        .hold(TEST, Constants.KEY_RULES, "r1");
+
+        MessageStatusResponse response = spaces.promote("rules:add:r1", "integrations:add:i1");
+
+        assertEquals(RestStatus.CONFLICT, response.getStatus());
+        assertEquals(
+                "Resource 'i1' already exists in target space 'test', use UPDATE operation instead",
+                response.getMessage());
+
+        spaces.hold(DRAFT, Constants.KEY_RULES, "r2").hold(TEST, Constants.KEY_RULES, "r2");
+        response = spaces.promote("rules:add:r2", "rules:add:r1");
+
+        assertEquals(RestStatus.CONFLICT, response.getStatus());
+        assertEquals(
+                "Resource 'r2' already exists in target space 'test', use UPDATE operation instead",
+                response.getMessage());
+    }
+
+    /**
+     * Missing ids win over a conflicting add, whether the conflict is processed before or after them:
+     * a fresh preview fixes both.
+     */
+    public void testMissingIdWinsOverConflict() {
+        Spaces conflictFirst =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_INTEGRATIONS, "i1")
+                        .hold(TEST, Constants.KEY_INTEGRATIONS, "i1");
+        MessageStatusResponse response = conflictFirst.promote("integrations:add:i1", "rules:add:r9");
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[rules] add [r9] is not in the 'draft' space"), response.getMessage());
+        conflictFirst.assertNothingPromoted();
+
+        Spaces conflictLast =
+                new Spaces().hold(DRAFT, Constants.KEY_RULES, "r1").hold(TEST, Constants.KEY_RULES, "r1");
+        response = conflictLast.promote("kvdbs:add:k9", "rules:add:r1");
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[kvdbs] add [k9] is not in the 'draft' space"), response.getMessage());
+        conflictLast.assertNothingPromoted();
+    }
+
+    /**
+     * An add of an id missing from the source space but present in the target space is a 400: the
+     * source is checked first, and "use UPDATE" would fail too.
+     */
+    public void testAddMissingFromSourceButInTargetIsRejected() {
+        Spaces spaces = new Spaces().hold(TEST, Constants.KEY_KVDBS, "k1");
+
+        MessageStatusResponse response = spaces.promote("kvdbs:add:k1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[kvdbs] add [k1] is not in the 'draft' space"), response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * A promotion whose every change fits the spaces goes past the gathering phase, with each change
+     * staged: adds and updates to apply, removes to delete.
+     */
+    @SuppressWarnings("unchecked")
+    public void testValidPromotionReachesThePayloadBuild() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_INTEGRATIONS, "i2")
+                        .hold(DRAFT, Constants.KEY_DECODERS, "d1")
+                        .hold(TEST, Constants.KEY_DECODERS, "d1")
+                        .hold(TEST, Constants.KEY_KVDBS, "k1");
+
+        MessageStatusResponse response =
+                spaces.promote(
+                        "policy:update:policy-doc-id",
+                        "integrations:add:i2",
+                        "decoders:update:d1",
+                        "kvdbs:remove:k1");
+
+        assertEquals(REACHED_PAYLOAD_BUILD, response.getMessage());
+        ArgumentCaptor<Map<String, Map<String, Object>>> integrationsToApply =
+                ArgumentCaptor.forClass(Map.class);
+        ArgumentCaptor<Map<String, Map<String, Object>>> decodersToApply =
+                ArgumentCaptor.forClass(Map.class);
+        ArgumentCaptor<Set<String>> kvdbsToDelete = ArgumentCaptor.forClass(Set.class);
+        verify(spaces.service)
+                .buildEnginePayload(
+                        any(),
+                        anyString(),
+                        integrationsToApply.capture(),
+                        any(),
+                        decodersToApply.capture(),
+                        any(),
+                        any(),
+                        kvdbsToDelete.capture(),
+                        any(),
+                        any(),
+                        any());
+        assertEquals(Set.of("i2"), integrationsToApply.getValue().keySet());
+        assertEquals(Set.of("d1"), decodersToApply.getValue().keySet());
+        assertEquals(Set.of("k1"), kvdbsToDelete.getValue());
+    }
+
+    /** An update missing from both spaces is reported once, as missing from the source space. */
+    public void testUpdateMissingFromBothSpacesIsReportedOnce() {
+        Spaces spaces = new Spaces();
+
+        MessageStatusResponse response = spaces.promote("rules:update:r1");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                staleChanges("[rules] update [r1] is not in the 'draft' space"), response.getMessage());
+        // The target space is not looked at once the source space misses the id.
+        verify(spaces.service, never())
+                .getDocumentAsync(eq(Constants.INDEX_RULES), eq(TEST), eq("r1"), any(ActionListener.class));
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * A policy id that does not match the source policy keeps its own 400 (#2006), answered before
+     * any missing id is reported: the policy is processed first and is not part of the check.
+     */
+    public void testPolicyIdMismatchIsAnsweredBeforeMissingIds() {
+        Spaces spaces = new Spaces();
+
+        MessageStatusResponse response =
+                spaces.promote("kvdbs:add:k9", "policy:update:not-the-policy-id");
+
+        assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_POLICY_ID_MISMATCH,
+                        "not-the-policy-id",
+                        DRAFT,
+                        "policy-doc-id"),
+                response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * A lookup that fails is answered as the error it is, not reported as a missing id: an unreadable
+     * index says nothing about what the space holds.
+     */
+    public void testLookupFailureIsNotReportedAsMissingId() {
+        Spaces spaces = new Spaces().failLookups(new IOException("search failed"));
+
+        MessageStatusResponse response = spaces.promote("rules:add:r1");
+
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
+        assertEquals(Constants.E_500_INTERNAL_SERVER_ERROR, response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /** The same holds for the target-space lookup of an update, which is new with this check. */
+    public void testTargetLookupFailureOfUpdateIsNotReportedAsMissingId() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_RULES, "r1")
+                        .failLookupsIn(TEST, new IOException("search failed"));
+
+        MessageStatusResponse response = spaces.promote("rules:update:r1");
+
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
+        assertEquals(Constants.E_500_INTERNAL_SERVER_ERROR, response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * A lookup that fails after a conflict and a missing id were already found wins over both: the
+     * payload could not be checked whole, so neither the 409 nor a 400 naming only part of the
+     * offending ids is answered.
+     */
+    public void testLookupFailureWinsOverFoundConflictAndMissingId() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_INTEGRATIONS, "i1")
+                        .hold(TEST, Constants.KEY_INTEGRATIONS, "i1")
+                        .failLookup(
+                                DRAFT,
+                                Constants.KEY_RULES,
+                                "r1",
+                                allShardsFailed(new NodeClosedException((DiscoveryNode) null)));
+
+        MessageStatusResponse response =
+                spaces.promote("integrations:add:i1", "kvdbs:add:k9", "rules:add:r1");
+
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
+        assertEquals(Constants.E_500_INTERNAL_SERVER_ERROR, response.getMessage());
+        spaces.assertNothingPromoted();
+    }
+
+    /**
+     * A lookup the cluster rejects for load keeps the status of that rejection: it is a read error,
+     * not a missing id, and the client can retry.
+     */
+    public void testRejectedLookupKeepsItsStatus() {
+        Spaces spaces =
+                new Spaces()
+                        .hold(DRAFT, Constants.KEY_RULES, "r1")
+                        .failLookup(
+                                TEST,
+                                Constants.KEY_RULES,
+                                "r1",
+                                allShardsFailed(new OpenSearchRejectedExecutionException("search queue full")));
+
+        MessageStatusResponse response = spaces.promote("rules:update:r1");
+
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, response.getStatus());
+        assertFalse(response.getMessage().contains("Refresh the promotion preview"));
+        spaces.assertNothingPromoted();
+    }
+
+    /** A lookup refused for lack of permissions keeps its 403: it is not a missing id either. */
+    public void testUnauthorizedLookupKeepsItsStatus() {
+        Spaces spaces =
+                new Spaces()
+                        .failLookup(
+                                DRAFT,
+                                Constants.KEY_KVDBS,
+                                "k1",
+                                new OpenSearchSecurityException("no permissions", RestStatus.FORBIDDEN));
+
+        MessageStatusResponse response = spaces.promote("kvdbs:add:k1");
+
+        assertEquals(RestStatus.FORBIDDEN, response.getStatus());
+        assertEquals("no permissions", response.getMessage());
+        spaces.assertNothingPromoted();
     }
 
     // ── Request body validation (#1668) ──────────────────────────────────────

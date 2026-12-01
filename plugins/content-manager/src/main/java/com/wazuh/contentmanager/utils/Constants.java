@@ -109,6 +109,14 @@ public class Constants {
     public static final String E_PROMOTION_SAP_REFUSED =
             "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
 
+    public static final String E_400_PROMOTION_STALE_CHANGES =
+            "The promotion does not match the content of the spaces: %s. "
+                    + "Refresh the promotion preview (GET /promote) and try again.";
+    public static final String E_400_PROMOTION_CHANGE_NOT_IN_SPACE =
+            "[%s] %s [%s] is not in the '%s' space";
+    public static final String E_400_PROMOTION_UPDATE_NOT_IN_TARGET =
+            "[%s] update [%s] is not in the '%s' space, use add";
+
     public static final String E_400_NO_OFFLINE_SNAPSHOTS =
             "No snapshot file to load in [%s] on node [%s]. Place the new snapshot files in that"
                     + " directory, on every node, before requesting an offline update.";
