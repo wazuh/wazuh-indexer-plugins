@@ -23,6 +23,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.action.ActionListener;
@@ -273,5 +274,23 @@ public final class TransportActionHelper {
                     engineResponse.getStatus());
         }
         return engineResponse;
+    }
+
+    /**
+     * Runs {@code action} with the plugin's thread context, and restores the caller's context on this
+     * thread once it returns.
+     *
+     * <p>For undoing a change the caller has just made in Security Analytics when the content write
+     * that follows it is refused. The undo needs permissions the caller may not hold, such as a rule
+     * delete after a rule create, and it only puts back what was there before the request.
+     *
+     * @param client the client whose thread context is switched.
+     * @param action the work to run as the plugin.
+     */
+    public static void runAsPlugin(Client client, Runnable action) {
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            action.run();
+        }
     }
 }

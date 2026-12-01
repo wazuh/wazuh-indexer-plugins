@@ -947,6 +947,8 @@ public class Constants {
             "Security Analytics rollback: deleted {} [{}] from space [{}]";
     public static final String D_LOG_SAP_ROLLBACK_RESTORED =
             "Security Analytics rollback: restored {} [{}] in space [{}]";
+    public static final String W_LOG_SAP_UNDO_FAILED =
+            "Failed to undo the Security Analytics change of {} [{}] after its content write failed: {}";
     public static final String W_LOG_SAP_ROLLBACK_FAILED =
             "Security Analytics rollback failed for {} [{}]: {}";
     public static final String D_LOG_SAP_ROLLBACK_RESTORED_DELETED =
