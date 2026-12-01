@@ -29,10 +29,14 @@ import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.opensearch.action.admin.indices.stats.IndicesStatsRequest;
+import org.opensearch.action.admin.indices.stats.ShardStats;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteRequest;
+import org.opensearch.action.get.MultiGetItemResponse;
+import org.opensearch.action.get.MultiGetRequest;
 import org.opensearch.action.search.ClearScrollRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
@@ -43,6 +47,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.VersionType;
+import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.reindex.BulkByScrollResponse;
 import org.opensearch.index.reindex.ReindexAction;
@@ -51,6 +56,7 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.fetch.subphase.FetchSourceContext;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -488,10 +494,14 @@ public abstract class AliasedIndex extends WazuhIndex {
      * @param source the physical index to copy from.
      * @param destination the physical index to copy into.
      * @param plan what earlier passes learned, applied to this one and extended by it.
+     * @param fromSeqNo when not null, only the documents written at or after this sequence number are
+     *     read: a catch-up after a full copy only needs what changed since the copy started, and
+     *     reading everything again is what would otherwise fill the write-blocked window.
      * @throws IllegalStateException if the copy cannot finish.
      * @throws IOException if the shipped template cannot be read.
      */
-    public void copyDocuments(String source, String destination, CopyPlan plan) throws IOException {
+    public void copyDocuments(String source, String destination, CopyPlan plan, Long fromSeqNo)
+            throws IOException {
         while (true) {
             ReindexRequest request =
                     new ReindexRequest()
@@ -508,10 +518,15 @@ public abstract class AliasedIndex extends WazuhIndex {
                                 STRIP_SCRIPT,
                                 Map.of("paths", new ArrayList<>(plan.strippedPaths))));
             }
-            if (!plan.rejected.isEmpty()) {
-                request.setSourceQuery(
-                        QueryBuilders.boolQuery()
-                                .mustNot(QueryBuilders.idsQuery().addIds(plan.rejected.toArray(new String[0]))));
+            if (!plan.rejected.isEmpty() || fromSeqNo != null) {
+                BoolQueryBuilder query = QueryBuilders.boolQuery();
+                if (fromSeqNo != null) {
+                    query.filter(QueryBuilders.rangeQuery("_seq_no").gte(fromSeqNo));
+                }
+                if (!plan.rejected.isEmpty()) {
+                    query.mustNot(QueryBuilders.idsQuery().addIds(plan.rejected.toArray(new String[0])));
+                }
+                request.setSourceQuery(query);
             }
             BulkByScrollResponse response =
                     this.client.execute(ReindexAction.INSTANCE, request).actionGet();
@@ -541,9 +556,14 @@ public abstract class AliasedIndex extends WazuhIndex {
                         plan.rejected.size());
                 return;
             }
+            // What the plan held before this pass: a rejection it already answers means the answer
+            // did not work, while one answered by this very pass is simply another document of the
+            // same batch.
+            Set<String> strippedBefore = new LinkedHashSet<>(plan.strippedPaths);
+            Set<String> lenientBefore = new LinkedHashSet<>(plan.lenientFields);
             boolean learned = false;
             for (BulkItemResponse.Failure failure : failures) {
-                learned |= this.learn(source, destination, failure, plan);
+                learned |= this.learn(source, destination, failure, plan, strippedBefore, lenientBefore);
             }
             if (!learned) {
                 // Every rejection of this pass was already answered; another pass cannot progress.
@@ -574,10 +594,19 @@ public abstract class AliasedIndex extends WazuhIndex {
     /**
      * Turns one rejection into something the next pass does differently.
      *
-     * @return true when the plan changed; false when the rejection was already answered.
+     * @param strippedBefore the paths the plan stripped before this pass.
+     * @param lenientBefore the fields the plan had made lenient before this pass.
+     * @return true when this pass answered the rejection, by a new entry in the plan or by one this
+     *     same pass added for another document of the batch; false when the plan already answered it
+     *     before this pass, so the answer did not work.
      */
     private boolean learn(
-            String source, String destination, BulkItemResponse.Failure failure, CopyPlan plan)
+            String source,
+            String destination,
+            BulkItemResponse.Failure failure,
+            CopyPlan plan,
+            Set<String> strippedBefore,
+            Set<String> lenientBefore)
             throws IOException {
         String message = failure.getMessage();
         Matcher strict = STRICT_REJECTION.matcher(message);
@@ -586,6 +615,9 @@ public abstract class AliasedIndex extends WazuhIndex {
                     "_doc".equals(strict.group(2))
                             ? strict.group(1)
                             : strict.group(2) + "." + strict.group(1);
+            if (strippedBefore.contains(path)) {
+                return false;
+            }
             if (plan.strippedPaths.add(path)) {
                 log.warn(
                         "The shipped mappings of [{}] do not declare the field [{}] that documents of [{}] carry. It is stripped from the documents copied into [{}].",
@@ -593,15 +625,20 @@ public abstract class AliasedIndex extends WazuhIndex {
                         path,
                         source,
                         destination);
-                return true;
             }
-            return false;
+            return true;
         }
         Matcher parse = PARSE_REJECTION.matcher(message);
         if (parse.find() && LENIENT_TYPES.contains(parse.group(2))) {
             String path = parse.group(1);
+            if (lenientBefore.contains(path)) {
+                return false;
+            }
+            if (plan.lenientFields.contains(path)) {
+                return true;
+            }
             Map<String, Object> declared = this.fieldDefinition(path);
-            if (declared != null && !plan.lenientFields.contains(path)) {
+            if (declared != null) {
                 this.setIgnoreMalformed(destination, path, declared, true);
                 plan.lenientFields.add(path);
                 log.warn(
@@ -795,13 +832,40 @@ public abstract class AliasedIndex extends WazuhIndex {
     }
 
     /**
+     * Returns the sequence number a catch-up copy can start from: the highest one every primary shard
+     * of the index has assigned so far, the lowest of them when there are several. Every write
+     * accepted after this call gets a higher number on its shard, so a copy from it misses nothing
+     * written later. The index must be refreshed right before, so that everything at or below the
+     * number is visible to the copy that runs next.
+     *
+     * @param physical the concrete index.
+     * @return the sequence number, or null when the index reports no primary.
+     */
+    public Long maxSeqNo(String physical) {
+        Long floor = null;
+        for (ShardStats shard :
+                this.client
+                        .admin()
+                        .indices()
+                        .stats(new IndicesStatsRequest().indices(physical))
+                        .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()))
+                        .getShards()) {
+            if (shard.getShardRouting().primary() && shard.getSeqNoStats() != null) {
+                long max = shard.getSeqNoStats().getMaxSeqNo();
+                floor = floor == null ? max : Math.min(floor, max);
+            }
+        }
+        return floor;
+    }
+
+    /**
      * Removes from the spare the documents that no longer exist in the live index: those deleted from
      * it while the first, unblocked copy ran, which a copy by version cannot notice. Meant to run
      * under the write block, after the catch-up copy, so the live index is stable and the spare ends
      * as an exact copy of it.
      *
      * <p>The ids of the spare are read page by page with a scroll, each page is looked up in the live
-     * index in one query, and the ids absent from it are deleted from the spare in one bulk.
+     * index in one multi-get, and the ids absent from it are deleted from the spare in one bulk.
      *
      * @param live the concrete index the alias points at.
      * @param spare the concrete index being rebuilt.
@@ -830,19 +894,25 @@ public abstract class AliasedIndex extends WazuhIndex {
                     ids.add(hit.getId());
                 }
                 Set<String> present = new HashSet<>();
-                SearchResponse found =
-                        this.client
-                                .search(
-                                        new SearchRequest(live)
-                                                .source(
-                                                        new SearchSourceBuilder()
-                                                                .size(ids.size())
-                                                                .fetchSource(false)
-                                                                .query(
-                                                                        QueryBuilders.idsQuery().addIds(ids.toArray(new String[0])))))
-                                .actionGet(timeout);
-                for (SearchHit hit : found.getHits().getHits()) {
-                    present.add(hit.getId());
+                MultiGetRequest lookup = new MultiGetRequest();
+                for (String id : ids) {
+                    lookup.add(
+                            new MultiGetRequest.Item(live, id)
+                                    .fetchSourceContext(FetchSourceContext.DO_NOT_FETCH_SOURCE));
+                }
+                for (MultiGetItemResponse item : this.client.multiGet(lookup).actionGet(timeout)) {
+                    if (item.isFailed()) {
+                        throw new IllegalStateException(
+                                "looking up ["
+                                        + item.getId()
+                                        + "] in ["
+                                        + live
+                                        + "] failed: "
+                                        + item.getFailure().getMessage());
+                    }
+                    if (item.getResponse().isExists()) {
+                        present.add(item.getId());
+                    }
                 }
                 BulkRequest deletions = new BulkRequest();
                 for (String id : ids) {

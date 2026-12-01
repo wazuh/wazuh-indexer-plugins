@@ -333,10 +333,17 @@ public class SchemaUpgrader {
 
         // What the copies learn about the documents the shipped mappings reject.
         AliasedIndex.CopyPlan plan = new AliasedIndex.CopyPlan();
+        // Where the writes that reach the live index during the first copy start, so the catch-up
+        // reads only them. The live index is refreshed first: a write acknowledged but not yet
+        // refreshed is invisible to the copy, and its sequence number would sit below the floor.
+        // Unknown on a resume: the catch-up then reads everything again.
+        Long sinceSeqNo = null;
         if (!copied) {
             // The first copy, with writes still flowing to the live index.
             try {
-                index.copyDocuments(live, spare, plan);
+                index.refresh(live);
+                sinceSeqNo = index.maxSeqNo(live);
+                index.copyDocuments(live, spare, plan, null);
             } catch (Exception e) {
                 this.discardSpare(index, spare, e);
                 throw e;
@@ -349,7 +356,7 @@ public class SchemaUpgrader {
             // The block stops new writes; the ones acknowledged in the last refresh interval are
             // still invisible to a search, and to the reindex, until the index is refreshed.
             index.refresh(live);
-            index.copyDocuments(live, spare, plan);
+            index.copyDocuments(live, spare, plan, sinceSeqNo);
             // A copy by version cannot notice a document deleted from the live index while the
             // first, unblocked copy ran; it would come back after the flip.
             index.purgeDeletedDocuments(live, spare);

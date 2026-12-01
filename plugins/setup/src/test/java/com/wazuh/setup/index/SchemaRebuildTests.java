@@ -26,9 +26,16 @@ import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.opensearch.action.admin.indices.stats.IndicesStatsRequest;
+import org.opensearch.action.admin.indices.stats.IndicesStatsResponse;
+import org.opensearch.action.admin.indices.stats.ShardStats;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
+import org.opensearch.action.get.GetResponse;
+import org.opensearch.action.get.MultiGetItemResponse;
+import org.opensearch.action.get.MultiGetRequest;
+import org.opensearch.action.get.MultiGetResponse;
 import org.opensearch.action.search.ClearScrollRequest;
 import org.opensearch.action.search.ClearScrollResponse;
 import org.opensearch.action.search.SearchRequest;
@@ -42,6 +49,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
@@ -51,6 +59,7 @@ import org.opensearch.index.reindex.BulkByScrollResponse;
 import org.opensearch.index.reindex.ReindexAction;
 import org.opensearch.index.reindex.ReindexRequest;
 import org.opensearch.index.reindex.ScrollableHitSource;
+import org.opensearch.index.seqno.SeqNoStats;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.test.OpenSearchTestCase;
@@ -146,6 +155,7 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         when(this.statusIndex.getIndexRecord(anyString())).thenReturn(Optional.empty());
 
         this.stubAcknowledged();
+        this.stubStats();
         this.stubCount();
         this.stubReindex();
     }
@@ -256,8 +266,13 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         assertEquals(SLOT_B, create.getValue().index());
         assertEquals("true", create.getValue().settings().get(HIDDEN));
 
-        // Two copies, both incremental by version and tolerant to version conflicts.
+        // Two copies, both incremental by version and tolerant to version conflicts; the catch-up
+        // reads only what was written since the first copy started.
         assertEquals(2, this.reindexRequests.size());
+        assertNull(this.reindexRequests.get(0).getSearchRequest().source().query());
+        String catchUp =
+                String.valueOf(this.reindexRequests.get(1).getSearchRequest().source().query());
+        assertTrue(catchUp, catchUp.contains("\"_seq_no\"") && catchUp.contains("1234"));
         for (ReindexRequest request : this.reindexRequests) {
             assertArrayEquals(new String[] {SLOT_A}, request.getSearchRequest().indices());
             assertEquals(SLOT_B, request.getDestination().index());
@@ -294,6 +309,10 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
 
         InOrder order = inOrder(this.client, this.indicesAdminClient);
         order.verify(this.indicesAdminClient).create(any(CreateIndexRequest.class));
+        // The live index is refreshed before the floor of the catch-up is read, so everything at or
+        // below it is visible to the first copy.
+        order.verify(this.indicesAdminClient).refresh(any(RefreshRequest.class));
+        order.verify(this.indicesAdminClient).stats(any(IndicesStatsRequest.class));
         order.verify(this.client).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
         order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
         // Writes acknowledged before the block become visible to the catch-up copy.
@@ -405,7 +424,7 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
             assertNotNull(request.getScript());
             assertEquals(AliasedIndex.STRIP_SCRIPT, request.getScript().getIdOrCode());
             assertEquals(List.of("legacy", "a.b.x"), request.getScript().getParams().get("paths"));
-            assertNull(request.getSearchRequest().source().query());
+            assertFalse(String.valueOf(request.getSearchRequest().source().query()).contains("ids"));
         }
         assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
         assertEquals(SchemaStatus.UP_TO_DATE, result.status());
@@ -451,7 +470,9 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         order.verify(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
         order.verify(this.indicesAdminClient).aliases(any(IndicesAliasesRequest.class));
         assertEquals(3, this.reindexRequests.size());
-        assertNull(this.reindexRequests.get(2).getSearchRequest().source().query());
+        assertFalse(
+                String.valueOf(this.reindexRequests.get(2).getSearchRequest().source().query())
+                        .contains("ids"));
         assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
         assertEquals(SchemaStatus.UP_TO_DATE, result.status());
     }
@@ -698,6 +719,49 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         assertTrue(result.isPending());
     }
 
+    /**
+     * Every document of a batch rejected on the same field is answered by the one leniency that pass
+     * adds; none of them is excluded. A rejection the plan already answered before the pass means the
+     * answer did not work and stops the copy.
+     */
+    public void testABatchRejectedOnOneFieldIsAnsweredByOneLeniency() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.counts.put(SLOT_B, 10L);
+        this.reindexResponses.add(
+                copyResponse(parseRejection("d1"), parseRejection("d2"), parseRejection("d3")));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        verify(this.indicesAdminClient, times(2)).putMapping(any(PutMappingRequest.class));
+        assertEquals(3, this.reindexRequests.size());
+        assertNull(this.reindexRequests.get(1).getSearchRequest().source().query());
+        assertArrayEquals(new String[] {SLOT_A}, this.deletesSent().get(0).indices());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+    }
+
+    /** The leniency added by a previous pass did not stop the rejection: the copy fails. */
+    public void testARejectionTheLeniencyDidNotStopFailsTheCopy() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.reindexResponses.add(copyResponse(parseRejection("d1")));
+        this.reindexResponses.add(copyResponse(parseRejection("d1")));
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+    }
+
+    /** Builds the rejection of a value the new long type of {@code count} does not fit. */
+    private static BulkItemResponse.Failure parseRejection(String id) {
+        return new BulkItemResponse.Failure(
+                SLOT_B,
+                id,
+                new IllegalArgumentException(
+                        "failed to parse field [count] of type [long] in document with id '" + id + "'"));
+    }
+
     /** Builds the rejection of a document carrying a field the strict mappings do not declare. */
     private static BulkItemResponse.Failure strictRejection(String id, String field, String within) {
         return new BulkItemResponse.Failure(
@@ -745,6 +809,21 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
                             doReturn(response).when(future).actionGet();
                             return future;
                         });
+    }
+
+    /** Stubs the shard stats of the live index: one primary whose highest sequence number is 1234. */
+    @SuppressWarnings("unchecked")
+    private void stubStats() {
+        ShardRouting routing = mock(ShardRouting.class);
+        doReturn(true).when(routing).primary();
+        ShardStats shard = mock(ShardStats.class);
+        doReturn(routing).when(shard).getShardRouting();
+        doReturn(new SeqNoStats(1234, 1234, 1234)).when(shard).getSeqNoStats();
+        IndicesStatsResponse stats = mock(IndicesStatsResponse.class);
+        doReturn(new ShardStats[] {shard}).when(stats).getShards();
+        ActionFuture<IndicesStatsResponse> future = mock(ActionFuture.class);
+        doReturn(stats).when(future).actionGet(anyLong());
+        doReturn(future).when(this.indicesAdminClient).stats(any(IndicesStatsRequest.class));
     }
 
     /** Stubs acknowledged create, delete, settings, alias and refresh calls. */
@@ -805,10 +884,6 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
                             if (request.scroll() != null) {
                                 ids = this.spareIds;
                                 scrollId = "scroll-1";
-                            } else if (request.source() != null && request.source().query() != null) {
-                                ids = new ArrayList<>(this.liveIds);
-                                ids.retainAll(
-                                        ((org.opensearch.index.query.IdsQueryBuilder) request.source().query()).ids());
                             } else {
                                 ids = List.of();
                             }
@@ -843,6 +918,22 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
                             when(response.getScrollId()).thenReturn("scroll-1");
                             ActionFuture<SearchResponse> future = mock(ActionFuture.class);
                             doReturn(response).when(future).actionGet(anyLong());
+                            return future;
+                        });
+        when(this.client.multiGet(any(MultiGetRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            MultiGetRequest request = invocation.getArgument(0);
+                            MultiGetItemResponse[] items = new MultiGetItemResponse[request.getItems().size()];
+                            for (int i = 0; i < items.length; i++) {
+                                String id = request.getItems().get(i).id();
+                                GetResponse got = mock(GetResponse.class);
+                                doReturn(this.liveIds.contains(id)).when(got).isExists();
+                                doReturn(id).when(got).getId();
+                                items[i] = new MultiGetItemResponse(got, null);
+                            }
+                            ActionFuture<MultiGetResponse> future = mock(ActionFuture.class);
+                            doReturn(new MultiGetResponse(items)).when(future).actionGet(anyLong());
                             return future;
                         });
         ActionFuture<ClearScrollResponse> cleared = mock(ActionFuture.class);
