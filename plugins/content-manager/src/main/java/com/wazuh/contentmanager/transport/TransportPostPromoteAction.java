@@ -23,11 +23,13 @@ import com.fasterxml.jackson.databind.exc.ValueInstantiationException;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.OpenSearchSecurityException;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.common.inject.Inject;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.rest.RestStatus;
@@ -778,6 +780,7 @@ public class TransportPostPromoteAction
                                 return;
                             }
                             log.debug(Constants.D_LOG_ENGINE_VALIDATION_COMPLETE, targetSpace);
+                            context.engineLoaded = true;
                             consolidateChangesAsync(context, listener);
                         },
                         listener::onFailure));
@@ -866,10 +869,11 @@ public class TransportPostPromoteAction
 
     /**
      * Sends the promoted rules and integrations to Security Analytics, one at a time. A resource that
-     * Security Analytics refuses for lack of permissions is recorded in {@link
+     * Security Analytics refuses (see {@link #isRefusal}) is recorded in {@link
      * PromotionContext#sapRefusals} and the sync goes on with the next one, so the answer can name
      * every refused resource; the caller rolls the promotion back when any was refused, because the
-     * user may not make that change. Other failures are only logged.
+     * user may not make that change. Other failures are only logged. The resources Security Analytics
+     * deleted are recorded in {@link PromotionContext#sapDeleted}, for the rollback to restore.
      */
     private void sapSyncAsync(PromotionContext context, ActionListener<Void> listener) {
         List<String> rulesToDelete = new ArrayList<>(context.rulesToDelete);
@@ -918,7 +922,10 @@ public class TransportPostPromoteAction
         String id = ids.get(idx);
         ActionListener<ActionResponse> itemListener =
                 ActionListener.wrap(
-                        r -> this.sapDeleteAsync(context, ids, idx + 1, kind, listener),
+                        r -> {
+                            context.sapDeleted.add(kind + " " + id);
+                            this.sapDeleteAsync(context, ids, idx + 1, kind, listener);
+                        },
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_DELETE_RESOURCE_FAILED,
@@ -926,10 +933,8 @@ public class TransportPostPromoteAction
                                     id,
                                     context.targetSpace,
                                     e.getMessage());
-                            OpenSearchSecurityException refusal =
-                                    TransportActionHelper.extractSecurityException(e);
-                            if (refusal != null) {
-                                context.sapRefusals.put(kind + " " + id, refusal);
+                            if (TransportPostPromoteAction.isRefusal(e)) {
+                                context.sapRefusals.put(kind + " " + id, e);
                             }
                             this.sapDeleteAsync(context, ids, idx + 1, kind, listener);
                         });
@@ -987,13 +992,9 @@ public class TransportPostPromoteAction
                                     entry.getKey(),
                                     context.targetSpace,
                                     e.getMessage());
-                            OpenSearchSecurityException refusal =
-                                    TransportActionHelper.extractSecurityException(e);
-                            if (refusal != null) {
+                            if (TransportPostPromoteAction.isRefusal(e)) {
                                 context.sapRefusals.put(
-                                        (Constants.KEY_INTEGRATIONS.equals(resourceType) ? "integration " : "rule ")
-                                                + entry.getKey(),
-                                        refusal);
+                                        TransportPostPromoteAction.sapKey(resourceType, entry.getKey()), e);
                             }
                             this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener);
                         });
@@ -1031,21 +1032,37 @@ public class TransportPostPromoteAction
     // ── Rollback ─────────────────────────────────────────────────────────────
 
     /**
-     * Rolls back a promotion that Security Analytics refused for lack of permissions, and answers
-     * with the refusal's status, naming every refused resource. Otherwise the target space would hold
-     * changes Security Analytics never got, and detectors would keep the old rules while the
-     * promotion was reported as done. Neither the hash update nor the Engine reload runs.
+     * Whether a Security Analytics failure means the user may not make the change: a security
+     * exception, or a {@code 403} Security Analytics raises itself, such as when the user cannot read
+     * the event indices of a detector the change updates.
+     */
+    private static boolean isRefusal(Exception e) {
+        return TransportActionHelper.extractSecurityException(e) != null
+                || ExceptionsHelper.status(e) == RestStatus.FORBIDDEN;
+    }
+
+    /** The key a rule or an integration is recorded under in the promotion context. */
+    private static String sapKey(String resourceType, String id) {
+        return (Constants.KEY_INTEGRATIONS.equals(resourceType) ? "integration " : "rule ") + id;
+    }
+
+    /**
+     * Rolls back a promotion that Security Analytics refused, and answers with the refusal's status,
+     * naming every refused resource. Otherwise the target space would hold changes Security Analytics
+     * never got, and detectors would keep the old rules while the promotion was reported as done. The
+     * hash update and the Engine reload broadcast do not run; the rollback loads the restored space
+     * back into this node's Engine.
      */
     private void rollbackAfterSapRefusals(
             PromotionContext context, ActionListener<MessageStatusResponse> listener) {
-        OpenSearchSecurityException first = context.sapRefusals.values().iterator().next();
+        Exception first = context.sapRefusals.values().iterator().next();
         String message =
                 String.format(
                         Locale.ROOT,
                         Constants.E_PROMOTION_SAP_REFUSED,
                         String.join(", ", context.sapRefusals.keySet()),
                         first.getMessage());
-        RestStatus status = first.status();
+        RestStatus status = ExceptionsHelper.status(first);
         log.error(Constants.E_LOG_CONSOLIDATION_FAILED, message);
         this.rollbackChangesAsync(
                 context,
@@ -1080,11 +1097,77 @@ public class TransportPostPromoteAction
                 ActionListener.wrap(
                         v -> {
                             log.info(Constants.I_LOG_ROLLBACK_COMPLETE, context.targetSpace);
-                            reconcileSapAfterRollbackAsync(context, listener);
+                            this.reconcileAfterRollbackAsync(context, listener);
                         },
                         e -> {
                             log.info(Constants.I_LOG_ROLLBACK_COMPLETE, context.targetSpace);
-                            reconcileSapAfterRollbackAsync(context, listener);
+                            this.reconcileAfterRollbackAsync(context, listener);
+                        }));
+    }
+
+    /**
+     * Puts Security Analytics and this node's Engine back in line with the target space the rollback
+     * restored.
+     *
+     * <p>Security Analytics is reconciled with the plugin's thread context: it only puts back what
+     * was there before the request, and the user may lack the permission an undo needs, such as
+     * deleting a rule they were allowed to add. The caller's context is back for what follows.
+     */
+    private void reconcileAfterRollbackAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        ThreadContext threadContext = this.client.threadPool().getThreadContext();
+        ActionListener<Void> reload =
+                ContextPreservingActionListener.wrapPreservingContext(
+                        ActionListener.wrap(
+                                v -> this.reloadTargetSpaceIntoEngineAsync(context, listener),
+                                e -> this.reloadTargetSpaceIntoEngineAsync(context, listener)),
+                        threadContext);
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            this.reconcileSapAfterRollbackAsync(context, reload);
+        }
+    }
+
+    /**
+     * Loads the target space, as the rollback restored it, into this node's Engine when the promotion
+     * had already loaded the new content into it. The space hash did not change, so the Engine
+     * content loader would skip the space. A failure is logged: the rollback is done either way.
+     */
+    private void reloadTargetSpaceIntoEngineAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        if (!context.engineLoaded) {
+            listener.onResponse(null);
+            return;
+        }
+        this.spaceService.buildEnginePayload(
+                context.targetSpace,
+                ActionListener.wrap(
+                        payload ->
+                                this.engine.promoteAsync(
+                                        payload,
+                                        ActionListener.wrap(
+                                                response -> {
+                                                    if (response.getStatus() != RestStatus.OK.getStatus()
+                                                            && response.getStatus() != RestStatus.ACCEPTED.getStatus()) {
+                                                        log.warn(
+                                                                Constants.W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED,
+                                                                context.targetSpace,
+                                                                response.getMessage());
+                                                    }
+                                                    listener.onResponse(null);
+                                                },
+                                                e -> {
+                                                    log.warn(
+                                                            Constants.W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED,
+                                                            context.targetSpace,
+                                                            e.getMessage());
+                                                    listener.onResponse(null);
+                                                })),
+                        e -> {
+                            log.warn(
+                                    Constants.W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED,
+                                    context.targetSpace,
+                                    e.getMessage());
+                            listener.onResponse(null);
                         }));
     }
 
@@ -1190,6 +1273,7 @@ public class TransportPostPromoteAction
                                         ActionListener.wrap(
                                                 v2 ->
                                                         restoreSapDeletedAsync(
+                                                                context,
                                                                 context.deleteSnapshots.getOrDefault(
                                                                         Constants.KEY_INTEGRATIONS, Collections.emptyMap()),
                                                                 Constants.KEY_INTEGRATIONS,
@@ -1197,6 +1281,7 @@ public class TransportPostPromoteAction
                                                                 ActionListener.wrap(
                                                                         v3 ->
                                                                                 restoreSapDeletedAsync(
+                                                                                        context,
                                                                                         context.deleteSnapshots.getOrDefault(
                                                                                                 Constants.KEY_RULES, Collections.emptyMap()),
                                                                                         Constants.KEY_RULES,
@@ -1270,12 +1355,24 @@ public class TransportPostPromoteAction
         }
     }
 
+    /**
+     * Sends back to Security Analytics the resources the promotion deleted from it. Only those in
+     * {@link PromotionContext#sapDeleted}: a delete Security Analytics refused, or that failed,
+     * changed nothing there, and sending the resource again would add a second copy.
+     */
     private void restoreSapDeletedAsync(
+            PromotionContext context,
             Map<String, Map<String, Object>> snapshots,
             String resourceType,
             Space targetSpaceEnum,
             ActionListener<Void> listener) {
-        List<Map.Entry<String, Map<String, Object>>> entries = new ArrayList<>(snapshots.entrySet());
+        List<Map.Entry<String, Map<String, Object>>> entries = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Object>> entry : snapshots.entrySet()) {
+            if (context.sapDeleted.contains(
+                    TransportPostPromoteAction.sapKey(resourceType, entry.getKey()))) {
+                entries.add(entry);
+            }
+        }
         restoreSapDeletedEntryAsync(entries, 0, resourceType, targetSpaceEnum, listener);
     }
 
@@ -1635,10 +1732,16 @@ public class TransportPostPromoteAction
         final List<RollbackStep> rollbackSteps = new ArrayList<>();
 
         /**
-         * Resources Security Analytics refused for lack of permissions, as "rule <id>" or "integration
+         * Resources Security Analytics refused (see {@link #isRefusal}), as "rule <id>" or "integration
          * <id>", in order.
          */
-        final Map<String, OpenSearchSecurityException> sapRefusals = new LinkedHashMap<>();
+        final Map<String, Exception> sapRefusals = new LinkedHashMap<>();
+
+        /** Resources Security Analytics deleted, as "rule <id>" or "integration <id>". */
+        final Set<String> sapDeleted = new HashSet<>();
+
+        /** Whether this node's Engine was loaded with the promoted content. */
+        boolean engineLoaded;
 
         PromotionContext(
                 JsonNode enginePayload,

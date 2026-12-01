@@ -954,6 +954,8 @@ public class Constants {
             "Security Analytics rollback: restored deleted {} [{}] in space [{}]";
     public static final String W_LOG_SAP_ROLLBACK_RESTORE_DELETED_FAILED =
             "Security Analytics rollback failed to restore deleted {} [{}]: {}";
+    public static final String W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED =
+            "Failed to load the rolled-back [{}] space into the Engine: {}";
 
     // Index Constants
     public static final String INDEX_POLICIES = "wazuh-threatintel-policies";

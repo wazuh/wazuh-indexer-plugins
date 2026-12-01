@@ -45,6 +45,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import com.wazuh.contentmanager.action.MessageStatusResponse;
 import com.wazuh.contentmanager.action.PostPromoteRequest;
@@ -54,6 +55,7 @@ import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService.Detect
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
 import com.wazuh.contentmanager.engine.service.EngineService;
+import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.utils.Constants;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -419,10 +421,35 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
             "{\"space\":\"draft\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
                     + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"remove\",\"id\":\"r2\"}]}}";
 
+    /** A draft to test promotion removing rules {@code r2} and {@code r3}. */
+    private static final String DRAFT_TO_TEST_REMOVE_R2_R3 =
+            "{\"space\":\"draft\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"remove\",\"id\":\"r2\"},"
+                    + "{\"operation\":\"remove\",\"id\":\"r3\"}]}}";
+
+    /** A draft to test promotion adding rule {@code r1} and removing rule {@code r2}. */
+    private static final String DRAFT_TO_TEST_ADD_R1_REMOVE_R2 =
+            "{\"space\":\"draft\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"add\",\"id\":\"r1\"},"
+                    + "{\"operation\":\"remove\",\"id\":\"r2\"}]}}";
+
+    /** A refusal of the Wazuh rule write action, as the Security plugin raises it. */
+    private static final OpenSearchSecurityException RULE_WRITE_REFUSAL =
+            new OpenSearchSecurityException(
+                    "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/write]",
+                    RestStatus.FORBIDDEN);
+
+    /** A refusal of the Wazuh rule delete action, as the Security plugin raises it. */
+    private static final OpenSearchSecurityException RULE_DELETE_REFUSAL =
+            new OpenSearchSecurityException(
+                    "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/delete]",
+                    RestStatus.FORBIDDEN);
+
     /** What a promotion run against mocked services answered and called. */
     private static final class PromotionRun {
         final List<String> contentCalls = new ArrayList<>();
         final List<String> sapCalls = new ArrayList<>();
+        final List<String> engineCalls = new ArrayList<>();
         final AtomicReference<Object> reloadSentWith = new AtomicReference<>("never sent");
         Object callerAfter;
         MessageStatusResponse response;
@@ -436,15 +463,33 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
     }
 
     /**
+     * Promotes {@code body} with a test space that holds no Engine resources, and a Security
+     * Analytics that answers every rule upsert with {@code upsertFailure} and every rule delete with
+     * {@code deleteFailure} ({@code null} for success).
+     */
+    private PromotionRun promote(String body, Exception upsertFailure, Exception deleteFailure) {
+        return this.promote(body, id -> upsertFailure, id -> deleteFailure, false);
+    }
+
+    /**
      * Promotes {@code body} as a caller holding a transient, against a content store that holds
-     * {@code r1} in draft and {@code r2} in test, and a Security Analytics that answers every rule
-     * upsert with {@code upsertFailure} and every rule delete with {@code deleteFailure} ({@code
-     * null} for success).
+     * {@code r1} in draft and {@code r2} and {@code r3} in test, an Engine that accepts every load,
+     * and a Security Analytics that answers the upsert and the delete of each rule with what {@code
+     * upsertFailure} and {@code deleteFailure} give for its id ({@code null} for success). Every
+     * Security Analytics call is recorded with the caller transient it was sent with.
+     *
+     * @param engineResources whether the test space holds Engine resources, so that a promotion to it
+     *     loads the Engine.
      */
     @SuppressWarnings("unchecked")
-    private PromotionRun promote(String body, Exception upsertFailure, Exception deleteFailure) {
+    private PromotionRun promote(
+            String body,
+            Function<String, Exception> upsertFailure,
+            Function<String, Exception> deleteFailure,
+            boolean engineResources) {
         PromotionRun run = new PromotionRun();
-        Map<String, Set<String>> held = Map.of("draft", Set.of("r1"), "test", Set.of("r2"));
+        Map<String, Set<String>> held = Map.of("draft", Set.of("r1"), "test", Set.of("r2", "r3"));
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
         SpaceService spaceService =
                 mock(
@@ -468,10 +513,19 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                                                     exists ? TransportPostPromoteActionTests.resource(id, space) : null);
                                     return null;
                                 case "buildEnginePayload":
-                                    ((ActionListener<Object>) last).onResponse(MAPPER.createObjectNode());
+                                    // The whole-space payload (space name only) is what a rollback loads back.
+                                    Object caller = threadContext.getTransient(CALLER_TRANSIENT);
+                                    ((ActionListener<Object>) last)
+                                            .onResponse(
+                                                    args.length == 2
+                                                            ? MAPPER
+                                                                    .createObjectNode()
+                                                                    .put("space", (String) args[0])
+                                                                    .put("as", String.valueOf(caller))
+                                                            : MAPPER.createObjectNode().put("promotion", true));
                                     return null;
                                 case "hasEngineResourcesAsync":
-                                    ((ActionListener<Object>) last).onResponse(false);
+                                    ((ActionListener<Object>) last).onResponse(engineResources);
                                     return null;
                                 case "promoteSpaceAsync":
                                     run.contentCalls.add(
@@ -499,14 +553,18 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         SecurityAnalyticsService sap = mock(SecurityAnalyticsService.class);
         doAnswer(
                         invocation -> {
+                            String id = ((JsonNode) invocation.getArgument(0)).path(Constants.KEY_ID).asText();
                             run.sapCalls.add(
                                     "upsert rule "
-                                            + ((JsonNode) invocation.getArgument(0)).path(Constants.KEY_ID).asText()
+                                            + id
                                             + " "
-                                            + invocation.getArgument(1));
+                                            + invocation.getArgument(1)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
                             ActionListener<Object> listener = invocation.getArgument(3);
-                            if (upsertFailure != null) {
-                                listener.onFailure(upsertFailure);
+                            Exception failure = upsertFailure.apply(id);
+                            if (failure != null) {
+                                listener.onFailure(failure);
                             } else {
                                 listener.onResponse(null);
                             }
@@ -516,11 +574,18 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 .upsertRule(any(), any(), any(), any());
         doAnswer(
                         invocation -> {
+                            String id = invocation.getArgument(0);
                             run.sapCalls.add(
-                                    "delete rule " + invocation.getArgument(0) + " " + invocation.getArgument(1));
+                                    "delete rule "
+                                            + id
+                                            + " "
+                                            + invocation.getArgument(1)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
                             ActionListener<Object> listener = invocation.getArgument(2);
-                            if (deleteFailure != null) {
-                                listener.onFailure(deleteFailure);
+                            Exception failure = deleteFailure.apply(id);
+                            if (failure != null) {
+                                listener.onFailure(failure);
                             } else {
                                 listener.onResponse(null);
                             }
@@ -529,7 +594,18 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 .when(sap)
                 .deleteRule(anyString(), any(), any());
 
-        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        EngineService engine = mock(EngineService.class);
+        doAnswer(
+                        invocation -> {
+                            run.engineCalls.add("load " + invocation.getArgument(0));
+                            invocation
+                                    .<ActionListener<RestResponse>>getArgument(1)
+                                    .onResponse(new RestResponse("OK", RestStatus.OK.getStatus()));
+                            return null;
+                        })
+                .when(engine)
+                .promoteAsync(any(), any());
+
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.getThreadContext()).thenReturn(threadContext);
         Client client = mock(Client.class);
@@ -547,7 +623,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         mock(TransportService.class),
                         mock(ActionFilters.class),
                         spaceService,
-                        mock(EngineService.class),
+                        engine,
                         sap,
                         client);
         threadContext.putTransient(CALLER_TRANSIENT, CALLER);
@@ -572,7 +648,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.OK, run.response.getStatus());
         Assert.assertEquals(
                 List.of("write wazuh-threatintel-rules [r1] test", "hash [test]"), run.contentCalls);
-        Assert.assertEquals(List.of("upsert rule r1 " + Space.TEST), run.sapCalls);
+        Assert.assertEquals(List.of("upsert rule r1 " + Space.TEST + " as " + CALLER), run.sapCalls);
         Assert.assertNull(
                 "the reload must be sent without the caller's context", run.reloadSentWith.get());
         Assert.assertEquals(CALLER, run.callerAfter);
@@ -585,17 +661,15 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
      * the old rules.
      */
     public void testRefusedRuleRollsBackAndAnswersTheRefusal() {
-        OpenSearchSecurityException refusal =
-                new OpenSearchSecurityException(
-                        "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/write]",
-                        RestStatus.FORBIDDEN);
-
-        PromotionRun run = this.promote(DRAFT_TO_TEST_ADD_R1, refusal, null);
+        PromotionRun run = this.promote(DRAFT_TO_TEST_ADD_R1, RULE_WRITE_REFUSAL, null);
 
         Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
         Assert.assertEquals(
                 String.format(
-                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule r1", refusal.getMessage()),
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        "rule r1",
+                        RULE_WRITE_REFUSAL.getMessage()),
                 run.response.getMessage());
         Assert.assertEquals(
                 "the rule written to the test space must be removed again",
@@ -603,7 +677,72 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "write wazuh-threatintel-rules [r1] test", "delete wazuh-threatintel-rules [r1] test"),
                 run.contentCalls);
         Assert.assertEquals(
-                List.of("upsert rule r1 " + Space.TEST, "delete rule r1 " + Space.TEST), run.sapCalls);
+                List.of(
+                        "upsert rule r1 " + Space.TEST + " as " + CALLER,
+                        "delete rule r1 " + Space.TEST + " as null"),
+                run.sapCalls);
+        Assert.assertEquals("never sent", run.reloadSentWith.get());
+        Assert.assertEquals("the Engine was never loaded", List.of(), run.engineCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A {@code 403} Security Analytics raises itself is a refusal too: here a detector that uses the
+     * rule reads event indices the caller cannot read.
+     */
+    public void testForbiddenStatusFromSecurityAnalyticsIsARefusal() {
+        OpenSearchStatusException forbidden =
+                new OpenSearchStatusException(
+                        "User doesn't have read permissions for one or more configured index [wazuh-events-v5-*]",
+                        RestStatus.FORBIDDEN);
+
+        PromotionRun run = this.promote(DRAFT_TO_TEST_ADD_R1, forbidden, null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule r1", forbidden.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                List.of(
+                        "write wazuh-threatintel-rules [r1] test", "delete wazuh-threatintel-rules [r1] test"),
+                run.contentCalls);
+        Assert.assertEquals("never sent", run.reloadSentWith.get());
+    }
+
+    /**
+     * The rollback undoes in Security Analytics what the caller's promotion did there with the
+     * plugin's context, because the caller may lack the permission the undo needs: here the caller
+     * may add {@code r1} but not delete rules, so the removal of {@code r2} is refused, and {@code
+     * r1} is deleted again as the plugin. The caller's context is back afterwards.
+     */
+    public void testRollbackUndoesSecurityAnalyticsAsThePlugin() {
+        PromotionRun run =
+                this.promote(DRAFT_TO_TEST_ADD_R1_REMOVE_R2, id -> null, id -> RULE_DELETE_REFUSAL, false);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "delete rule r2 " + Space.TEST + " as " + CALLER,
+                        "upsert rule r1 " + Space.TEST + " as " + CALLER,
+                        "delete rule r1 " + Space.TEST + " as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A promotion that loaded the Engine before Security Analytics refused it loads the restored test
+     * space back into the Engine, with the caller's context, so the Engine does not keep content the
+     * space no longer holds. The space hash did not change, so the Engine content loader would not.
+     */
+    public void testRollbackLoadsTheRestoredSpaceIntoTheEngine() {
+        PromotionRun run =
+                this.promote(DRAFT_TO_TEST_ADD_R1, id -> RULE_WRITE_REFUSAL, id -> null, true);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                List.of("load {\"promotion\":true}", "load {\"space\":\"test\",\"as\":\"" + CALLER + "\"}"),
+                run.engineCalls);
         Assert.assertEquals("never sent", run.reloadSentWith.get());
         Assert.assertEquals(CALLER, run.callerAfter);
     }
@@ -639,26 +778,54 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 List.of("delete wazuh-threatintel-rules [r2] test", "hash [test]"), run.contentCalls);
     }
 
-    /** A removal Security Analytics refuses rolls back too, and the removed rule is restored. */
+    /**
+     * A removal Security Analytics refuses rolls back too: the rule is written back to the test
+     * space, and Security Analytics, which still holds it, gets no second copy.
+     */
     public void testRefusedRemovalRollsBackAndRestoresTheRule() {
-        OpenSearchSecurityException refusal =
-                new OpenSearchSecurityException(
-                        "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/delete]",
-                        RestStatus.FORBIDDEN);
-
-        PromotionRun run = this.promote(DRAFT_TO_TEST_REMOVE_R2, null, refusal);
+        PromotionRun run = this.promote(DRAFT_TO_TEST_REMOVE_R2, null, RULE_DELETE_REFUSAL);
 
         Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
         Assert.assertEquals(
                 String.format(
-                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule r2", refusal.getMessage()),
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        "rule r2",
+                        RULE_DELETE_REFUSAL.getMessage()),
                 run.response.getMessage());
         Assert.assertEquals(
                 List.of(
                         "delete wazuh-threatintel-rules [r2] test", "write wazuh-threatintel-rules [r2] test"),
                 run.contentCalls);
-        Assert.assertEquals(
-                List.of("delete rule r2 " + Space.TEST, "upsert rule r2 " + Space.TEST), run.sapCalls);
+        Assert.assertEquals(List.of("delete rule r2 " + Space.TEST + " as " + CALLER), run.sapCalls);
         Assert.assertEquals("never sent", run.reloadSentWith.get());
+    }
+
+    /**
+     * When Security Analytics deletes one removed rule and refuses the other, the rollback sends back
+     * only the one it deleted, as the plugin.
+     */
+    public void testRollbackRestoresOnlyTheRulesSecurityAnalyticsDeleted() {
+        PromotionRun run =
+                this.promote(
+                        DRAFT_TO_TEST_REMOVE_R2_R3,
+                        id -> null,
+                        id -> "r3".equals(id) ? RULE_DELETE_REFUSAL : null,
+                        false);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        "rule r3",
+                        RULE_DELETE_REFUSAL.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                List.of(
+                        "delete rule r2 " + Space.TEST + " as " + CALLER,
+                        "delete rule r3 " + Space.TEST + " as " + CALLER,
+                        "upsert rule r2 " + Space.TEST + " as null"),
+                run.sapCalls);
     }
 }

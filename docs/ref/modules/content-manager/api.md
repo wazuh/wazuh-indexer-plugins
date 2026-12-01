@@ -2235,11 +2235,12 @@ If any Content Manager index mutation fails during the consolidation phase, the 
 
 1. **Pre-promotion snapshots** are captured before any writes — old versions for adds/updates, full documents for deletes.
 2. **Content Manager rollback**: each completed mutation is undone in reverse order. Adds are deleted, updates are restored to their previous version, deletes are re-indexed from the snapshot.
-3. **Ruleset Management reconciliation** (best-effort): rules and integrations synced during the forward pass are reverted — new documents are deleted, updated ones are restored, and deleted ones are re-created from snapshots.
+3. **Ruleset Management reconciliation** (best-effort): rules and integrations synced during the forward pass are reverted — new documents are deleted, updated ones are restored, and the ones Ruleset Management deleted are re-created from snapshots. The reconciliation runs with the plugin's permissions: it only puts back what was there before the request, and the user may lack a permission an undo needs, such as deleting a rule they were allowed to add.
+4. **Engine reload**: if the promotion had already loaded the new content into the Engine of the node that handled the request, that Engine is loaded again with the restored space. The other nodes never got the new content.
 
 Individual rollback or reconciliation step failures are logged but do not prevent remaining steps from executing. On rollback, the endpoint returns a `500` status.
 
-The same rollback runs when Ruleset Management refuses a promoted rule or integration because the user lacks one of the Ruleset Management actions the promotion runs (granted by `plugin:content_manager/promote/post`). Every rule and integration is still sent, and the endpoint answers `403` with a message naming each refused resource. Neither the space hash nor the Engine is updated. Any other Ruleset Management failure is logged and the promotion completes.
+The same rollback runs when Ruleset Management refuses a promoted rule or integration: the user lacks one of the Ruleset Management actions the promotion runs (granted by `plugin:content_manager/promote/post`), or Ruleset Management answers `403` itself, for example because a detector the change updates reads event indices the user cannot read. Every rule and integration is still sent, and the endpoint answers `403` with a message naming each refused resource. The space hash is not updated, and the Engine is left with, or loaded again with, the restored space. Any other Ruleset Management failure is logged and the promotion completes.
 
 ```json
 {
