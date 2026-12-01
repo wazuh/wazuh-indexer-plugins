@@ -1,6 +1,6 @@
 # Security
 
-Wazuh Indexer uses the [OpenSearch Security plugin](https://docs.opensearch.org/3.6/security/) to manage access control and security features.
+Wazuh Indexer uses the [OpenSearch Security plugin](https://docs.opensearch.org/3.6/security/) to manage access control and security features. The packages ship the plugin built from the [`wazuh-indexer-security`](https://github.com/wazuh/wazuh-indexer-security) repository, a Wazuh fork that carries fixes ahead of their upstream release; see the [Security plugin](../../dev/plugins/security-plugin.md) development guide.
 
 ## Configuration files
 

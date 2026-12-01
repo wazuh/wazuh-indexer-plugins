@@ -3,7 +3,7 @@
 The Wazuh Indexer packages include a set of default users and roles specially crafted for Wazuh's use cases.
 This guide provides instructions to extend or modify these users and roles so they end up being included in the Wazuh Indexer package by default.
 
-Note that the access control and permissions management are handled by the OpenSearch's security plugin. As a result, we provide configuration files for it. The data is applied during the cluster's initialization, as a result of running the `indexer-security-init.sh` script.
+Note that the access control and permissions management are handled by the Security plugin, built from the [`wazuh-indexer-security`](security-plugin.md) fork of the OpenSearch Security plugin. As a result, we provide configuration files for it. The data is applied during the cluster's initialization, as a result of running the `indexer-security-init.sh` script.
 
 ## Considerations and conventions
 
