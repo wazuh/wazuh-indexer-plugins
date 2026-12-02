@@ -114,6 +114,15 @@ public abstract class AliasedIndex extends WazuhIndex {
     public static final String STEP_ALIAS_FLIPPED = "alias_flipped";
 
     /**
+     * Rebuild step recorded right before the flip of a copy that excluded documents. The previous
+     * index is then the only copy of those documents: from this step on it is kept, read-only and
+     * hidden, and never deleted by the rebuild, whichever node completes it. Like {@link
+     * #STEP_ALIAS_FLIPPED}, the step survives the index becoming up to date until the previous index
+     * is hidden.
+     */
+    public static final String STEP_PREVIOUS_KEPT = "previous_kept";
+
+    /**
      * Documents compared per page when the spare is purged of the documents deleted from the live
      * index.
      */
@@ -291,6 +300,7 @@ public abstract class AliasedIndex extends WazuhIndex {
     public static boolean isRebuildStep(String step) {
         return STEP_SPARE_CREATED.equals(step)
                 || STEP_SPARE_COPIED.equals(step)
+                || STEP_PREVIOUS_KEPT.equals(step)
                 || STEP_ALIAS_FLIPPED.equals(step);
     }
 
@@ -503,6 +513,7 @@ public abstract class AliasedIndex extends WazuhIndex {
     public void copyDocuments(String source, String destination, CopyPlan plan, Long fromSeqNo)
             throws IOException {
         while (true) {
+            this.ensureClusterManager("copying [" + source + "] into [" + destination + "]");
             ReindexRequest request =
                     new ReindexRequest()
                             .setSourceIndices(source)
@@ -700,6 +711,7 @@ public abstract class AliasedIndex extends WazuhIndex {
      */
     private void setIgnoreMalformed(
             String spare, String path, Map<String, Object> declared, boolean lenient) throws IOException {
+        this.ensureClusterManager("updating the mapping of [" + path + "] on [" + spare + "]");
         Map<String, Object> field = new HashMap<>(declared);
         if (lenient) {
             field.put("ignore_malformed", true);
@@ -739,11 +751,7 @@ public abstract class AliasedIndex extends WazuhIndex {
         } else {
             settings.putNull(IndexMetadata.SETTING_BLOCKS_WRITE);
         }
-        this.client
-                .admin()
-                .indices()
-                .updateSettings(new UpdateSettingsRequest(physical).settings(settings.build()))
-                .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+        this.updateSettings(physical, settings.build());
         log.info(
                 blocked ? "Writes to [{}] blocked for the final copy." : "Writes to [{}] unblocked.",
                 physical);
@@ -757,6 +765,9 @@ public abstract class AliasedIndex extends WazuhIndex {
      * @throws IOException if the shipped template cannot be read.
      */
     public void restoreVisibility(String spare) throws IOException {
+        // A demoted node must not make the spare visible: the new cluster manager may not have
+        // flipped yet, and wildcard readers would then see every document twice.
+        this.ensureClusterManager("making [" + spare + "] visible");
         Settings stored = Settings.builder().loadFromMap(this.loadTemplate().getSettings()).build();
         String declared = stored.get(IndexMetadata.SETTING_INDEX_HIDDEN);
         Settings.Builder settings = Settings.builder();
@@ -765,10 +776,35 @@ public abstract class AliasedIndex extends WazuhIndex {
         } else {
             settings.put(IndexMetadata.SETTING_INDEX_HIDDEN, declared);
         }
+        this.updateSettings(spare, settings.build());
+    }
+
+    /**
+     * Hides the previous index of a rebuild that excluded documents, which is kept because it holds
+     * the only copy of them. It keeps its write block. Hidden, it stays out of the wildcard reads of
+     * the state indices, where all of its documents, the copied ones included, would show next to
+     * those of the live index, and out of the writes by wildcard, such as the deletion of an agent's
+     * documents across {@code wazuh-states-*}, which its write block would fail.
+     *
+     * @param previous the concrete index the alias left. Nothing is done when it does not exist.
+     */
+    public void hidePrevious(String previous) {
+        this.ensureClusterManager("hiding [" + previous + "]");
+        if (this.clusterService.state().metadata().index(previous) == null) {
+            log.debug("Previous index [{}] does not exist. Nothing to hide.", previous);
+            return;
+        }
+        this.updateSettings(
+                previous, Settings.builder().put(IndexMetadata.SETTING_INDEX_HIDDEN, true).build());
+        log.info("Previous index [{}] of [{}] hidden.", previous, this.index);
+    }
+
+    /** Sends a dynamic settings update to one index and waits for it to be acknowledged. */
+    private void updateSettings(String physical, Settings settings) {
         this.client
                 .admin()
                 .indices()
-                .updateSettings(new UpdateSettingsRequest(spare).settings(settings.build()))
+                .updateSettings(new UpdateSettingsRequest(physical).settings(settings))
                 .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
     }
 
@@ -832,29 +868,36 @@ public abstract class AliasedIndex extends WazuhIndex {
     }
 
     /**
-     * Returns the sequence number a catch-up copy can start from: the highest one every primary shard
-     * of the index has assigned so far, the lowest of them when there are several. Every write
-     * accepted after this call gets a higher number on its shard, so a copy from it misses nothing
-     * written later. The index must be refreshed right before, so that everything at or below the
-     * number is visible to the copy that runs next.
+     * Refreshes the live index for the first copy of a rebuild, and returns the sequence number the
+     * catch-up copy starts from: one past the local checkpoint of every primary shard, the lowest of
+     * them when there are several.
      *
-     * @param physical the concrete index.
-     * @return the sequence number, or null when the index reports no primary.
+     * <p>The floor is read before the refresh, and that order is the point. Every operation at or
+     * below the local checkpoint has been processed by the shard, so the refresh makes it visible to
+     * the first copy; every operation above it, including one still in flight, is at or above the
+     * floor, so the catch-up copies it. Read after the refresh, an update acknowledged between the
+     * two calls would be too recent for the first copy and below the floor, and the spare would keep
+     * the previous version of the document, which no count notices.
+     *
+     * @param live the concrete index the alias points at.
+     * @return the floor, or null when the index reports no primary.
      */
-    public Long maxSeqNo(String physical) {
+    public Long refreshForFirstCopy(String live) {
         Long floor = null;
+        // The sequence number stats come with every shard, whatever metrics are asked for.
         for (ShardStats shard :
                 this.client
                         .admin()
                         .indices()
-                        .stats(new IndicesStatsRequest().indices(physical))
+                        .stats(new IndicesStatsRequest().clear().indices(live))
                         .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()))
                         .getShards()) {
             if (shard.getShardRouting().primary() && shard.getSeqNoStats() != null) {
-                long max = shard.getSeqNoStats().getMaxSeqNo();
-                floor = floor == null ? max : Math.min(floor, max);
+                long next = shard.getSeqNoStats().getLocalCheckpoint() + 1;
+                floor = floor == null ? next : Math.min(floor, next);
             }
         }
+        this.refresh(live);
         return floor;
     }
 
@@ -889,6 +932,9 @@ public abstract class AliasedIndex extends WazuhIndex {
         String scrollId = page.getScrollId();
         try {
             while (page.getHits().getHits().length > 0) {
+                // A demoted node stops here: the new cluster manager may have flipped the alias onto
+                // the spare already, and new writes there are absent from the index compared against.
+                this.ensureClusterManager("purging [" + spare + "]");
                 List<String> ids = new ArrayList<>();
                 for (SearchHit hit : page.getHits().getHits()) {
                     ids.add(hit.getId());

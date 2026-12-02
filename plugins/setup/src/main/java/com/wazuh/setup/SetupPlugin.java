@@ -20,7 +20,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.cluster.settings.ClusterUpdateSettingsRequest;
-import org.opensearch.cluster.LocalNodeClusterManagerListener;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
@@ -47,7 +46,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import com.wazuh.setup.action.GetAiAssistantSettingsAction;
@@ -258,125 +256,102 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
 
     @Override
     public void onNodeStarted(DiscoveryNode localNode) {
-        AtomicBoolean started = new AtomicBoolean(false);
-        LocalNodeClusterManagerListener listener =
-                new LocalNodeClusterManagerListener() {
-                    @Override
-                    public void onClusterManager() {
-                        if (!started.compareAndSet(false, true)) {
-                            return;
-                        }
-                        SetupPlugin.this
-                                .threadPool
-                                .generic()
-                                .execute(
-                                        () -> {
-                                            // Apply cluster.default_number_of_replicas from
-                                            // opensearch.yml settings if present
-                                            try {
-                                                String defaultNumberOfReplicas =
-                                                        SetupPlugin.this
-                                                                .clusterService
-                                                                .getSettings()
-                                                                .get(CLUSTER_DEFAULT_NUMBER_OF_REPLICAS);
-                                                if (defaultNumberOfReplicas != null) {
-                                                    ClusterUpdateSettingsRequest request = new ClusterUpdateSettingsRequest();
-                                                    request.persistentSettings(
-                                                            Settings.builder()
-                                                                    .put(CLUSTER_DEFAULT_NUMBER_OF_REPLICAS, defaultNumberOfReplicas)
-                                                                    .build());
-                                                    SetupPlugin.this
-                                                            .client
-                                                            .admin()
-                                                            .cluster()
-                                                            .updateSettings(request)
-                                                            .actionGet(
-                                                                    PluginSettings.getTimeout(
-                                                                            SetupPlugin.this.clusterService.getSettings()));
-                                                    log.info(
-                                                            "Successfully updated cluster.default_number_of_replicas to {}",
-                                                            defaultNumberOfReplicas);
-                                                }
-                                            } catch (Exception e) {
-                                                log.error("Failed to update cluster.default_number_of_replicas", e);
-                                            }
-
-                                            try {
-                                                SetupPlugin.initialize(
-                                                        SetupPlugin.this.indices,
-                                                        SetupPlugin.this.setupStatusIndex,
-                                                        SetupPlugin.this.configDirectory,
-                                                        SetupPlugin.this.xContentRegistry);
-                                                // The marker says ready only when every index is at the
-                                                // shipped schema version. While one still needs an
-                                                // upgrade it stays running, so the plugins that wait
-                                                // for it keep waiting.
-                                                List<IndexRecord> records =
-                                                        new SchemaDriftDetector(
-                                                                        SetupPlugin.this.indices, SetupPlugin.this.setupStatusIndex)
-                                                                .detect();
-                                                records =
-                                                        new SchemaUpgrader(
-                                                                        SetupPlugin.this.indices,
-                                                                        SetupPlugin.this.setupStatusIndex,
-                                                                        () ->
-                                                                                SetupPlugin.this
-                                                                                        .clusterService
-                                                                                        .state()
-                                                                                        .nodes()
-                                                                                        .isLocalNodeElectedClusterManager())
-                                                                .upgrade(records);
-                                                // Only the indices the plugins waiting for the marker use
-                                                // hold it; the others are reported and retried next boot.
-                                                List<String> pending =
-                                                        records.stream()
-                                                                .filter(IndexRecord::isPending)
-                                                                .map(IndexRecord::index)
-                                                                .filter(SetupPlugin.this::gatesReadiness)
-                                                                .toList();
-                                                List<String> deferred =
-                                                        records.stream()
-                                                                .filter(IndexRecord::isPending)
-                                                                .map(IndexRecord::index)
-                                                                .filter(name -> !SetupPlugin.this.gatesReadiness(name))
-                                                                .toList();
-                                                if (!deferred.isEmpty()) {
-                                                    log.warn(
-                                                            "{} indices still need a schema upgrade, retried on the next boot; the readiness marker does not wait for them: {}",
-                                                            deferred.size(),
-                                                            deferred);
-                                                }
-                                                if (pending.isEmpty()) {
-                                                    SetupPlugin.this.setupStatusIndex.markReady();
-                                                } else {
-                                                    log.warn(
-                                                            "Setup stays [{}]: {} indices need a schema upgrade: {}",
-                                                            SetupStatusIndex.SETUP_STATUS_RUNNING,
-                                                            pending.size(),
-                                                            pending);
-                                                }
-                                            } catch (ClusterManagerChangedException e) {
-                                                // The new cluster manager runs the initialization from the
-                                                // records and owns the marker from now on.
-                                                log.warn("Setup initialization stopped: {}", e.getMessage());
-                                            } catch (Exception e) {
-                                                log.error("Setup initialization failed: {}", e.getMessage(), e);
-                                                SetupPlugin.this.setupStatusIndex.markFailed();
-                                            }
-                                        });
-                    }
-
-                    @Override
-                    public void offClusterManager() {}
-                };
-
-        this.clusterService.addLocalNodeClusterManagerListener(listener);
+        InitializationTrigger trigger =
+                new InitializationTrigger(
+                        this.threadPool.generic(),
+                        this::isElectedClusterManager,
+                        this.setupStatusIndex::getSetupStatus,
+                        this::runInitialization);
+        this.clusterService.addLocalNodeClusterManagerListener(trigger);
 
         // The listener only fires on transitions. If the node is already the
         // elected cluster manager (the election happened before this method
         // runs), trigger the callback explicitly.
-        if (this.clusterService.state().nodes().isLocalNodeElectedClusterManager()) {
-            listener.onClusterManager();
+        if (this.isElectedClusterManager()) {
+            trigger.onClusterManager();
+        }
+    }
+
+    private boolean isElectedClusterManager() {
+        return this.clusterService.state().nodes().isLocalNodeElectedClusterManager();
+    }
+
+    /**
+     * Runs the setup initialization on this node, the elected cluster manager: the indices, templates
+     * and policies, then the schema detection and upgrades, then the readiness marker. When it runs
+     * is decided by {@link InitializationTrigger}.
+     */
+    private void runInitialization() {
+        // Apply cluster.default_number_of_replicas from opensearch.yml settings if present
+        try {
+            String defaultNumberOfReplicas =
+                    this.clusterService.getSettings().get(CLUSTER_DEFAULT_NUMBER_OF_REPLICAS);
+            if (defaultNumberOfReplicas != null) {
+                ClusterUpdateSettingsRequest request = new ClusterUpdateSettingsRequest();
+                request.persistentSettings(
+                        Settings.builder()
+                                .put(CLUSTER_DEFAULT_NUMBER_OF_REPLICAS, defaultNumberOfReplicas)
+                                .build());
+                this.client
+                        .admin()
+                        .cluster()
+                        .updateSettings(request)
+                        .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+                log.info(
+                        "Successfully updated cluster.default_number_of_replicas to {}",
+                        defaultNumberOfReplicas);
+            }
+        } catch (Exception e) {
+            log.error("Failed to update cluster.default_number_of_replicas", e);
+        }
+
+        try {
+            SetupPlugin.initialize(
+                    this.indices, this.setupStatusIndex, this.configDirectory, this.xContentRegistry);
+            // The marker says ready only when every index is at the shipped schema version. While
+            // one still needs an upgrade it stays running, so the plugins that wait for it keep
+            // waiting.
+            List<IndexRecord> records =
+                    new SchemaDriftDetector(this.indices, this.setupStatusIndex).detect();
+            records =
+                    new SchemaUpgrader(this.indices, this.setupStatusIndex, this::isElectedClusterManager)
+                            .upgrade(records);
+            // Only the indices the plugins waiting for the marker use hold it; the others are
+            // reported and retried next boot.
+            List<String> pending =
+                    records.stream()
+                            .filter(IndexRecord::isPending)
+                            .map(IndexRecord::index)
+                            .filter(this::gatesReadiness)
+                            .toList();
+            List<String> deferred =
+                    records.stream()
+                            .filter(IndexRecord::isPending)
+                            .map(IndexRecord::index)
+                            .filter(name -> !this.gatesReadiness(name))
+                            .toList();
+            if (!deferred.isEmpty()) {
+                log.warn(
+                        "{} indices still need a schema upgrade, retried on the next boot; the readiness marker does not wait for them: {}",
+                        deferred.size(),
+                        deferred);
+            }
+            if (pending.isEmpty()) {
+                this.setupStatusIndex.markReady();
+            } else {
+                log.warn(
+                        "Setup stays [{}]: {} indices need a schema upgrade: {}",
+                        SetupStatusIndex.SETUP_STATUS_RUNNING,
+                        pending.size(),
+                        pending);
+            }
+        } catch (ClusterManagerChangedException e) {
+            // The node elected next runs the initialization again from the records, even one that
+            // already ran its own (InitializationTrigger), and owns the marker from then on.
+            log.warn("Setup initialization stopped: {}", e.getMessage());
+        } catch (Exception e) {
+            log.error("Setup initialization failed: {}", e.getMessage(), e);
+            this.setupStatusIndex.markFailed();
         }
     }
 

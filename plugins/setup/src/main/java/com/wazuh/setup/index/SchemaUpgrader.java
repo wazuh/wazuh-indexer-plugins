@@ -54,11 +54,12 @@ import com.wazuh.setup.model.SchemaStatus;
  * AliasedIndex#isRebuiltBySetup()}), is rebuilt blue/green behind its alias: the spare slot is
  * created from the stored template, the documents are copied into it with writes still flowing,
  * writes are blocked only for a final incremental catch-up and the atomic alias flip, and the
- * previous index is deleted once the copy is verified. Each step is recorded ({@code
- * spare_created}, {@code spare_copied}, {@code alias_flipped}), so an interrupted rebuild resumes
- * on the next boot: before the flip by copying again into the kept spare, after it by deleting the
- * previous index, which is all that is left. A rebuild that fails before the flip deletes the spare
- * and leaves the live index as it was, with writes unblocked; the status stays pending and the next
+ * previous index is deleted once the copy is verified, or kept hidden when the copy excluded
+ * documents. Each step is recorded ({@code spare_created}, {@code spare_copied}, {@code
+ * alias_flipped} or {@code previous_kept}), so an interrupted rebuild resumes on the next boot:
+ * before the flip by copying again into the kept spare, after it by deleting or hiding the previous
+ * index, which is all that is left. A rebuild that fails before the flip deletes the spare and
+ * leaves the live index as it was, with writes unblocked; the status stays pending and the next
  * boot retries. The rebuilds run one at a time, in registration order, so a cluster never pays the
  * disk and shards of more than one extra copy. The content indices are not rebuilt here: their data
  * belongs to the Content Manager, which rebuilds them from CTI itself. Any other index that must be
@@ -324,8 +325,10 @@ public class SchemaUpgrader {
         String spare = index.spareName(live);
 
         // The spare of an interrupted rebuild is reused along with everything already copied into
-        // it; one at another version is replaced, and the copy reruns.
-        boolean copied = AliasedIndex.STEP_SPARE_COPIED.equals(step);
+        // it; one at another version is replaced, and the copy reruns. A pending record that kept
+        // the previous index stopped before the flip, after the copy.
+        boolean copied =
+                AliasedIndex.STEP_SPARE_COPIED.equals(step) || AliasedIndex.STEP_PREVIOUS_KEPT.equals(step);
         if (!index.prepareSpare(spare, record.shipped())) {
             copied = false;
             this.write(this.pending(record, AliasedIndex.STEP_SPARE_CREATED));
@@ -334,15 +337,12 @@ public class SchemaUpgrader {
         // What the copies learn about the documents the shipped mappings reject.
         AliasedIndex.CopyPlan plan = new AliasedIndex.CopyPlan();
         // Where the writes that reach the live index during the first copy start, so the catch-up
-        // reads only them. The live index is refreshed first: a write acknowledged but not yet
-        // refreshed is invisible to the copy, and its sequence number would sit below the floor.
-        // Unknown on a resume: the catch-up then reads everything again.
+        // reads only them. Unknown on a resume: the catch-up then reads everything again.
         Long sinceSeqNo = null;
         if (!copied) {
             // The first copy, with writes still flowing to the live index.
             try {
-                index.refresh(live);
-                sinceSeqNo = index.maxSeqNo(live);
+                sinceSeqNo = index.refreshForFirstCopy(live);
                 index.copyDocuments(live, spare, plan, null);
             } catch (Exception e) {
                 this.discardSpare(index, spare, e);
@@ -379,6 +379,11 @@ public class SchemaUpgrader {
                                 + rejected.size()
                                 + " rejected");
             }
+            if (!rejected.isEmpty()) {
+                // From the flip on, the previous index holds the only copy of the excluded documents.
+                // Recorded before it, so whichever node completes the rebuild keeps that index.
+                this.write(this.pending(record, AliasedIndex.STEP_PREVIOUS_KEPT));
+            }
             index.restoreStrictness(spare, plan);
             index.restoreVisibility(spare);
             index.flipAlias(live, spare);
@@ -401,21 +406,20 @@ public class SchemaUpgrader {
             throw e;
         }
 
-        if (!plan.rejected().isEmpty()) {
-            // The previous index is the only copy of those documents: it is kept, read-only, with
-            // no step recorded, so no later boot deletes it; the next rebuild replaces it.
+        String completion = AliasedIndex.STEP_PREVIOUS_KEPT;
+        if (plan.rejected().isEmpty()) {
+            completion = AliasedIndex.STEP_ALIAS_FLIPPED;
+            this.write(this.pending(record, completion));
+        } else {
             log.warn(
-                    "{} documents of [{}] could not be copied into [{}] and are kept in [{}], which stays read-only until the next rebuild of the index: {}",
+                    "{} documents of [{}] could not be copied into [{}] and are kept in [{}], read-only and hidden until the next rebuild of the index: {}",
                     plan.rejected().size(),
                     name,
                     spare,
                     live,
                     plan.rejected());
-            return this.write(
-                    IndexRecord.of(name, record.shipped(), record.shipped(), record.compat(), null));
         }
-        this.write(this.pending(record, AliasedIndex.STEP_ALIAS_FLIPPED));
-        index.deleteIndexIfExists(live);
+        this.retirePrevious(index, live, completion);
         return this.write(
                 IndexRecord.of(name, record.shipped(), record.shipped(), record.compat(), null));
     }
@@ -444,7 +448,7 @@ public class SchemaUpgrader {
             throw new IllegalStateException(e.getMessage(), e.getCause());
         } catch (Exception e) {
             log.error(
-                    "The rebuild of [{}] could not be completed: {}. The next boot retries the deletion of the retired index.",
+                    "The rebuild of [{}] could not be completed: {}. The next boot retries the cleanup of the retired index.",
                     record.index(),
                     e.getMessage(),
                     e);
@@ -453,8 +457,9 @@ public class SchemaUpgrader {
     }
 
     /**
-     * Deletes whatever occupies the slot the alias does not point at, and removes the write block an
-     * interrupted rebuild may have left behind.
+     * Completes a rebuild interrupted after the flip: retires whatever occupies the slot the alias
+     * does not point at ({@link #retirePrevious}), and removes the write block an interrupted rebuild
+     * may have left behind.
      *
      * @param index the aliased index.
      * @param record its record.
@@ -462,15 +467,29 @@ public class SchemaUpgrader {
      */
     private IndexRecord finishRebuild(AliasedIndex index, IndexRecord record) {
         String live = index.getLivePhysicalName();
-        String retired = index.spareName(live);
-        index.deleteIndexIfExists(retired);
+        this.retirePrevious(index, index.spareName(live), record.step());
         index.setWriteBlock(live, false);
-        log.info(
-                "Rebuild of [{}] completed: it lives in [{}] and the retired slot is clear.",
-                record.index(),
-                live);
+        log.info("Rebuild of [{}] completed: it lives in [{}].", record.index(), live);
         return IndexRecord.of(
                 record.index(), index.getInstalledSchemaVersion(), record.shipped(), record.compat(), null);
+    }
+
+    /**
+     * Deletes the index the alias left, or keeps it hidden when the step says it holds the only copy
+     * of documents the copy excluded. The one place that decides, for a rebuild that just flipped and
+     * for one a later boot completes. No later boot deletes a kept index; the next rebuild of the
+     * index replaces it.
+     *
+     * @param index the aliased index.
+     * @param previous the concrete index the alias left.
+     * @param step the rebuild step on record.
+     */
+    private void retirePrevious(AliasedIndex index, String previous, String step) {
+        if (AliasedIndex.STEP_PREVIOUS_KEPT.equals(step)) {
+            index.hidePrevious(previous);
+        } else {
+            index.deleteIndexIfExists(previous);
+        }
     }
 
     /**
