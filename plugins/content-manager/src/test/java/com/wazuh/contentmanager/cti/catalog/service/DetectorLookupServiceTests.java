@@ -23,6 +23,7 @@ import org.opensearch.action.search.SearchResponseSections;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.query.IdsQueryBuilder;
+import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.NestedQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
@@ -38,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.utils.Constants;
@@ -177,6 +179,52 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
         assertFalse(
                 "the query must not carry the rule ids",
                 query.toString().contains(ruleIds.iterator().next()));
+    }
+
+    /**
+     * Deleting a rule takes it away from disabled detectors too, so the rollback needs them: the full
+     * lookup returns every detector that references the rules, with its id.
+     */
+    public void testFindAllDetectorsUsingRulesKeepsDisabledOnes() {
+        SearchResponse response =
+                searchResponseOf(
+                        "{\"detector\":{\"name\":\"on\",\"enabled\":true,\"inputs\":[{\"detector_input\":"
+                                + "{\"custom_rules\":[{\"id\":\"r1\"}]}}]}}",
+                        "{\"detector\":{\"name\":\"off\",\"enabled\":false,\"inputs\":[{\"detector_input\":"
+                                + "{\"custom_rules\":[{\"id\":\"r1\"},{\"id\":\"r2\"}]}}]}}",
+                        "{\"detector\":{\"name\":\"unrelated\",\"enabled\":false,\"inputs\":[{\"detector_input\":"
+                                + "{\"custom_rules\":[{\"id\":\"other\"}]}}]}}");
+        stubSearch(response);
+
+        AtomicReference<List<DetectorLookupService.DetectorRules>> result = new AtomicReference<>();
+        this.service.findAllDetectorsUsingRules(
+                Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
+
+        assertEquals(
+                List.of("0 on [r1]", "1 off [r1, r2]"),
+                result.get().stream()
+                        .map(d -> d.id() + " " + d.name() + " " + d.ruleIds())
+                        .collect(Collectors.toList()));
+    }
+
+    /** The full lookup reads every detector: its query does not filter on the enabled state. */
+    @SuppressWarnings("unchecked")
+    public void testFindAllDetectorsUsingRulesReadsEveryDetector() {
+        AtomicReference<SearchRequest> captured = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            captured.set(invocation.getArgument(0));
+                            ((ActionListener<SearchResponse>) invocation.getArguments()[1])
+                                    .onResponse(searchResponseOf());
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+
+        this.service.findAllDetectorsUsingRules(
+                Set.of("r1"), ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertTrue(captured.get().source().query() instanceof MatchAllQueryBuilder);
     }
 
     /**

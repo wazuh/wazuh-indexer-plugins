@@ -25,6 +25,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionType;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.action.ActionResponse;
@@ -46,11 +47,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WAddRuleToDetectorsAction;
+import com.wazuh.securityanalytics.action.WAddRuleToDetectorsRequest;
 import com.wazuh.securityanalytics.action.WDeleteDetectorAction;
 import com.wazuh.securityanalytics.action.WDeleteIntegrationAction;
 import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
@@ -647,4 +651,42 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
                 executed);
     }
 
+    /**
+     * A rule is added back to detectors through the Wazuh action, which identifies the rule by its
+     * content-manager id, the way detectors reference it.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAddRuleToDetectorsSendsTheRuleAndTheDetectors() {
+        AtomicReference<String> sent = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            ActionType<?> action = invocation.getArgument(0);
+                            WAddRuleToDetectorsRequest request = invocation.getArgument(1);
+                            sent.set(
+                                    action.name()
+                                            + " "
+                                            + request.getRuleId()
+                                            + " "
+                                            + request.getDetectorIds()
+                                            + " "
+                                            + request.getRefreshPolicy());
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any());
+        AtomicBoolean ok = new AtomicBoolean();
+
+        this.service.addRuleToDetectors(
+                "rule-1",
+                List.of("detector-1", "detector-2"),
+                ActionListener.wrap(r -> ok.set(true), e -> ok.set(false)));
+
+        assertTrue(ok.get());
+        assertEquals(
+                WAddRuleToDetectorsAction.NAME
+                        + " rule-1 [detector-1, detector-2] "
+                        + WriteRequest.RefreshPolicy.IMMEDIATE,
+                sent.get());
+    }
 }

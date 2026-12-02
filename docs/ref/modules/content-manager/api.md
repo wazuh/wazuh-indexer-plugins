@@ -2235,9 +2235,19 @@ If any Content Manager index mutation fails during the consolidation phase, the 
 
 1. **Pre-promotion snapshots** are captured before any writes — old versions for adds/updates, full documents for deletes.
 2. **Content Manager rollback**: each completed mutation is undone in reverse order. Adds are deleted, updates are restored to their previous version, deletes are re-indexed from the snapshot.
-3. **Ruleset Management reconciliation** (best-effort): rules and integrations synced during the forward pass are reverted — new documents are deleted, updated ones are restored, and deleted ones are re-created from snapshots.
+3. **Ruleset Management reconciliation** (best-effort): rules and integrations synced during the forward pass are reverted — new documents are deleted, updated ones are restored, and the ones Ruleset Management deleted are re-created from snapshots. Deleting a rule from `custom` also removes it from the detectors that use it, so a re-created rule is added back to those detectors, read before the delete. The same is done for a rule whose delete did not complete, since the delete can remove the rule from some detectors before it fails on another one. The reconciliation runs with the plugin's permissions: it only puts back what was there before the request, and the user may lack a permission an undo needs, such as deleting a rule they were allowed to add.
+4. **Engine reload**: if the promotion had already loaded the new content into the Engine of the node that handled the request, that Engine is loaded again with the restored space. The other nodes never got the new content.
 
 Individual rollback or reconciliation step failures are logged but do not prevent remaining steps from executing. On rollback, the endpoint returns a `500` status.
+
+The same rollback runs when Ruleset Management refuses a promoted rule or integration: the user lacks one of the Ruleset Management actions the promotion runs (granted by `plugin:content_manager/promote/post`), or Ruleset Management answers `403` itself, for example because a detector the change updates reads event indices the user cannot read. Every rule and integration is still sent, and the endpoint answers `403` with a message naming each refused resource. The space hash is not updated, and the Engine is left with, or loaded again with, the restored space. Any other Ruleset Management failure is logged and the promotion completes.
+
+```json
+{
+  "message": "The promotion was rolled back: Security Analytics refused integration 5f2eed2f-b509-4900-b102-6264130b9025, rule 83ecd5b0-2045-4b5f-a93a-b6d3aed221cd. Reason: no permissions for [cluster:admin/wazuh/securityanalytics/logtype/write] and User [name=promoter, backend_roles=[], requestedTenant=null]",
+  "status": 403
+}
+```
 
 #### Request
 
@@ -2322,6 +2332,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 
 - **200** — promotion successful.
 - **400** — invalid request body, missing `space` field, a policy `id` that is not the space policy's `document.id`, changes that do not match the spaces (see [Changes that do not match the spaces](#changes-that-do-not-match-the-spaces)), or Engine validation failure.
+- **403** — the user lacks a permission the promotion needs. When the refusal comes from Ruleset Management, the promotion is rolled back (see [Rollback on failure](#rollback-on-failure)).
 - **409** — an `add` of a resource that already exists in the target space (use an `update` operation instead), when no change is missing from its space.
 - **500** — Engine communication error or internal error.
 
