@@ -106,6 +106,8 @@ public class Constants {
     public static final String E_400_PROMOTION_EMPTIES_DETECTORS =
             "This promotion would leave %d detectors without enabled rules: %s. "
                     + "Disable or delete them, or keep one of their rules enabled.";
+    public static final String E_PROMOTION_SAP_REFUSED =
+            "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
 
     public static final String E_400_PROMOTION_STALE_CHANGES =
             "The promotion does not match the content of the spaces: %s. "
@@ -165,7 +167,6 @@ public class Constants {
     public static final String I_LOG_SUCCESS = "{} {} successfully (id={})";
     public static final String D_LOG_OPERATION = "{} {} (id={})";
     public static final String E_LOG_ENGINE_IS_NULL = "Engine instance unavailable.";
-    public static final String E_LOG_INDEX_NOT_FOUND = "Index [{}] not found.";
     public static final String E_LOG_SAP_SYNC_FAILED = "Failed to sync {} in Security Analytics: {}";
     public static final String E_LOG_OPERATION_FAILED = "Error {} {}: {}";
     public static final String E_LOG_FAILED_TO =
@@ -963,6 +964,12 @@ public class Constants {
             "Security Analytics rollback: restored deleted {} [{}] in space [{}]";
     public static final String W_LOG_SAP_ROLLBACK_RESTORE_DELETED_FAILED =
             "Security Analytics rollback failed to restore deleted {} [{}]: {}";
+    public static final String D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED =
+            "Security Analytics rollback: added rule [{}] back to detectors {}";
+    public static final String W_LOG_SAP_ROLLBACK_DETECTORS_FAILED =
+            "Security Analytics rollback failed to add rule [{}] back to detectors {}: {}";
+    public static final String W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED =
+            "Failed to load the rolled-back [{}] space into the Engine: {}";
 
     // Index Constants
     public static final String INDEX_POLICIES = "wazuh-threatintel-policies";
