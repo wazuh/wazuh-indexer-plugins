@@ -108,6 +108,23 @@ public class SchemaDriftDetectorTests extends OpenSearchTestCase {
         return records.get(0);
     }
 
+    /**
+     * A node that is no longer the elected cluster manager writes no record: the node elected next
+     * owns them. The detection stops with the dedicated exception, unwrapped.
+     */
+    public void testDemotedNodeWritesNoRecord() throws Exception {
+        this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50100), false));
+
+        expectThrows(
+                ClusterManagerChangedException.class,
+                () ->
+                        new SchemaDriftDetector(
+                                        List.of(this.managed("wazuh-states-sca")), this.statusIndex, () -> false)
+                                .detect());
+
+        verify(this.statusIndex, never()).putIndexRecord(any());
+    }
+
     /** A concrete index at the shipped version is recorded as up to date. */
     public void testUpToDateIndex() throws Exception {
         this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50300), false));
@@ -240,6 +257,76 @@ public class SchemaDriftDetectorTests extends OpenSearchTestCase {
 
         assertNull(record.step());
         assertEquals(SchemaStatus.UP_TO_DATE, record.status());
+    }
+
+    /**
+     * An up-to-date index keeps a rebuild step: the alias flip happened, so the index is at the
+     * shipped version, but the previous index is still owed its deletion, which the upgrader performs
+     * when it sees the step.
+     */
+    public void testUpToDateIndexKeepsARebuildStep() throws Exception {
+        this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50300), false));
+        when(this.statusIndex.getIndexRecord("wazuh-states-sca"))
+                .thenReturn(
+                        Optional.of(
+                                new IndexRecord(
+                                        "wazuh-states-sca",
+                                        50100,
+                                        50300,
+                                        50200,
+                                        SchemaStatus.REBUILD_REQUIRED,
+                                        AliasedIndex.STEP_ALIAS_FLIPPED,
+                                        Instant.now())));
+
+        IndexRecord record = this.detectOne(this.managed("wazuh-states-sca"));
+
+        assertEquals(AliasedIndex.STEP_ALIAS_FLIPPED, record.step());
+        assertEquals(SchemaStatus.UP_TO_DATE, record.status());
+    }
+
+    /**
+     * A rebuild the upgrader recorded on a mapping conflict stands: the versions alone would say in
+     * place again, and the same rejection would follow on every boot.
+     */
+    public void testRecordedRebuildStandsWhileTheVersionsAreTheSame() throws Exception {
+        this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50200), false));
+        when(this.statusIndex.getIndexRecord("wazuh-states-sca"))
+                .thenReturn(
+                        Optional.of(
+                                new IndexRecord(
+                                        "wazuh-states-sca",
+                                        50200,
+                                        50300,
+                                        50200,
+                                        SchemaStatus.REBUILD_REQUIRED,
+                                        null,
+                                        Instant.now())));
+
+        IndexRecord record = this.detectOne(this.managed("wazuh-states-sca"));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, record.status());
+        assertEquals(50200, record.installed());
+        assertNull(record.step());
+    }
+
+    /** A recorded rebuild written against another shipped template is classified afresh. */
+    public void testRecordedRebuildIsReclassifiedForANewTemplate() throws Exception {
+        this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50200), false));
+        when(this.statusIndex.getIndexRecord("wazuh-states-sca"))
+                .thenReturn(
+                        Optional.of(
+                                new IndexRecord(
+                                        "wazuh-states-sca",
+                                        50200,
+                                        50250,
+                                        50200,
+                                        SchemaStatus.REBUILD_REQUIRED,
+                                        null,
+                                        Instant.now())));
+
+        IndexRecord record = this.detectOne(this.managed("wazuh-states-sca"));
+
+        assertEquals(SchemaStatus.UPGRADE_IN_PLACE, record.status());
     }
 
     /** Indices that do not take part in the versioning get no record. */

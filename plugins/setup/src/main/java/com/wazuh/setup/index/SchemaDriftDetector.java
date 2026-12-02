@@ -20,13 +20,16 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.IndexTemplate;
+import com.wazuh.setup.model.SchemaStatus;
 
 /**
  * Compares the schema version every managed index carries against the versions its shipped template
@@ -40,13 +43,18 @@ import com.wazuh.setup.model.IndexTemplate;
  * are run by later steps that read these records.
  *
  * <p>Detection reads version metadata only. It never compares live mappings or settings against the
- * shipped files.
+ * shipped files. The one thing it takes from a previous record besides the step is a {@link
+ * SchemaStatus#REBUILD_REQUIRED} the upgrader wrote when the shipped mappings could not be merged
+ * into the index: the versions alone would classify that index as upgradable in place again, and
+ * the same rejection would follow on every boot. The status stands as long as the index and the
+ * shipped template are at the versions the record names; a new template is classified afresh.
  */
 public class SchemaDriftDetector {
     private static final Logger log = LogManager.getLogger(SchemaDriftDetector.class);
 
     private final List<Index> indices;
     private final SetupStatusIndex statusIndex;
+    private final BooleanSupplier clusterManager;
 
     /**
      * Constructor.
@@ -56,8 +64,24 @@ public class SchemaDriftDetector {
      * @param statusIndex the index holding the records.
      */
     public SchemaDriftDetector(List<Index> indices, SetupStatusIndex statusIndex) {
+        this(indices, statusIndex, () -> true);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param indices every index the plugin manages. Those not taking part in the schema versioning
+     *     ({@link Index#isVersioned()}) are skipped.
+     * @param statusIndex the index holding the records.
+     * @param clusterManager answers whether this node is still the elected cluster manager. A demoted
+     *     node writes no record: the node elected next owns them, and a record written from what this
+     *     node read earlier could take back a step that node has recorded since.
+     */
+    public SchemaDriftDetector(
+            List<Index> indices, SetupStatusIndex statusIndex, BooleanSupplier clusterManager) {
         this.indices = indices;
         this.statusIndex = statusIndex;
+        this.clusterManager = clusterManager;
     }
 
     /**
@@ -65,11 +89,15 @@ public class SchemaDriftDetector {
      *
      * <p>A record that already exists for an index still pending keeps its {@code step}, so an
      * upgrade interrupted on a previous boot resumes where it stopped instead of restarting a step
-     * already recorded as complete. The step is cleared once the index is up to date.
+     * already recorded as complete. The step is cleared once the index is up to date, except a
+     * rebuild step: an index can reach the shipped version by an alias flip whose cleanup — the
+     * deletion of the previous index — is still owed, so the step survives until the upgrader
+     * performs it.
      *
      * @return the records written, one per versioned index.
      * @throws IllegalStateException if the template or the record of an index cannot be read or
      *     written. The message names the index.
+     * @throws ClusterManagerChangedException if this node stopped being the elected cluster manager.
      */
     public List<IndexRecord> detect() {
         List<IndexRecord> records = new ArrayList<>();
@@ -80,6 +108,8 @@ public class SchemaDriftDetector {
             String name = index.getIndexName();
             try {
                 records.add(this.detect(index));
+            } catch (ClusterManagerChangedException e) {
+                throw e;
             } catch (Exception e) {
                 throw new IllegalStateException(
                         "Schema drift detection failed for index [" + name + "]: " + e.getMessage(), e);
@@ -116,6 +146,20 @@ public class SchemaDriftDetector {
         Optional<IndexRecord> previous = this.statusIndex.getIndexRecord(name);
         String step = previous.map(IndexRecord::step).orElse(null);
         IndexRecord record = IndexRecord.of(name, installed, shippedVersion, compatVersion, step);
+        if (record.status() == SchemaStatus.UPGRADE_IN_PLACE
+                && previous.map(p -> p.needsRebuildOf(installed, shippedVersion)).orElse(false)) {
+            // The versions say in place, but a previous boot found that the shipped mappings cannot
+            // be merged into this index. Nothing changed since, so the rebuild stands.
+            record =
+                    new IndexRecord(
+                            name,
+                            installed,
+                            shippedVersion,
+                            compatVersion,
+                            SchemaStatus.REBUILD_REQUIRED,
+                            step,
+                            Instant.now());
+        }
         if (record.isPending()) {
             log.warn(
                     "Index [{}] is at schema version {}, shipped {} (compatible from {}): {}{}",
@@ -125,7 +169,7 @@ public class SchemaDriftDetector {
                     compatVersion,
                     record.status().getValue(),
                     step == null ? "" : ", resuming after step [" + step + "]");
-        } else if (step != null) {
+        } else if (step != null && !AliasedIndex.isRebuildStep(step)) {
             record = IndexRecord.of(name, installed, shippedVersion, compatVersion, null);
         }
         if (installed > shippedVersion) {
@@ -134,6 +178,9 @@ public class SchemaDriftDetector {
                     name,
                     installed,
                     shippedVersion);
+        }
+        if (!this.clusterManager.getAsBoolean()) {
+            throw new ClusterManagerChangedException("writing the record of [" + name + "]");
         }
         this.statusIndex.putIndexRecord(record);
         return record;

@@ -109,6 +109,17 @@ public abstract class Index implements IndexInitializer {
     }
 
     /**
+     * Gives the next initialization of this index its whole retry budget again. The initialization
+     * can run more than once in the life of a node, when it is elected cluster manager again after
+     * another node left it unfinished, and the attempts spent by an earlier run must not count
+     * against a later one.
+     */
+    public void resetCreationAttempts() {
+        this.indexCreationAttempts = 0;
+        this.templateCreationAttempts = 0;
+    }
+
+    /**
      * Sets the OpenSearch client.
      *
      * @param client OpenSearch client.
@@ -258,6 +269,18 @@ public abstract class Index implements IndexInitializer {
     }
 
     /**
+     * Returns whether a pending upgrade of this index holds the readiness marker at {@code running}.
+     * The marker is what the Content Manager waits for before it touches the indices it uses, so only
+     * those gate it. An index nothing waits for still gets its record and its log line, and its
+     * upgrade is retried on the next boot like any other.
+     *
+     * @return true by default.
+     */
+    public boolean gatesReadiness() {
+        return true;
+    }
+
+    /**
      * Reads the index template this index is created from.
      *
      * @return the parsed template.
@@ -324,7 +347,17 @@ public abstract class Index implements IndexInitializer {
                     "Index [{}] resolves to no concrete index. Its schema version is unknown.", this.index);
             return 0;
         }
-        MappingMetadata mapping = liveIndex.mapping();
+        return Index.schemaVersionOf(liveIndex);
+    }
+
+    /**
+     * Reads the schema version a concrete index carries in its mapping {@code _meta}.
+     *
+     * @param index the metadata of the index.
+     * @return the schema version, or {@code 0} when the index carries none.
+     */
+    protected static long schemaVersionOf(IndexMetadata index) {
+        MappingMetadata mapping = index.mapping();
         if (mapping == null) {
             return 0;
         }

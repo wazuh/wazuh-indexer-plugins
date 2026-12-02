@@ -161,6 +161,19 @@ public class SetupStatusIndex extends WazuhIndex {
     }
 
     /**
+     * Reads the setup status marker.
+     *
+     * @return the marker status, or empty when no marker was written.
+     * @throws org.opensearch.index.IndexNotFoundException if the index does not exist, or another
+     *     exception if it cannot be read.
+     */
+    public Optional<String> getSetupStatus() {
+        return this.getSource(SETUP_STATUS_ID)
+                .map(source -> source.get(KEY_STATUS))
+                .map(Object::toString);
+    }
+
+    /**
      * Reads the schema version record of an index.
      *
      * @param index name of the index, data stream or alias.
@@ -168,14 +181,22 @@ public class SetupStatusIndex extends WazuhIndex {
      * @throws IllegalArgumentException if the stored record is malformed.
      */
     public Optional<IndexRecord> getIndexRecord(String index) {
+        return this.getSource(index).map(IndexRecord::fromMap);
+    }
+
+    /**
+     * Reads a document of this index by id. A GET by id resolves against the live document, so the
+     * {@code refresh_interval: -1} of this index does not hide a recent write.
+     *
+     * @param id the document id.
+     * @return its source, or empty when it does not exist.
+     */
+    private Optional<Map<String, Object>> getSource(String id) {
         GetResponse response =
                 this.client
-                        .get(new GetRequest(INDEX_NAME).id(index))
+                        .get(new GetRequest(INDEX_NAME).id(id))
                         .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
-        if (!response.isExists()) {
-            return Optional.empty();
-        }
-        return Optional.of(IndexRecord.fromMap(response.getSourceAsMap()));
+        return response.isExists() ? Optional.of(response.getSourceAsMap()) : Optional.empty();
     }
 
     /**

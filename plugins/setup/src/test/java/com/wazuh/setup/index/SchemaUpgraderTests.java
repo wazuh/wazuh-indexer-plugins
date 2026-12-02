@@ -186,10 +186,10 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
     }
 
     /**
-     * An upgrade in place merges the shipped mappings without their _meta, applies the dynamic
-     * settings, then stamps the versions, recording each step and ending up to date.
+     * An upgrade in place applies the dynamic settings, merges the shipped mappings without their
+     * _meta, then stamps the versions, recording each step and ending up to date.
      */
-    public void testInPlaceUpgradeAppliesMappingsThenSettingsThenStampsTheVersion() throws Exception {
+    public void testInPlaceUpgradeAppliesSettingsThenMappingsThenStampsTheVersion() throws Exception {
         IndexRecord result = this.upgradeOne(this.state(50200), record(STATE, 50200, null));
 
         List<String> mappings = this.mappingsSent();
@@ -213,15 +213,14 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
         assertNull(settings.getValue().settings().get("index.codec"));
 
         InOrder order = inOrder(this.indicesAdminClient);
-        order.verify(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
         order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
-        order.verify(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
+        order.verify(this.indicesAdminClient, times(2)).putMapping(any(PutMappingRequest.class));
 
         List<IndexRecord> records = this.written();
         assertEquals(3, records.size());
-        assertEquals(Index.STEP_MAPPINGS_UPDATED, records.get(0).step());
+        assertEquals(Index.STEP_SETTINGS_UPDATED, records.get(0).step());
         assertEquals(SchemaStatus.UPGRADE_IN_PLACE, records.get(0).status());
-        assertEquals(Index.STEP_SETTINGS_UPDATED, records.get(1).step());
+        assertEquals(Index.STEP_MAPPINGS_UPDATED, records.get(1).step());
         assertEquals(SchemaStatus.UPGRADE_IN_PLACE, records.get(1).status());
         assertNull(records.get(2).step());
         assertEquals(50300, records.get(2).installed());
@@ -229,29 +228,66 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
         assertEquals(records.get(2).toMap(), result.toMap());
     }
 
-    /** A mapping OpenSearch rejects marks the index as needing a rebuild, with nothing else done. */
+    /**
+     * A mapping OpenSearch rejects marks the index as needing a rebuild, after the settings and with
+     * the versions not stamped. On an index whose rebuild is not automated, a content index here,
+     * that is where it stays; {@link SchemaRebuildTests} covers the rebuild a state index gets in the
+     * same boot.
+     */
     public void testMappingConflictMarksTheIndexAsRebuildRequired() throws Exception {
-        ActionFuture<AcknowledgedResponse> rejected = mock(ActionFuture.class);
-        doThrow(
-                        new IllegalArgumentException(
-                                "mapper [name] cannot be changed from type [keyword] to [text]"))
-                .when(rejected)
-                .actionGet(anyLong());
-        doReturn(rejected).when(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
+        this.stubMappingConflict();
+        String alias = "wazuh-threatintel-rules";
+        this.cluster(Metadata.builder().put(index(alias, 50200), false));
+        ContentIndex index = new ContentIndex(alias, TEMPLATE);
+        index.setClient(this.client);
+        index.setClusterService(this.clusterService);
 
-        IndexRecord result = this.upgradeOne(this.state(50200), record(STATE, 50200, null));
+        IndexRecord result = this.upgradeOne(index, record(alias, 50200, null));
 
         assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
         assertEquals(50200, result.installed());
         assertNull(result.step());
+        verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
         verify(this.indicesAdminClient, times(1)).putMapping(any(PutMappingRequest.class));
-        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
         List<IndexRecord> records = this.written();
-        assertEquals(1, records.size());
-        assertEquals(SchemaStatus.REBUILD_REQUIRED, records.get(0).status());
+        assertEquals(2, records.size());
+        assertEquals(Index.STEP_SETTINGS_UPDATED, records.get(0).step());
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, records.get(1).status());
     }
 
-    /** An upgrade interrupted after the mappings resumes at the settings. */
+    /** A data stream whose shipped mappings conflict with the live ones is rolled over at once. */
+    public void testMappingConflictOnAStreamRollsItOver() throws Exception {
+        this.stubMappingConflict();
+        StreamIndex stream = this.stream(50200);
+        this.stubRollover();
+
+        IndexRecord result = this.upgradeOne(stream, record(STREAM, 50200, null));
+
+        verify(this.indicesAdminClient).rolloverIndex(any(RolloverRequest.class));
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+        assertEquals(50300, result.installed());
+        List<IndexRecord> records = this.written();
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, records.get(1).status());
+        assertEquals(SchemaStatus.UP_TO_DATE, records.get(2).status());
+    }
+
+    /** An upgrade interrupted after the settings resumes at the mappings. */
+    public void testUpgradeResumesAfterTheSettingsStep() throws Exception {
+        IndexRecord result =
+                this.upgradeOne(this.state(50200), record(STATE, 50200, Index.STEP_SETTINGS_UPDATED));
+
+        List<String> mappings = this.mappingsSent();
+        assertEquals(2, mappings.size());
+        assertTrue(mappings.get(0), mappings.get(0).contains("\"properties\""));
+        assertTrue(mappings.get(1), mappings.get(1).contains("\"_meta\""));
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
+        List<IndexRecord> records = this.written();
+        assertEquals(2, records.size());
+        assertEquals(Index.STEP_MAPPINGS_UPDATED, records.get(0).step());
+        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
+    }
+
+    /** An upgrade interrupted after the mappings only stamps the versions. */
     public void testUpgradeResumesAfterTheMappingsStep() throws Exception {
         IndexRecord result =
                 this.upgradeOne(this.state(50200), record(STATE, 50200, Index.STEP_MAPPINGS_UPDATED));
@@ -259,40 +295,25 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
         List<String> mappings = this.mappingsSent();
         assertEquals(1, mappings.size());
         assertTrue(mappings.get(0), mappings.get(0).contains("\"_meta\""));
-        verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
-        List<IndexRecord> records = this.written();
-        assertEquals(2, records.size());
-        assertEquals(Index.STEP_SETTINGS_UPDATED, records.get(0).step());
-        assertEquals(SchemaStatus.UP_TO_DATE, result.status());
-    }
-
-    /** An upgrade interrupted after the settings only stamps the versions. */
-    public void testUpgradeResumesAfterTheSettingsStep() throws Exception {
-        IndexRecord result =
-                this.upgradeOne(this.state(50200), record(STATE, 50200, Index.STEP_SETTINGS_UPDATED));
-
-        assertEquals(1, this.mappingsSent().size());
         verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
         assertEquals(1, this.written().size());
         assertEquals(SchemaStatus.UP_TO_DATE, result.status());
         assertEquals(50300, result.installed());
     }
 
-    /** A settings update that fails leaves the index pending after the mappings step. */
+    /** A settings update that fails leaves the index pending, with nothing else touched. */
     public void testSettingsFailureLeavesTheIndexPending() throws Exception {
         ActionFuture<AcknowledgedResponse> failed = mock(ActionFuture.class);
         doThrow(new OpenSearchException("boom")).when(failed).actionGet(anyLong());
         doReturn(failed).when(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
-        IndexRecord afterMappings = record(STATE, 50200, Index.STEP_MAPPINGS_UPDATED);
-        when(this.statusIndex.getIndexRecord(STATE)).thenReturn(Optional.of(afterMappings));
+        IndexRecord record = record(STATE, 50200, null);
 
-        IndexRecord result = this.upgradeOne(this.state(50200), record(STATE, 50200, null));
+        IndexRecord result = this.upgradeOne(this.state(50200), record);
 
         assertEquals(SchemaStatus.UPGRADE_IN_PLACE, result.status());
-        assertEquals(Index.STEP_MAPPINGS_UPDATED, result.step());
-        // The mappings went in; the versions were not stamped.
-        assertEquals(1, this.mappingsSent().size());
-        assertFalse(this.mappingsSent().get(0).contains("_meta"));
+        assertNull(result.step());
+        verify(this.indicesAdminClient, never()).putMapping(any(PutMappingRequest.class));
+        verify(this.statusIndex, never()).putIndexRecord(any());
     }
 
     /** A data stream that must be rebuilt is rolled over, and its new write index is up to date. */
@@ -329,11 +350,20 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
         assertNull(result.step());
     }
 
-    /** A state index that must be rebuilt is left pending: the rebuild is not automated here. */
-    public void testStateIndexThatMustBeRebuiltStaysPending() throws Exception {
-        IndexRecord record = record(STATE, 50100, null);
+    /**
+     * A content index that must be rebuilt is left pending: its data belongs to the Content Manager,
+     * which rebuilds it from CTI itself. The rebuild of a state index is covered by {@link
+     * SchemaRebuildTests}.
+     */
+    public void testContentIndexThatMustBeRebuiltStaysPending() throws Exception {
+        String alias = "wazuh-threatintel-rules";
+        this.cluster(Metadata.builder().put(index(alias, 50100), false));
+        ContentIndex index = new ContentIndex(alias, TEMPLATE);
+        index.setClient(this.client);
+        index.setClusterService(this.clusterService);
+        IndexRecord record = record(alias, 50100, null);
 
-        IndexRecord result = this.upgradeOne(this.state(50100), record);
+        IndexRecord result = this.upgradeOne(index, record);
 
         assertSame(record, result);
         verifyNoInteractions(this.indicesAdminClient);
@@ -417,6 +447,18 @@ public class SchemaUpgraderTests extends OpenSearchTestCase {
         assertEquals(SchemaStatus.UP_TO_DATE, records.get(0).status());
         new SchemaUpgrader(List.of(stream), nextBoot).upgrade(records);
         verify(this.indicesAdminClient, times(1)).rolloverIndex(any(RolloverRequest.class));
+    }
+
+    /** Stubs a mapping update OpenSearch rejects for a field whose type changed. */
+    @SuppressWarnings("unchecked")
+    private void stubMappingConflict() {
+        ActionFuture<AcknowledgedResponse> rejected = mock(ActionFuture.class);
+        doThrow(
+                        new IllegalArgumentException(
+                                "mapper [name] cannot be changed from type [keyword] to [text]"))
+                .when(rejected)
+                .actionGet(anyLong());
+        doReturn(rejected).when(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
     }
 
     /** Stubs a rollover that creates a second backing index at the shipped version. */

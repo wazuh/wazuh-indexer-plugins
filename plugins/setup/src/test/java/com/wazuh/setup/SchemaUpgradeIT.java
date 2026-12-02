@@ -156,6 +156,38 @@ public class SchemaUpgradeIT extends OpenSearchRestTestCase {
         client().performRequest(restore);
     }
 
+    /**
+     * A mapping update that needs more fields than the live index allows is rejected until the limit
+     * is raised, which is why the upgrade applies the dynamic settings before the mappings.
+     */
+    public void testMappingUpdateNeedsTheRaisedFieldLimitFirst() throws IOException, ParseException {
+        String index = "upgrade-check-field-limit";
+        Request create = new Request("PUT", "/" + index);
+        create.setJsonEntity(
+                "{\"settings\": {\"index\": {\"number_of_shards\": 1, \"mapping.total_fields.limit\": 2}},"
+                        + " \"mappings\": {\"properties\": {\"a\": {\"type\": \"keyword\"}, \"b\": {\"type\": \"keyword\"}}}}");
+        client().performRequest(create);
+        try {
+            Request mapping = new Request("PUT", "/" + index + "/_mapping");
+            mapping.setJsonEntity(
+                    "{\"properties\": {\"c\": {\"type\": \"keyword\"}, \"d\": {\"type\": \"keyword\"}}}");
+            ResponseException rejected =
+                    expectThrows(ResponseException.class, () -> client().performRequest(mapping));
+            assertEquals(400, rejected.getResponse().getStatusLine().getStatusCode());
+            assertThat(
+                    EntityUtils.toString(rejected.getResponse().getEntity(), StandardCharsets.UTF_8),
+                    containsString("Limit of total fields [2]"));
+
+            Request raise = new Request("PUT", "/" + index + "/_settings");
+            raise.setJsonEntity("{\"index\": {\"mapping.total_fields.limit\": 10}}");
+            client().performRequest(raise);
+            client().performRequest(mapping);
+            assertThat(this.body("GET", "/" + index + "/_mapping"), containsString("\"d\""));
+        } finally {
+            client().performRequest(new Request("DELETE", "/" + index));
+        }
+    }
+
     /** A mapping update addressed to a content alias is merged into the index behind it. */
     public void testMappingUpdateThroughTheContentAliasReachesThePhysicalIndex()
             throws IOException, ParseException {

@@ -93,7 +93,8 @@ public class SetupPluginTests extends OpenSearchTestCase {
 
     /**
      * The setup status index is initialized first and only once. Every other index gets the
-     * configuration before it is initialized.
+     * configuration before it is initialized. Each index starts its initialization with its whole
+     * retry budget, since the initialization can run more than once on a node.
      *
      * @throws IOException if the file cannot be written.
      */
@@ -102,7 +103,9 @@ public class SetupPluginTests extends OpenSearchTestCase {
 
         InOrder order = inOrder(this.setupStatusIndex, this.eventsIndex);
         ArgumentCaptor<SetupConfig> config = ArgumentCaptor.forClass(SetupConfig.class);
+        order.verify(this.setupStatusIndex).resetCreationAttempts();
         order.verify(this.setupStatusIndex).initialize();
+        order.verify(this.eventsIndex).resetCreationAttempts();
         order.verify(this.eventsIndex).setConfig(config.capture());
         order.verify(this.eventsIndex).initialize();
         order.verifyNoMoreInteractions();
@@ -147,6 +150,20 @@ public class SetupPluginTests extends OpenSearchTestCase {
                         IllegalArgumentException.class, () -> this.initialize("#" + SHARDS_KEY + ": 30\n"));
 
         Assert.assertSame(failure, e);
+    }
+
+    /**
+     * The readiness marker is written only while the node is the elected cluster manager: a node
+     * demoted after its last guarded step leaves it to the node elected next.
+     */
+    public void testMarkerIsWrittenOnlyByTheClusterManager() {
+        int[] writes = {0};
+
+        SetupPlugin.writeMarker(() -> true, () -> writes[0]++, SetupStatusIndex.SETUP_STATUS_READY);
+        SetupPlugin.writeMarker(() -> false, () -> writes[0]++, SetupStatusIndex.SETUP_STATUS_READY);
+        SetupPlugin.writeMarker(() -> false, () -> writes[0]++, SetupStatusIndex.SETUP_STATUS_FAILED);
+
+        Assert.assertEquals(1, writes[0]);
     }
 
     /** Without a configuration file, every index is initialized with no overrides. */

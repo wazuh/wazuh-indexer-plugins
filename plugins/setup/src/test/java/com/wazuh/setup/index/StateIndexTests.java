@@ -134,6 +134,14 @@ public class StateIndexTests extends OpenSearchTestCase {
         verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
     }
 
+    /** A state index does not gate the readiness marker; a content index and a stream do. */
+    public void testStateIndexDoesNotGateTheReadinessMarker() {
+        assertFalse(this.stateIndex.gatesReadiness());
+        assertTrue(
+                new ContentIndex("wazuh-threatintel-rules", "templates/content/rules").gatesReadiness());
+        assertTrue(new StreamIndex("wazuh-events-v5-other").gatesReadiness());
+    }
+
     /** The template patterns cover both physical slots and the alias name. */
     public void testTemplateCoversEverySlot() throws Exception {
         com.wazuh.setup.model.IndexTemplate template = this.stateIndex.loadTemplate();
