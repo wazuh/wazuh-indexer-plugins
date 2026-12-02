@@ -129,7 +129,7 @@ to be installed on the host. The container's `entrypoint.sh`:
 1. Clones the six plugin repositories at the branch, tag or commit given for each, into named
    volumes that persist between runs.
 2. Downloads the CTI snapshots with `build-scripts/download_snapshots.sh` from `CTI_API_URL`,
-   which defaults to the pre-production CTI API.
+   which defaults to the production CTI API.
 3. Builds the plugins with `./gradlew publishToMavenLocal -x check`, versioned
    `<version>.<revision>`, in dependency order: Common Utils, Alerting, Security Analytics (its
    `commons` module first), Notifications, Reporting, and last the Setup and Content Manager
