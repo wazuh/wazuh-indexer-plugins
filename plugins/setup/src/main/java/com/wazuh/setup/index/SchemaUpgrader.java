@@ -396,7 +396,7 @@ public class SchemaUpgrader {
                 index.setWriteBlock(live, false);
             } catch (Exception unblock) {
                 log.error(
-                        "Writes to [{}] could not be unblocked after the failed rebuild of [{}]: {}. Unblock them by hand (index.blocks.write) or restart the node, which retries the rebuild.",
+                        "Writes to [{}] could not be unblocked after the failed rebuild of [{}]: {}. Unblock them by hand (PUT <index>/_block/write, then set index.blocks.write to null), or let the next boot retry the rebuild, whose block replaces it.",
                         live,
                         name,
                         unblock.getMessage());

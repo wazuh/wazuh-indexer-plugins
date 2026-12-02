@@ -755,33 +755,73 @@ public abstract class AliasedIndex extends WazuhIndex {
      * them, and a write admitted just before the block could then land after the catch-up copy has
      * read the index.
      *
+     * <p>The block is removed with a settings update, and the removal is then checked. An add-block
+     * whose verification of the shards failed leaves its temporary block behind, a write block with a
+     * UUID of its own, which the settings update does not remove. Only a successful add-block clears
+     * it, replacing every write block of the index with the regular one; so when a write block is
+     * left, the block is added again and the settings update repeated.
+     *
      * @param physical the concrete index.
      * @param blocked true to block writes, false to remove the block.
-     * @throws IllegalStateException if the block could not be added on every shard.
+     * @throws IllegalStateException if the block could not be added on every shard, or if writes are
+     *     still blocked after the removal.
      */
     public void setWriteBlock(String physical, boolean blocked) {
         this.ensureClusterManager(
                 (blocked ? "blocking" : "unblocking") + " writes to [" + physical + "]");
         if (blocked) {
-            AddIndexBlockResponse response =
-                    this.client
-                            .execute(
-                                    AddIndexBlockAction.INSTANCE,
-                                    new AddIndexBlockRequest(IndexMetadata.APIBlock.WRITE, physical))
-                            .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
-            if (!response.isAcknowledged()
-                    || response.getIndices().stream()
-                            .anyMatch(AddIndexBlockResponse.AddBlockResult::hasFailures)) {
-                throw new IllegalStateException(
-                        "writes to [" + physical + "] could not be blocked on every shard: " + response);
-            }
-        } else {
-            this.updateSettings(
-                    physical, Settings.builder().putNull(IndexMetadata.SETTING_BLOCKS_WRITE).build());
+            this.addWriteBlock(physical);
+            log.info("Writes to [{}] blocked for the final copy.", physical);
+            return;
         }
-        log.info(
-                blocked ? "Writes to [{}] blocked for the final copy." : "Writes to [{}] unblocked.",
-                physical);
+        this.removeWriteBlock(physical);
+        if (this.hasWriteBlock(physical)) {
+            log.warn(
+                    "Writes to [{}] are still blocked, by the temporary block of an add-block that failed. Adding the block again to replace it, then removing it.",
+                    physical);
+            this.addWriteBlock(physical);
+            this.removeWriteBlock(physical);
+            if (this.hasWriteBlock(physical)) {
+                throw new IllegalStateException("writes to [" + physical + "] are still blocked");
+            }
+        }
+        log.info("Writes to [{}] unblocked.", physical);
+    }
+
+    /**
+     * Adds the write block with the add-block API. The call waits for the outcome with no client
+     * deadline: the request carries its own timeouts, and giving up earlier could leave a block
+     * finalized after this method had already reported a failure.
+     *
+     * @throws IllegalStateException if the block could not be added on every shard.
+     */
+    private void addWriteBlock(String physical) {
+        AddIndexBlockResponse response =
+                this.client
+                        .execute(
+                                AddIndexBlockAction.INSTANCE,
+                                new AddIndexBlockRequest(IndexMetadata.APIBlock.WRITE, physical))
+                        .actionGet();
+        if (!response.isAcknowledged()
+                || response.getIndices().stream()
+                        .anyMatch(AddIndexBlockResponse.AddBlockResult::hasFailures)) {
+            throw new IllegalStateException(
+                    "writes to [" + physical + "] could not be blocked on every shard: " + response);
+        }
+    }
+
+    private void removeWriteBlock(String physical) {
+        this.updateSettings(
+                physical, Settings.builder().putNull(IndexMetadata.SETTING_BLOCKS_WRITE).build());
+    }
+
+    /** Returns whether any write block, the regular one or a temporary one, is on the index. */
+    private boolean hasWriteBlock(String physical) {
+        return this.clusterService
+                        .state()
+                        .blocks()
+                        .getIndexBlockWithId(physical, IndexMetadata.INDEX_WRITE_BLOCK.id())
+                != null;
     }
 
     /**

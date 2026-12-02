@@ -47,9 +47,12 @@ import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.block.ClusterBlock;
+import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.MetadataIndexStateService;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.ShardRouting;
@@ -75,9 +78,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.IntConsumer;
 
 import com.wazuh.setup.model.IndexRecord;
@@ -148,7 +153,14 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     /** Every add-block request sent, in order, and whether the stub acknowledges them. */
     private final List<AddIndexBlockRequest> blockRequests = new ArrayList<>();
 
-    private boolean blockAcknowledged = true;
+    /**
+     * Outcomes of the add-block requests, in order; empty means acknowledged. A failed one leaves its
+     * temporary block, as OpenSearch does when the verification of the shards fails.
+     */
+    private final Deque<Boolean> blockOutcomes = new ArrayDeque<>();
+
+    /** The index blocks of the cluster state, kept across the states the tests build. */
+    private final Map<String, Set<ClusterBlock>> blocks = new HashMap<>();
 
     /** Called by the reindex stub with the number of reindex requests sent so far. */
     private IntConsumer onReindex = calls -> {};
@@ -174,19 +186,34 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         this.stubAddBlock();
     }
 
-    /** Stubs the add-block action: requests are recorded and acknowledged unless told otherwise. */
+    /**
+     * Stubs the add-block action as OpenSearch behaves: an acknowledged request replaces every write
+     * block of the index with the regular one; a failed one leaves its temporary block, with a UUID.
+     */
     @SuppressWarnings("unchecked")
     private void stubAddBlock() {
         when(this.client.execute(eq(AddIndexBlockAction.INSTANCE), any(AddIndexBlockRequest.class)))
                 .thenAnswer(
                         invocation -> {
-                            this.blockRequests.add(invocation.getArgument(1));
+                            AddIndexBlockRequest request = invocation.getArgument(1);
+                            this.blockRequests.add(request);
+                            boolean acknowledged = this.blockOutcomes.isEmpty() || this.blockOutcomes.pop();
+                            Set<ClusterBlock> indexBlocks =
+                                    this.blocks.computeIfAbsent(request.indices()[0], k -> new HashSet<>());
+                            if (acknowledged) {
+                                indexBlocks.removeIf(b -> b.id() == IndexMetadata.INDEX_WRITE_BLOCK.id());
+                                indexBlocks.add(IndexMetadata.INDEX_WRITE_BLOCK);
+                            } else {
+                                indexBlocks.add(
+                                        MetadataIndexStateService.createUUIDBasedBlock(
+                                                IndexMetadata.INDEX_WRITE_BLOCK));
+                            }
+                            this.cluster(this.clusterManager, this.clusterIndices);
+                            AddIndexBlockResponse response =
+                                    new AddIndexBlockResponse(acknowledged, acknowledged, List.of());
                             ActionFuture<AddIndexBlockResponse> future = mock(ActionFuture.class);
-                            doReturn(
-                                            new AddIndexBlockResponse(
-                                                    this.blockAcknowledged, this.blockAcknowledged, List.of()))
-                                    .when(future)
-                                    .actionGet(anyLong());
+                            doReturn(response).when(future).actionGet();
+                            doReturn(response).when(future).actionGet(anyLong());
                             return future;
                         });
     }
@@ -236,9 +263,25 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
                         .localNodeId(local.getId())
                         .clusterManagerNodeId(clusterManager ? local.getId() : other.getId())
                         .build();
+        ClusterBlocks.Builder clusterBlocks = ClusterBlocks.builder();
+        this.blocks.forEach(
+                (index, set) -> set.forEach(block -> clusterBlocks.addIndexBlock(index, block)));
         ClusterState state =
-                ClusterState.builder(ClusterName.DEFAULT).nodes(nodes).metadata(metadata).build();
+                ClusterState.builder(ClusterName.DEFAULT)
+                        .nodes(nodes)
+                        .metadata(metadata)
+                        .blocks(clusterBlocks)
+                        .build();
         when(this.clusterService.state()).thenReturn(state);
+    }
+
+    /** Whether any write block, regular or temporary, is on the index in the current state. */
+    private boolean writeBlocked(String index) {
+        return this.clusterService
+                        .state()
+                        .blocks()
+                        .getIndexBlockWithId(index, IndexMetadata.INDEX_WRITE_BLOCK.id())
+                != null;
     }
 
     private StateIndex stateIndex() {
@@ -712,24 +755,67 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
 
     /**
      * A write block the add-block API could not add on every shard fails the rebuild before the
-     * catch-up copy: writes are unblocked, the spare is discarded and nothing is flipped.
+     * catch-up copy, and its temporary block survives the settings update that removes the regular
+     * one. The unblock notices it, adds the block again, which replaces the temporary block with the
+     * regular one, and removes that: the live index ends with no write block. The spare is discarded
+     * and nothing is flipped.
      */
-    public void testWriteBlockNotAcknowledgedAbortsTheRebuild() throws Exception {
+    public void testFailedAddBlockLeavesNoWriteBlockBehind() throws Exception {
         this.cluster(slot(SLOT_A, 50100, true));
         this.counts.put(SLOT_A, 5L);
         this.counts.put(SLOT_B, 5L);
-        this.blockAcknowledged = false;
+        this.blockOutcomes.add(false);
 
         IndexRecord result = this.upgradeOne(record(50100, null));
 
         assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
         assertEquals(1, this.reindexRequests.size());
         verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        assertEquals(2, this.blockRequests.size());
         List<UpdateSettingsRequest> settings = this.settingsSent();
-        assertEquals(1, settings.size());
-        assertArrayEquals(new String[] {SLOT_A}, settings.get(0).indices());
-        assertNull(settings.get(0).settings().get(BLOCK));
+        assertEquals(2, settings.size());
+        for (UpdateSettingsRequest request : settings) {
+            assertArrayEquals(new String[] {SLOT_A}, request.indices());
+            assertNull(request.settings().get(BLOCK));
+        }
+        assertFalse(this.writeBlocked(SLOT_A));
         assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
+    }
+
+    /**
+     * When the add-block keeps failing, the temporary block cannot be cleared: the unblock reports it
+     * instead of claiming the writes are unblocked, the rebuild still fails cleanly (spare discarded,
+     * nothing flipped), and the next attempt's block will replace it.
+     */
+    public void testWriteBlockThatCannotBeClearedIsReported() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+        this.blockOutcomes.add(false);
+        this.blockOutcomes.add(false);
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
+        assertEquals(2, this.blockRequests.size());
+        assertTrue(this.writeBlocked(SLOT_A));
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
+    }
+
+    /**
+     * The unblock after a successful rebuild step is a plain settings update: with no temporary block
+     * left, it adds no block again.
+     */
+    public void testUnblockWithNoTemporaryBlockAddsNoBlock() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 10L);
+        this.counts.put(SLOT_B, 5L);
+
+        this.upgradeOne(record(50100, null));
+
+        assertEquals(1, this.blockRequests.size());
+        assertFalse(this.writeBlocked(SLOT_A));
     }
 
     /**
@@ -1035,7 +1121,26 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         AcknowledgedResponse acknowledged = new AcknowledgedResponse(true);
         ActionFuture<AcknowledgedResponse> future = mock(ActionFuture.class);
         doReturn(acknowledged).when(future).actionGet(anyLong());
-        doReturn(future).when(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
+        // A settings update on index.blocks.write adds or removes the regular block only, as
+        // OpenSearch compares blocks with their UUID: a temporary block survives it.
+        when(this.indicesAdminClient.updateSettings(any(UpdateSettingsRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            UpdateSettingsRequest request = invocation.getArgument(0);
+                            if (request.settings().keySet().contains(BLOCK)) {
+                                for (String index : request.indices()) {
+                                    Set<ClusterBlock> indexBlocks =
+                                            this.blocks.computeIfAbsent(index, k -> new HashSet<>());
+                                    if ("true".equals(request.settings().get(BLOCK))) {
+                                        indexBlocks.add(IndexMetadata.INDEX_WRITE_BLOCK);
+                                    } else {
+                                        indexBlocks.remove(IndexMetadata.INDEX_WRITE_BLOCK);
+                                    }
+                                }
+                                this.cluster(this.clusterManager, this.clusterIndices);
+                            }
+                            return future;
+                        });
         doReturn(future).when(this.indicesAdminClient).refresh(any(RefreshRequest.class));
         doReturn(future).when(this.indicesAdminClient).putMapping(any(PutMappingRequest.class));
         // A flip moves the alias in the cluster state, as OpenSearch does before answering.
