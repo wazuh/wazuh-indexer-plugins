@@ -50,6 +50,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -59,6 +61,7 @@ import com.wazuh.contentmanager.action.MessageStatusResponse;
 import com.wazuh.contentmanager.action.PostPromoteRequest;
 import com.wazuh.contentmanager.action.ReloadEngineContentAction;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
+import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService.DetectorRules;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
@@ -1001,6 +1004,15 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                     + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"add\",\"id\":\"r1\"},"
                     + "{\"operation\":\"remove\",\"id\":\"r2\"}]}}";
 
+    /**
+     * A test to custom promotion adding rule {@code rt} and removing rule {@code rc}, which only the
+     * custom space holds.
+     */
+    private static final String TEST_TO_CUSTOM_ADD_RT_REMOVE_RC =
+            "{\"space\":\"test\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"add\",\"id\":\"rt\"},"
+                    + "{\"operation\":\"remove\",\"id\":\"rc\"}]}}";
+
     /** A refusal of the Wazuh rule write action, as the Security plugin raises it. */
     private static final OpenSearchSecurityException RULE_WRITE_REFUSAL =
             new OpenSearchSecurityException(
@@ -1018,6 +1030,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         final List<String> contentCalls = new ArrayList<>();
         final List<String> sapCalls = new ArrayList<>();
         final List<String> engineCalls = new ArrayList<>();
+        final List<String> detectorReads = new ArrayList<>();
         final AtomicReference<Object> reloadSentWith = new AtomicReference<>("never sent");
         Object callerAfter;
         MessageStatusResponse response;
@@ -1039,6 +1052,15 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         return this.promote(body, id -> upsertFailure, id -> deleteFailure, false);
     }
 
+    /** Promotes {@code body} with no detectors and no failing detector read. */
+    private PromotionRun promote(
+            String body,
+            Function<String, Exception> upsertFailure,
+            Function<String, Exception> deleteFailure,
+            boolean engineResources) {
+        return this.promote(body, upsertFailure, deleteFailure, engineResources, Map.of(), null);
+    }
+
     /**
      * Promotes {@code body} as a caller holding a transient, against a content store that holds
      * {@code r1} in draft and {@code r2} and {@code r3} in test, an Engine that accepts every load,
@@ -1048,15 +1070,22 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
      *
      * @param engineResources whether the test space holds Engine resources, so that a promotion to it
      *     loads the Engine.
+     * @param ruleDetectors the detectors that use each rule; the detector guard finds no detector it
+     *     would empty.
+     * @param detectorReadFailure the failure of reading the detectors of the removed rules, or {@code
+     *     null}.
      */
     @SuppressWarnings("unchecked")
     private PromotionRun promote(
             String body,
             Function<String, Exception> upsertFailure,
             Function<String, Exception> deleteFailure,
-            boolean engineResources) {
+            boolean engineResources,
+            Map<String, List<String>> ruleDetectors,
+            Exception detectorReadFailure) {
         PromotionRun run = new PromotionRun();
-        Map<String, Set<String>> held = Map.of("draft", Set.of("r1"), "test", Set.of("r2", "r3"));
+        Map<String, Set<String>> held =
+                Map.of("draft", Set.of("r1"), "test", Set.of("r2", "r3", "rt"), "custom", Set.of("rc"));
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
         SpaceService spaceService =
@@ -1161,6 +1190,64 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         })
                 .when(sap)
                 .deleteRule(anyString(), any(), any());
+        doAnswer(
+                        invocation -> {
+                            run.sapCalls.add(
+                                    "add rule "
+                                            + invocation.getArgument(0)
+                                            + " to "
+                                            + invocation.getArgument(1)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(sap)
+                .addRuleToDetectors(anyString(), any(), any());
+
+        DetectorLookupService detectorLookup = mock(DetectorLookupService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<List<DetectorLookupService.DetectorRules>>>getArgument(1)
+                                    .onResponse(List.of());
+                            return null;
+                        })
+                .when(detectorLookup)
+                .findDetectorsUsingRules(any(), any());
+        doAnswer(
+                        invocation -> {
+                            Set<String> ruleIds = invocation.getArgument(0);
+                            run.detectorReads.add(
+                                    "detectors of "
+                                            + new TreeSet<>(ruleIds)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            ActionListener<List<DetectorLookupService.DetectorRules>> listener =
+                                    invocation.getArgument(1);
+                            if (detectorReadFailure != null) {
+                                listener.onFailure(detectorReadFailure);
+                                return null;
+                            }
+                            Map<String, List<String>> rulesOfDetector = new TreeMap<>();
+                            ruleDetectors.forEach(
+                                    (rule, detectors) ->
+                                            detectors.forEach(
+                                                    detector ->
+                                                            rulesOfDetector
+                                                                    .computeIfAbsent(detector, k -> new ArrayList<>())
+                                                                    .add(rule)));
+                            List<DetectorLookupService.DetectorRules> found = new ArrayList<>();
+                            rulesOfDetector.forEach(
+                                    (detector, rules) ->
+                                            found.add(
+                                                    new DetectorLookupService.DetectorRules(
+                                                            detector, detector, true, rules)));
+                            listener.onResponse(found);
+                            return null;
+                        })
+                .when(detectorLookup)
+                .findAllDetectorsUsingRules(any(), any());
 
         EngineService engine = mock(EngineService.class);
         doAnswer(
@@ -1193,7 +1280,8 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         spaceService,
                         engine,
                         sap,
-                        client);
+                        client,
+                        detectorLookup);
         threadContext.putTransient(CALLER_TRANSIENT, CALLER);
         AtomicReference<MessageStatusResponse> response = new AtomicReference<>();
         action.doExecute(
@@ -1395,5 +1483,97 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "delete rule r3 " + Space.TEST + " as " + CALLER,
                         "upsert rule r2 " + Space.TEST + " as null"),
                 run.sapCalls);
+    }
+
+    /**
+     * Security Analytics removes a rule from every detector that uses it when it deletes the custom
+     * copy. A rolled-back promotion into custom creates the rule again and adds it back to those
+     * detectors, read as the caller before the delete. The undo runs as the plugin, like the rest of
+     * the reconciliation.
+     */
+    public void testRollbackAddsARemovedRuleBackToItsDetectors() {
+        PromotionRun run =
+                this.promote(
+                        TEST_TO_CUSTOM_ADD_RT_REMOVE_RC,
+                        id -> "rt".equals(id) ? RULE_WRITE_REFUSAL : null,
+                        id -> null,
+                        false,
+                        Map.of("rc", List.of("det-1", "det-2"), "other", List.of("det-3")),
+                        null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(List.of("detectors of [rc] as " + CALLER), run.detectorReads);
+        Assert.assertEquals(
+                List.of(
+                        "delete rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "upsert rule rt " + Space.CUSTOM + " as " + CALLER,
+                        "delete rule rt " + Space.CUSTOM + " as null",
+                        "upsert rule rc " + Space.CUSTOM + " as null",
+                        "add rule rc to [det-1, det-2] as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /** A promotion that completes leaves the detectors as Security Analytics left them. */
+    public void testCompletedPromotionDoesNotTouchDetectors() {
+        PromotionRun run =
+                this.promote(
+                        TEST_TO_CUSTOM_ADD_RT_REMOVE_RC,
+                        id -> null,
+                        id -> null,
+                        false,
+                        Map.of("rc", List.of("det-1")),
+                        null);
+
+        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "delete rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "upsert rule rt " + Space.CUSTOM + " as " + CALLER),
+                run.sapCalls);
+    }
+
+    /**
+     * A promotion whose detectors cannot be read fails before anything is sent to Security Analytics
+     * as the caller. The rollback's reconciliation still undoes the add as the plugin, a delete of a
+     * rule Security Analytics never got.
+     */
+    public void testDetectorReadFailureFailsBeforeSecurityAnalyticsChanges() {
+        PromotionRun run =
+                this.promote(
+                        TEST_TO_CUSTOM_ADD_RT_REMOVE_RC,
+                        id -> null,
+                        id -> null,
+                        false,
+                        Map.of(),
+                        new OpenSearchSecurityException(
+                                "no permissions for [indices:data/read/search]", RestStatus.FORBIDDEN));
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(List.of("delete rule rt " + Space.CUSTOM + " as null"), run.sapCalls);
+        Assert.assertEquals(
+                "custom must be back as it was",
+                List.of(
+                        "write wazuh-threatintel-rules [rt] custom",
+                        "delete wazuh-threatintel-rules [rc] custom",
+                        "write wazuh-threatintel-rules [rc] custom",
+                        "delete wazuh-threatintel-rules [rt] custom"),
+                run.contentCalls);
+    }
+
+    /** Detectors only use the custom copies of rules, so other promotions do not read them. */
+    public void testPromotionsOutsideCustomDoNotReadDetectors() {
+        PromotionRun run =
+                this.promote(
+                        DRAFT_TO_TEST_REMOVE_R2,
+                        id -> null,
+                        id -> RULE_DELETE_REFUSAL,
+                        false,
+                        Map.of("r2", List.of("det-1")),
+                        null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(List.of(), run.detectorReads);
+        Assert.assertEquals(List.of("delete rule r2 " + Space.TEST + " as " + CALLER), run.sapCalls);
     }
 }

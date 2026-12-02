@@ -112,6 +112,27 @@ public class DetectorLookupService {
      */
     public void findDetectorsUsingRules(
             Set<String> ruleIds, ActionListener<List<DetectorRules>> listener) {
+        this.findDetectors(ruleIds, true, listener);
+    }
+
+    /**
+     * Returns every detector, enabled or not, that references any of the given rules, with the custom
+     * rules each one references.
+     *
+     * <p>Deleting the custom copy of a rule from Security Analytics removes it from all of them, so a
+     * promotion reads them before that delete, to add the rule back if it is rolled back. The search
+     * works as in {@link #findDetectorsUsingRules}, and fails the same way.
+     *
+     * @param ruleIds the content-manager rule ids.
+     * @param listener receives the detectors, or the failure that prevented reading them.
+     */
+    public void findAllDetectorsUsingRules(
+            Set<String> ruleIds, ActionListener<List<DetectorRules>> listener) {
+        this.findDetectors(ruleIds, false, listener);
+    }
+
+    private void findDetectors(
+            Set<String> ruleIds, boolean enabledOnly, ActionListener<List<DetectorRules>> listener) {
         if (ruleIds.isEmpty()) {
             listener.onResponse(Collections.emptyList());
             return;
@@ -122,10 +143,12 @@ public class DetectorLookupService {
                         .source(
                                 new SearchSourceBuilder()
                                         .query(
-                                                QueryBuilders.nestedQuery(
-                                                        DETECTOR_PATH,
-                                                        QueryBuilders.termQuery(DETECTOR_ENABLED_FIELD, true),
-                                                        ScoreMode.None))
+                                                enabledOnly
+                                                        ? QueryBuilders.nestedQuery(
+                                                                DETECTOR_PATH,
+                                                                QueryBuilders.termQuery(DETECTOR_ENABLED_FIELD, true),
+                                                                ScoreMode.None)
+                                                        : QueryBuilders.matchAllQuery())
                                         .trackTotalHits(true)
                                         .fetchSource(
                                                 new String[] {
@@ -155,7 +178,7 @@ public class DetectorLookupService {
                             for (SearchHit hit : response.getHits()) {
                                 DetectorRules parsed = parseDetector(hit);
                                 if (parsed != null
-                                        && parsed.enabled()
+                                        && (parsed.enabled() || !enabledOnly)
                                         && parsed.ruleIds().stream().anyMatch(ruleIds::contains)) {
                                     detectors.add(parsed);
                                 }

@@ -109,12 +109,31 @@ public class TransportPostPromoteAction
             EngineService engine,
             SecurityAnalyticsService securityAnalyticsService,
             Client client) {
+        this(
+                transportService,
+                actionFilters,
+                spaceService,
+                engine,
+                securityAnalyticsService,
+                client,
+                new DetectorLookupService(client));
+    }
+
+    /** Constructor with the detector lookup to use, for tests. */
+    TransportPostPromoteAction(
+            TransportService transportService,
+            ActionFilters actionFilters,
+            SpaceService spaceService,
+            EngineService engine,
+            SecurityAnalyticsService securityAnalyticsService,
+            Client client,
+            DetectorLookupService detectorLookupService) {
         super(PostPromoteAction.NAME, transportService, actionFilters, PostPromoteRequest::new);
         this.spaceService = spaceService;
         this.engine = engine;
         this.securityAnalyticsService = securityAnalyticsService;
         this.client = client;
-        this.detectorLookupService = new DetectorLookupService(client);
+        this.detectorLookupService = detectorLookupService;
     }
 
     // ── Entry point ──────────────────────────────────────────────────────────
@@ -978,6 +997,47 @@ public class TransportPostPromoteAction
      * deleted are recorded in {@link PromotionContext#sapDeleted}, for the rollback to restore.
      */
     private void sapSyncAsync(PromotionContext context, ActionListener<Void> listener) {
+        this.recordDetectorsOfRemovedRulesAsync(
+                context,
+                ActionListener.wrap(v -> this.sapSyncChangesAsync(context, listener), listener::onFailure));
+    }
+
+    /**
+     * Records, for each rule a promotion into {@code custom} removes, the detectors that use it.
+     *
+     * <p>Deleting the custom copy of a rule from Security Analytics also removes it from every
+     * detector that uses it. If the promotion is rolled back afterwards, the rule is created again
+     * and added back to these detectors (see {@link #restoreSapDeletedEntryAsync}). The detectors are
+     * read before any Security Analytics change, so a failed read fails the promotion while there is
+     * still nothing to undo there. Other target spaces are not read: detectors only use the custom
+     * copies of rules.
+     */
+    private void recordDetectorsOfRemovedRulesAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        if (Space.fromValue(context.targetSpace) != Space.CUSTOM || context.rulesToDelete.isEmpty()) {
+            listener.onResponse(null);
+            return;
+        }
+        this.detectorLookupService.findAllDetectorsUsingRules(
+                context.rulesToDelete,
+                ActionListener.wrap(
+                        detectors -> {
+                            for (DetectorLookupService.DetectorRules detector : detectors) {
+                                for (String ruleId : detector.ruleIds()) {
+                                    if (context.rulesToDelete.contains(ruleId)) {
+                                        context
+                                                .ruleDetectors
+                                                .computeIfAbsent(ruleId, k -> new ArrayList<>())
+                                                .add(detector.id());
+                                    }
+                                }
+                            }
+                            listener.onResponse(null);
+                        },
+                        listener::onFailure));
+    }
+
+    private void sapSyncChangesAsync(PromotionContext context, ActionListener<Void> listener) {
         List<String> rulesToDelete = new ArrayList<>(context.rulesToDelete);
         List<String> integrationsToDelete = new ArrayList<>(context.integrationsToDelete);
 
@@ -1475,10 +1535,16 @@ public class TransportPostPromoteAction
                 entries.add(entry);
             }
         }
-        restoreSapDeletedEntryAsync(entries, 0, resourceType, targetSpaceEnum, listener);
+        restoreSapDeletedEntryAsync(context, entries, 0, resourceType, targetSpaceEnum, listener);
     }
 
+    /**
+     * Creates one deleted resource again in Security Analytics, then the next. A restored rule is
+     * also added back to the detectors the delete removed it from (see {@link
+     * #recordDetectorsOfRemovedRulesAsync}).
+     */
     private void restoreSapDeletedEntryAsync(
+            PromotionContext context,
             List<Map.Entry<String, Map<String, Object>>> entries,
             int idx,
             String resourceType,
@@ -1495,7 +1561,7 @@ public class TransportPostPromoteAction
                 ActionListener.wrap(
                         v ->
                                 restoreSapDeletedEntryAsync(
-                                        entries, idx + 1, resourceType, targetSpaceEnum, listener),
+                                        context, entries, idx + 1, resourceType, targetSpaceEnum, listener),
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_ROLLBACK_RESTORE_DELETED_FAILED,
@@ -1503,7 +1569,7 @@ public class TransportPostPromoteAction
                                     id,
                                     e.getMessage());
                             restoreSapDeletedEntryAsync(
-                                    entries, idx + 1, resourceType, targetSpaceEnum, listener);
+                                    context, entries, idx + 1, resourceType, targetSpaceEnum, listener);
                         });
 
         if (snapshot != null && snapshot.containsKey(Constants.KEY_DOCUMENT)) {
@@ -1519,7 +1585,28 @@ public class TransportPostPromoteAction
                                         resourceType,
                                         id,
                                         targetSpaceEnum);
-                                next.onResponse(null);
+                                List<String> detectors =
+                                        Constants.KEY_RULES.equals(resourceType) ? context.ruleDetectors.get(id) : null;
+                                if (detectors == null || detectors.isEmpty()) {
+                                    next.onResponse(null);
+                                    return;
+                                }
+                                this.securityAnalyticsService.addRuleToDetectors(
+                                        id,
+                                        detectors,
+                                        ActionListener.wrap(
+                                                added -> {
+                                                    log.debug(Constants.D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED, id, detectors);
+                                                    next.onResponse(null);
+                                                },
+                                                e -> {
+                                                    log.warn(
+                                                            Constants.W_LOG_SAP_ROLLBACK_DETECTORS_FAILED,
+                                                            id,
+                                                            detectors,
+                                                            e.getMessage());
+                                                    next.onResponse(null);
+                                                }));
                             },
                             next::onFailure);
 
@@ -1880,6 +1967,12 @@ public class TransportPostPromoteAction
 
         /** Resources Security Analytics deleted, as "rule <id>" or "integration <id>". */
         final Set<String> sapDeleted = new HashSet<>();
+
+        /**
+         * For each rule a promotion into {@code custom} removes, the detectors that used it before
+         * Security Analytics deleted it, to add it back on rollback.
+         */
+        final Map<String, List<String>> ruleDetectors = new HashMap<>();
 
         /** Whether this node's Engine was loaded with the promoted content. */
         boolean engineLoaded;

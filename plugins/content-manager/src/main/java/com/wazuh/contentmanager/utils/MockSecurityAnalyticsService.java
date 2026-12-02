@@ -24,6 +24,8 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.rest.RestRequest.Method;
 
+import java.util.List;
+
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 
@@ -77,6 +79,16 @@ public class MockSecurityAnalyticsService implements SecurityAnalyticsService {
                 "MockSecurityAnalyticsService.setDetectorEnabled called for id: {}, enabled: {}",
                 id,
                 enabled);
+        listener.onResponse(null);
+    }
+
+    @Override
+    public void addRuleToDetectors(
+            String ruleId, List<String> detectorIds, ActionListener<? extends ActionResponse> listener) {
+        log.debug(
+                "MockSecurityAnalyticsService.addRuleToDetectors called for rule: {}, detectors: {}",
+                ruleId,
+                detectorIds);
         listener.onResponse(null);
     }
 

@@ -435,6 +435,16 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
     }
 
     @Override
+    public void addRuleToDetectors(
+            String ruleId, List<String> detectorIds, ActionListener<? extends ActionResponse> listener) {
+        this.executeAsync(
+                WAddRuleToDetectorsAction.INSTANCE,
+                new WAddRuleToDetectorsRequest(ruleId, detectorIds, WriteRequest.RefreshPolicy.IMMEDIATE),
+                listener);
+        log.debug("Rule [{}] sent to be added back to detectors {}.", ruleId, detectorIds);
+    }
+
+    @Override
     public void deleteDetector(String id, ActionListener<? extends ActionResponse> listener) {
         this.executeAsync(
                 WDeleteDetectorAction.INSTANCE,

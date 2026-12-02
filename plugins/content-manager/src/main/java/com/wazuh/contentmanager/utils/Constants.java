@@ -962,6 +962,10 @@ public class Constants {
             "Security Analytics rollback: restored deleted {} [{}] in space [{}]";
     public static final String W_LOG_SAP_ROLLBACK_RESTORE_DELETED_FAILED =
             "Security Analytics rollback failed to restore deleted {} [{}]: {}";
+    public static final String D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED =
+            "Security Analytics rollback: added rule [{}] back to detectors {}";
+    public static final String W_LOG_SAP_ROLLBACK_DETECTORS_FAILED =
+            "Security Analytics rollback failed to add rule [{}] back to detectors {}: {}";
     public static final String W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED =
             "Failed to load the rolled-back [{}] space into the Engine: {}";
 
