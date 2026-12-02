@@ -231,6 +231,13 @@ public class TransportCreateRuleAction extends AbstractTransportCreateAction {
                         }));
     }
 
+    /** Deletes the rule this request sent to Security Analytics before its content write failed. */
+    @Override
+    protected void rollbackExternalServices(
+            String id, SecurityAnalyticsService securityAnalyticsService) {
+        securityAnalyticsService.deleteRule(id, Space.DRAFT, this.undoListener(id));
+    }
+
     @Override
     protected void linkToParent(
             Client client,

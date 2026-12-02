@@ -78,6 +78,14 @@ public class TransportUpdateRuleAction extends AbstractTransportUpdateAction {
                 client, Constants.INDEX_RULES, Space.DRAFT.toString(), title, id, Constants.KEY_RULE);
     }
 
+    /** Sends back to Security Analytics the rule the content still holds. */
+    @Override
+    protected void restoreExternalServices(
+            String id, JsonNode storedResource, SecurityAnalyticsService securityAnalyticsService) {
+        securityAnalyticsService.upsertRule(
+                storedResource, Space.DRAFT, Method.PUT, this.undoListener(id));
+    }
+
     @Override
     protected void syncExternalServices(
             String id,

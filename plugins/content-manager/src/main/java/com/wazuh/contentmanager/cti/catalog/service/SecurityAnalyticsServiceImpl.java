@@ -26,7 +26,9 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.Strings;
@@ -499,7 +501,35 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
     @SuppressWarnings("unchecked")
     private <Req extends ActionRequest, Resp extends ActionResponse> void executeAsync(
             ActionType<Resp> action, Req request, ActionListener<? extends ActionResponse> listener) {
-        this.client.execute(action, request, (ActionListener<Resp>) listener);
+        this.executeAsCaller(action, request, (ActionListener<Resp>) listener);
+    }
+
+    /**
+     * Executes a Security Analytics action and keeps the caller's thread context for what runs after
+     * it.
+     *
+     * <p>The Security Analytics actions run on this node and switch to the plugin's thread context
+     * without switching back. Left as is, the listener would run as the plugin, and so would every
+     * request the caller sends from it: index writes, links and hash updates would be authorized as
+     * the plugin instead of the caller. The caller's context is captured before the call and restored
+     * around the listener, whichever thread answers, and on the calling thread once {@link
+     * Client#execute} returns. It is not stashed before the call, so Security Analytics checks the
+     * caller's own permissions.
+     *
+     * @param <Req> The request type.
+     * @param <Resp> The response type.
+     * @param action The action to execute.
+     * @param request The request to send.
+     * @param listener The listener to notify on completion, in the caller's context.
+     */
+    private <Req extends ActionRequest, Resp extends ActionResponse> void executeAsCaller(
+            ActionType<Resp> action, Req request, ActionListener<Resp> listener) {
+        ThreadContext threadContext = this.client.threadPool().getThreadContext();
+        ActionListener<Resp> callerContextListener =
+                ContextPreservingActionListener.wrapPreservingContext(listener, threadContext);
+        try (ThreadContext.StoredContext ignored = threadContext.newStoredContext(true)) {
+            this.client.execute(action, request, callerContextListener);
+        }
     }
 
     @Override
@@ -512,7 +542,7 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
             ActionListener<String> listener) {
         WEvaluateRulesRequest request =
                 new WEvaluateRulesRequest(eventJson, ruleBodies, integrationId, logType, sourceIndices);
-        this.client.execute(
+        this.executeAsCaller(
                 WEvaluateRulesAction.INSTANCE,
                 request,
                 ActionListener.wrap(
