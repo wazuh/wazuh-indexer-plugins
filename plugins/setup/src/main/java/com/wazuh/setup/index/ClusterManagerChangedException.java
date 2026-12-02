@@ -18,10 +18,11 @@ package com.wazuh.setup.index;
 
 /**
  * Thrown when the node running the initialization is no longer the elected cluster manager. The
- * initialization runs once per node, on the node elected when it started; when another node takes
- * over, it runs the same initialization from the records, so the one still running here must stop
- * before it changes anything else. In particular it must not delete, block or flip an index the new
- * cluster manager is rebuilding, nor overwrite its records or the readiness marker.
+ * node elected next runs the initialization again from the records when it finds it unfinished (the
+ * readiness marker still says {@code running}), even if it already ran its own, so the one still
+ * running here must stop before it changes anything else. In particular it must not delete, block
+ * or flip an index the new cluster manager is rebuilding, nor overwrite its records or the
+ * readiness marker.
  */
 public class ClusterManagerChangedException extends IllegalStateException {
 

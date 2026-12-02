@@ -126,7 +126,15 @@ Repeat steps 1 to 3 above on all Wazuh indexer nodes before proceeding to the [p
 
 Once the upgraded cluster elects a cluster manager, the Setup plugin brings every index it manages to the schema the new version ships, with no manual action: compatible mapping and settings changes are applied in place, a data stream whose change is breaking is rolled over, and a stateful index whose change is breaking is rebuilt. See [Schema upgrades](./modules/setup/architecture.md#schema-upgrades) for the mechanism.
 
-A rebuild copies the index into a new one behind its write alias and deletes the old one afterwards, so **while it runs the cluster temporarily holds two copies of that index and needs that much free disk**. Writes to the index are blocked only for a final incremental copy and the alias flip — the bulk of the copy runs with writes flowing — and reads work throughout. Rebuilds run one index at a time, and one interrupted by a restart resumes where it stopped.
+A rebuild copies the index into a new one behind its write alias and deletes the old one afterwards, so **while it runs the cluster temporarily holds two copies of that index and needs that much free disk**. Writes to the index are blocked only for a final incremental copy and the alias flip — the bulk of the copy runs with writes flowing — and reads work throughout. Rebuilds run one index at a time, and one interrupted by a restart, or by a change of cluster manager, resumes where it stopped.
+
+When some documents cannot be copied into the new schema, the rebuild keeps the old index instead of deleting it, since it holds the only copy of them: read-only, hidden, and named in the log together with the ids of those documents. It goes on holding its disk space, and it shows only when hidden indices are listed:
+
+```bash
+curl -k -u $USERNAME:$PASSWORD "https://$WAZUH_INDEXER_IP_ADDRESS:9200/_cat/indices/wazuh-states-*?v&expand_wildcards=all"
+```
+
+It stays until the next rebuild of that index replaces it, so recover what you need from it before then, or delete it once you no longer do.
 
 The progress is recorded in the `.wazuh-setup-status` index, one document per index:
 
@@ -134,7 +142,7 @@ The progress is recorded in the `.wazuh-setup-status` index, one document per in
 curl -k -u $USERNAME:$PASSWORD "https://$WAZUH_INDEXER_IP_ADDRESS:9200/.wazuh-setup-status/_search?q=NOT%20status:up_to_date&pretty"
 ```
 
-The marker document (`/.wazuh-setup-status/_doc/setup-status`) turns `ready` once every index is at the shipped version; while upgrades or rebuilds are still running it stays `running`, and the Content Manager defers its own startup work until then.
+The marker document (`/.wazuh-setup-status/_doc/setup-status`) turns `ready` once every index the Content Manager uses is at the shipped version, and the Content Manager defers its own startup work until then. The rebuilds of the stateful indices do not hold it: a pending or failed one shows in its own record and in the log, and the next boot retries it.
 
 ## Post-upgrade actions
 

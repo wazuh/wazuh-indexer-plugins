@@ -24,6 +24,9 @@ import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
+import org.opensearch.action.admin.indices.readonly.AddIndexBlockAction;
+import org.opensearch.action.admin.indices.readonly.AddIndexBlockRequest;
+import org.opensearch.action.admin.indices.readonly.AddIndexBlockResponse;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.admin.indices.stats.IndicesStatsRequest;
@@ -142,6 +145,11 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     /** Responses the reindex stub gives, in order; empty means a clean copy. */
     private final Deque<BulkByScrollResponse> reindexResponses = new ArrayDeque<>();
 
+    /** Every add-block request sent, in order, and whether the stub acknowledges them. */
+    private final List<AddIndexBlockRequest> blockRequests = new ArrayList<>();
+
+    private boolean blockAcknowledged = true;
+
     /** Called by the reindex stub with the number of reindex requests sent so far. */
     private IntConsumer onReindex = calls -> {};
 
@@ -163,6 +171,24 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         this.stubStats();
         this.stubCount();
         this.stubReindex();
+        this.stubAddBlock();
+    }
+
+    /** Stubs the add-block action: requests are recorded and acknowledged unless told otherwise. */
+    @SuppressWarnings("unchecked")
+    private void stubAddBlock() {
+        when(this.client.execute(eq(AddIndexBlockAction.INSTANCE), any(AddIndexBlockRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            this.blockRequests.add(invocation.getArgument(1));
+                            ActionFuture<AddIndexBlockResponse> future = mock(ActionFuture.class);
+                            doReturn(
+                                            new AddIndexBlockResponse(
+                                                    this.blockAcknowledged, this.blockAcknowledged, List.of()))
+                                    .when(future)
+                                    .actionGet(anyLong());
+                            return future;
+                        });
     }
 
     /**
@@ -272,8 +298,9 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         assertEquals("true", create.getValue().settings().get(HIDDEN));
 
         // Two copies, both incremental by version and tolerant to version conflicts; the catch-up
-        // reads only what was written since the first copy started, from one past the local
-        // checkpoint (1233), not past the highest sequence number assigned (1240).
+        // reads only what was written since the first copy started, from one past the global
+        // checkpoint (1233), not past the local checkpoint of the primary (1236) nor the highest
+        // sequence number assigned (1240).
         assertEquals(2, this.reindexRequests.size());
         assertNull(this.reindexRequests.get(0).getSearchRequest().source().query());
         String catchUp =
@@ -287,14 +314,16 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
             assertTrue(request.isRefresh());
         }
 
-        // Writes blocked on the live index, then the spare made visible again.
+        // Writes blocked on the live index with the add-block API, which waits for the writes in
+        // flight, then the spare made visible again.
+        assertEquals(1, this.blockRequests.size());
+        assertArrayEquals(new String[] {SLOT_A}, this.blockRequests.get(0).indices());
+        assertEquals(IndexMetadata.APIBlock.WRITE, this.blockRequests.get(0).getBlock());
         List<UpdateSettingsRequest> settings = this.settingsSent();
-        assertEquals(2, settings.size());
-        assertArrayEquals(new String[] {SLOT_A}, settings.get(0).indices());
-        assertEquals("true", settings.get(0).settings().get(BLOCK));
-        assertArrayEquals(new String[] {SLOT_B}, settings.get(1).indices());
-        assertTrue(settings.get(1).settings().keySet().contains(HIDDEN));
-        assertNull(settings.get(1).settings().get(HIDDEN));
+        assertEquals(1, settings.size());
+        assertArrayEquals(new String[] {SLOT_B}, settings.get(0).indices());
+        assertTrue(settings.get(0).settings().keySet().contains(HIDDEN));
+        assertNull(settings.get(0).settings().get(HIDDEN));
 
         // One atomic flip: the alias leaves the old index and lands on the new write index.
         ArgumentCaptor<IndicesAliasesRequest> aliases =
@@ -319,7 +348,9 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         order.verify(this.indicesAdminClient).stats(any(IndicesStatsRequest.class));
         order.verify(this.indicesAdminClient).refresh(any(RefreshRequest.class));
         order.verify(this.client).execute(eq(ReindexAction.INSTANCE), any(ReindexRequest.class));
-        order.verify(this.indicesAdminClient).updateSettings(any(UpdateSettingsRequest.class));
+        order
+                .verify(this.client)
+                .execute(eq(AddIndexBlockAction.INSTANCE), any(AddIndexBlockRequest.class));
         // Writes acknowledged before the block become visible to the catch-up copy.
         ArgumentCaptor<RefreshRequest> refreshed = ArgumentCaptor.forClass(RefreshRequest.class);
         order.verify(this.indicesAdminClient).refresh(refreshed.capture());
@@ -450,11 +481,53 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     }
 
     /**
-     * A node demoted while writes are blocked goes no further: it neither makes the spare visible,
-     * which would show every document twice to wildcard readers before any flip, nor purges, flips or
-     * deletes. The block stays for the node that completes the rebuild.
+     * A node demoted before it completes the cleanup of a flipped rebuild stops the whole upgrade: it
+     * neither hides nor deletes the previous index, nor writes the record, and does not go on to the
+     * next index or to the readiness marker.
      */
-    public void testDemotedNodeUnderTheBlockLeavesTheSpareHidden() throws Exception {
+    public void testCompletionOnADemotedNodeStopsTheUpgrade() throws Exception {
+        this.cluster(false, slot(SLOT_A, 50100, false), slot(SLOT_B, 50300, true));
+
+        expectThrows(
+                ClusterManagerChangedException.class,
+                () -> this.upgradeOne(record(50300, AliasedIndex.STEP_PREVIOUS_KEPT)));
+
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
+        verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
+        verify(this.statusIndex, never()).putIndexRecord(any());
+    }
+
+    /**
+     * Every step that changes the cluster refuses to run on a node that is no longer the elected
+     * cluster manager, before sending anything: the requests would otherwise be forwarded to the new
+     * cluster manager and executed there.
+     */
+    public void testEveryClusterChangingStepRefusesOnADemotedNode() throws Exception {
+        this.cluster(false, slot(SLOT_A, 50100, true), slot(SLOT_B, 50300, false));
+        StateIndex index = this.stateIndex();
+
+        expectThrows(
+                ClusterManagerChangedException.class,
+                () -> index.copyDocuments(SLOT_A, SLOT_B, new AliasedIndex.CopyPlan(), null));
+        expectThrows(ClusterManagerChangedException.class, () -> index.setWriteBlock(SLOT_A, true));
+        expectThrows(ClusterManagerChangedException.class, () -> index.restoreVisibility(SLOT_B));
+        expectThrows(ClusterManagerChangedException.class, () -> index.hidePrevious(SLOT_A));
+        expectThrows(ClusterManagerChangedException.class, () -> index.flipAlias(SLOT_A, SLOT_B));
+        expectThrows(ClusterManagerChangedException.class, () -> index.deleteIndexIfExists(SLOT_B));
+
+        assertTrue(this.reindexRequests.isEmpty());
+        assertTrue(this.blockRequests.isEmpty());
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
+    }
+
+    /**
+     * A node demoted while writes are blocked does not purge the spare: the new cluster manager may
+     * have flipped the alias onto it already. Nor does it flip or delete anything. The block stays
+     * for the node that completes the rebuild.
+     */
+    public void testDemotedNodeUnderTheBlockDoesNotPurge() throws Exception {
         this.cluster(slot(SLOT_A, 50100, true));
         this.counts.put(SLOT_A, 5L);
         this.counts.put(SLOT_B, 5L);
@@ -471,11 +544,36 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
 
         expectThrows(ClusterManagerChangedException.class, () -> this.upgradeOne(record(50100, null)));
 
-        List<UpdateSettingsRequest> settings = this.settingsSent();
-        assertEquals(1, settings.size());
-        assertArrayEquals(new String[] {SLOT_A}, settings.get(0).indices());
-        assertEquals("true", settings.get(0).settings().get(BLOCK));
+        assertEquals(1, this.blockRequests.size());
+        assertArrayEquals(new String[] {SLOT_A}, this.blockRequests.get(0).indices());
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
         verify(this.client, never()).bulk(any(BulkRequest.class));
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
+    }
+
+    /**
+     * A node demoted while writes are blocked, past a purge with nothing to remove, does not make the
+     * spare visible: before the flip, wildcard readers would see every document twice. Nor does it
+     * flip or delete anything.
+     */
+    public void testDemotedNodeUnderTheBlockLeavesTheSpareHidden() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+        // Another node is elected while the catch-up copy runs; the purge then finds no page.
+        IndexMetadata live = slot(SLOT_A, 50100, true);
+        IndexMetadata spare = slot(SLOT_B, 50300, false);
+        this.onReindex =
+                calls -> {
+                    if (calls == 2) {
+                        this.cluster(false, live, spare);
+                    }
+                };
+
+        expectThrows(ClusterManagerChangedException.class, () -> this.upgradeOne(record(50100, null)));
+
+        verify(this.indicesAdminClient, never()).updateSettings(any(UpdateSettingsRequest.class));
         verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
         verify(this.indicesAdminClient, never()).delete(any(DeleteIndexRequest.class));
     }
@@ -581,12 +679,12 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
 
         assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
         verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        assertEquals(1, this.blockRequests.size());
         List<UpdateSettingsRequest> settings = this.settingsSent();
-        assertEquals(2, settings.size());
-        assertEquals("true", settings.get(0).settings().get(BLOCK));
-        assertArrayEquals(new String[] {SLOT_A}, settings.get(1).indices());
-        assertTrue(settings.get(1).settings().keySet().contains(BLOCK));
-        assertNull(settings.get(1).settings().get(BLOCK));
+        assertEquals(1, settings.size());
+        assertArrayEquals(new String[] {SLOT_A}, settings.get(0).indices());
+        assertTrue(settings.get(0).settings().keySet().contains(BLOCK));
+        assertNull(settings.get(0).settings().get(BLOCK));
         assertEquals(1, this.deletesSent().size());
         assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
     }
@@ -605,10 +703,32 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
 
         assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
         verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        assertEquals(1, this.blockRequests.size());
         List<UpdateSettingsRequest> settings = this.settingsSent();
-        assertEquals(2, settings.size());
-        assertEquals("true", settings.get(0).settings().get(BLOCK));
-        assertNull(settings.get(1).settings().get(BLOCK));
+        assertEquals(1, settings.size());
+        assertNull(settings.get(0).settings().get(BLOCK));
+        assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
+    }
+
+    /**
+     * A write block the add-block API could not add on every shard fails the rebuild before the
+     * catch-up copy: writes are unblocked, the spare is discarded and nothing is flipped.
+     */
+    public void testWriteBlockNotAcknowledgedAbortsTheRebuild() throws Exception {
+        this.cluster(slot(SLOT_A, 50100, true));
+        this.counts.put(SLOT_A, 5L);
+        this.counts.put(SLOT_B, 5L);
+        this.blockAcknowledged = false;
+
+        IndexRecord result = this.upgradeOne(record(50100, null));
+
+        assertEquals(SchemaStatus.REBUILD_REQUIRED, result.status());
+        assertEquals(1, this.reindexRequests.size());
+        verify(this.indicesAdminClient, never()).aliases(any(IndicesAliasesRequest.class));
+        List<UpdateSettingsRequest> settings = this.settingsSent();
+        assertEquals(1, settings.size());
+        assertArrayEquals(new String[] {SLOT_A}, settings.get(0).indices());
+        assertNull(settings.get(0).settings().get(BLOCK));
         assertArrayEquals(new String[] {SLOT_B}, this.deletesSent().get(0).indices());
     }
 
@@ -891,8 +1011,9 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
     }
 
     /**
-     * Stubs the shard stats of the live index: one primary whose local checkpoint is 1233, with
-     * operations up to 1240 assigned but still in flight. The catch-up starts at 1234.
+     * Stubs the shard stats of the live index: one primary whose global checkpoint is 1233, whose
+     * local checkpoint is 1236 (processed on the primary, not yet on every replica) and with
+     * operations up to 1240 assigned. The catch-up starts at 1234.
      */
     @SuppressWarnings("unchecked")
     private void stubStats() {
@@ -900,7 +1021,7 @@ public class SchemaRebuildTests extends OpenSearchTestCase {
         doReturn(true).when(routing).primary();
         ShardStats shard = mock(ShardStats.class);
         doReturn(routing).when(shard).getShardRouting();
-        doReturn(new SeqNoStats(1240, 1233, 1233)).when(shard).getSeqNoStats();
+        doReturn(new SeqNoStats(1240, 1236, 1233)).when(shard).getSeqNoStats();
         IndicesStatsResponse stats = mock(IndicesStatsResponse.class);
         doReturn(new ShardStats[] {shard}).when(stats).getShards();
         ActionFuture<IndicesStatsResponse> future = mock(ActionFuture.class);

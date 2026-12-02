@@ -446,6 +446,10 @@ public class SchemaUpgrader {
             return this.write(this.finishRebuild(aliased, record));
         } catch (RecordWriteException e) {
             throw new IllegalStateException(e.getMessage(), e.getCause());
+        } catch (ClusterManagerChangedException e) {
+            // As in upgrade(Index, IndexRecord): a demoted node stops here, it does not go on to
+            // the next index nor to the readiness marker.
+            throw e;
         } catch (Exception e) {
             log.error(
                     "The rebuild of [{}] could not be completed: {}. The next boot retries the cleanup of the retired index.",

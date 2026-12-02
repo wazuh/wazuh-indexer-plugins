@@ -27,6 +27,9 @@ import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
+import org.opensearch.action.admin.indices.readonly.AddIndexBlockAction;
+import org.opensearch.action.admin.indices.readonly.AddIndexBlockRequest;
+import org.opensearch.action.admin.indices.readonly.AddIndexBlockResponse;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.admin.indices.stats.IndicesStatsRequest;
@@ -371,11 +374,19 @@ public abstract class AliasedIndex extends WazuhIndex {
                         version);
                 return true;
             }
-            log.warn(
-                    "Deleting the spare [{}], left at schema version {} by a previous rebuild; this one needs it at {}.",
-                    spare,
-                    version,
-                    shippedVersion);
+            if (IndexMetadata.INDEX_BLOCKS_WRITE_SETTING.get(existing.getSettings())) {
+                // Only the previous index a rebuild kept carries the write block in this slot.
+                log.warn(
+                        "Deleting [{}], the previous index kept by an earlier rebuild of [{}] because it held documents that rebuild could not copy; this rebuild needs the slot.",
+                        spare,
+                        this.index);
+            } else {
+                log.warn(
+                        "Deleting the spare [{}], left at schema version {} by a previous rebuild; this one needs it at {}.",
+                        spare,
+                        version,
+                        shippedVersion);
+            }
             this.deleteIndexIfExists(spare);
         }
         this.ensureClusterManager("creating the spare [" + spare + "]");
@@ -739,19 +750,35 @@ public abstract class AliasedIndex extends WazuhIndex {
      * Blocks or unblocks writes to a physical index ({@code index.blocks.write}). Reads, the alias
      * flip and the deletion of the index are unaffected.
      *
+     * <p>The block is added with the add-block API, which acknowledges only once every copy of every
+     * shard has finished the writes it had already admitted. A settings update would not wait for
+     * them, and a write admitted just before the block could then land after the catch-up copy has
+     * read the index.
+     *
      * @param physical the concrete index.
      * @param blocked true to block writes, false to remove the block.
+     * @throws IllegalStateException if the block could not be added on every shard.
      */
     public void setWriteBlock(String physical, boolean blocked) {
         this.ensureClusterManager(
                 (blocked ? "blocking" : "unblocking") + " writes to [" + physical + "]");
-        Settings.Builder settings = Settings.builder();
         if (blocked) {
-            settings.put(IndexMetadata.SETTING_BLOCKS_WRITE, true);
+            AddIndexBlockResponse response =
+                    this.client
+                            .execute(
+                                    AddIndexBlockAction.INSTANCE,
+                                    new AddIndexBlockRequest(IndexMetadata.APIBlock.WRITE, physical))
+                            .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
+            if (!response.isAcknowledged()
+                    || response.getIndices().stream()
+                            .anyMatch(AddIndexBlockResponse.AddBlockResult::hasFailures)) {
+                throw new IllegalStateException(
+                        "writes to [" + physical + "] could not be blocked on every shard: " + response);
+            }
         } else {
-            settings.putNull(IndexMetadata.SETTING_BLOCKS_WRITE);
+            this.updateSettings(
+                    physical, Settings.builder().putNull(IndexMetadata.SETTING_BLOCKS_WRITE).build());
         }
-        this.updateSettings(physical, settings.build());
         log.info(
                 blocked ? "Writes to [{}] blocked for the final copy." : "Writes to [{}] unblocked.",
                 physical);
@@ -869,15 +896,18 @@ public abstract class AliasedIndex extends WazuhIndex {
 
     /**
      * Refreshes the live index for the first copy of a rebuild, and returns the sequence number the
-     * catch-up copy starts from: one past the local checkpoint of every primary shard, the lowest of
+     * catch-up copy starts from: one past the global checkpoint of every primary shard, the lowest of
      * them when there are several.
      *
      * <p>The floor is read before the refresh, and that order is the point. Every operation at or
-     * below the local checkpoint has been processed by the shard, so the refresh makes it visible to
-     * the first copy; every operation above it, including one still in flight, is at or above the
-     * floor, so the catch-up copies it. Read after the refresh, an update acknowledged between the
-     * two calls would be too recent for the first copy and below the floor, and the spare would keep
-     * the previous version of the document, which no count notices.
+     * below the global checkpoint has been processed by every in-sync copy of the shard, replicas
+     * included, so the refresh makes it visible to the first copy whichever copy it reads; every
+     * operation above it, including one still being replicated, is at or above the floor, so the
+     * catch-up copies it. The local checkpoint of the primary would not do: the primary processes an
+     * operation before its replicas do, and the first copy may read a replica. Read after the
+     * refresh, an update acknowledged between the two calls would be too recent for the first copy
+     * and below the floor. Either way the spare would keep the previous version of the document,
+     * which no count notices.
      *
      * @param live the concrete index the alias points at.
      * @return the floor, or null when the index reports no primary.
@@ -893,7 +923,7 @@ public abstract class AliasedIndex extends WazuhIndex {
                         .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()))
                         .getShards()) {
             if (shard.getShardRouting().primary() && shard.getSeqNoStats() != null) {
-                long next = shard.getSeqNoStats().getLocalCheckpoint() + 1;
+                long next = shard.getSeqNoStats().getGlobalCheckpoint() + 1;
                 floor = floor == null ? next : Math.min(floor, next);
             }
         }

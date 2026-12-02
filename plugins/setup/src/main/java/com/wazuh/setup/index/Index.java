@@ -109,6 +109,17 @@ public abstract class Index implements IndexInitializer {
     }
 
     /**
+     * Gives the next initialization of this index its whole retry budget again. The initialization
+     * can run more than once in the life of a node, when it is elected cluster manager again after
+     * another node left it unfinished, and the attempts spent by an earlier run must not count
+     * against a later one.
+     */
+    public void resetCreationAttempts() {
+        this.indexCreationAttempts = 0;
+        this.templateCreationAttempts = 0;
+    }
+
+    /**
      * Sets the OpenSearch client.
      *
      * @param client OpenSearch client.

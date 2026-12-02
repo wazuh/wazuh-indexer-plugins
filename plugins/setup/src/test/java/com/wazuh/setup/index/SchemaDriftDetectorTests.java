@@ -108,6 +108,23 @@ public class SchemaDriftDetectorTests extends OpenSearchTestCase {
         return records.get(0);
     }
 
+    /**
+     * A node that is no longer the elected cluster manager writes no record: the node elected next
+     * owns them. The detection stops with the dedicated exception, unwrapped.
+     */
+    public void testDemotedNodeWritesNoRecord() throws Exception {
+        this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50100), false));
+
+        expectThrows(
+                ClusterManagerChangedException.class,
+                () ->
+                        new SchemaDriftDetector(
+                                        List.of(this.managed("wazuh-states-sca")), this.statusIndex, () -> false)
+                                .detect());
+
+        verify(this.statusIndex, never()).putIndexRecord(any());
+    }
+
     /** A concrete index at the shipped version is recorded as up to date. */
     public void testUpToDateIndex() throws Exception {
         this.cluster(Metadata.builder().put(index("wazuh-states-sca", 50300), false));

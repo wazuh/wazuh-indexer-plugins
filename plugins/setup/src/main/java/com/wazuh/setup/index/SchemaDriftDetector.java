@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.IndexTemplate;
@@ -53,6 +54,7 @@ public class SchemaDriftDetector {
 
     private final List<Index> indices;
     private final SetupStatusIndex statusIndex;
+    private final BooleanSupplier clusterManager;
 
     /**
      * Constructor.
@@ -62,8 +64,24 @@ public class SchemaDriftDetector {
      * @param statusIndex the index holding the records.
      */
     public SchemaDriftDetector(List<Index> indices, SetupStatusIndex statusIndex) {
+        this(indices, statusIndex, () -> true);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param indices every index the plugin manages. Those not taking part in the schema versioning
+     *     ({@link Index#isVersioned()}) are skipped.
+     * @param statusIndex the index holding the records.
+     * @param clusterManager answers whether this node is still the elected cluster manager. A demoted
+     *     node writes no record: the node elected next owns them, and a record written from what this
+     *     node read earlier could take back a step that node has recorded since.
+     */
+    public SchemaDriftDetector(
+            List<Index> indices, SetupStatusIndex statusIndex, BooleanSupplier clusterManager) {
         this.indices = indices;
         this.statusIndex = statusIndex;
+        this.clusterManager = clusterManager;
     }
 
     /**
@@ -79,6 +97,7 @@ public class SchemaDriftDetector {
      * @return the records written, one per versioned index.
      * @throws IllegalStateException if the template or the record of an index cannot be read or
      *     written. The message names the index.
+     * @throws ClusterManagerChangedException if this node stopped being the elected cluster manager.
      */
     public List<IndexRecord> detect() {
         List<IndexRecord> records = new ArrayList<>();
@@ -89,6 +108,8 @@ public class SchemaDriftDetector {
             String name = index.getIndexName();
             try {
                 records.add(this.detect(index));
+            } catch (ClusterManagerChangedException e) {
+                throw e;
             } catch (Exception e) {
                 throw new IllegalStateException(
                         "Schema drift detection failed for index [" + name + "]: " + e.getMessage(), e);
@@ -157,6 +178,9 @@ public class SchemaDriftDetector {
                     name,
                     installed,
                     shippedVersion);
+        }
+        if (!this.clusterManager.getAsBoolean()) {
+            throw new ClusterManagerChangedException("writing the record of [" + name + "]");
         }
         this.statusIndex.putIndexRecord(record);
         return record;

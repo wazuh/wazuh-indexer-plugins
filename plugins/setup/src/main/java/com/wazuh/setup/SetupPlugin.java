@@ -46,6 +46,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import com.wazuh.setup.action.GetAiAssistantSettingsAction;
@@ -312,7 +313,9 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
             // one still needs an upgrade it stays running, so the plugins that wait for it keep
             // waiting.
             List<IndexRecord> records =
-                    new SchemaDriftDetector(this.indices, this.setupStatusIndex).detect();
+                    new SchemaDriftDetector(
+                                    this.indices, this.setupStatusIndex, this::isElectedClusterManager)
+                            .detect();
             records =
                     new SchemaUpgrader(this.indices, this.setupStatusIndex, this::isElectedClusterManager)
                             .upgrade(records);
@@ -337,7 +340,10 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
                         deferred);
             }
             if (pending.isEmpty()) {
-                this.setupStatusIndex.markReady();
+                SetupPlugin.writeMarker(
+                        this::isElectedClusterManager,
+                        this.setupStatusIndex::markReady,
+                        SetupStatusIndex.SETUP_STATUS_READY);
             } else {
                 log.warn(
                         "Setup stays [{}]: {} indices need a schema upgrade: {}",
@@ -351,7 +357,31 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
             log.warn("Setup initialization stopped: {}", e.getMessage());
         } catch (Exception e) {
             log.error("Setup initialization failed: {}", e.getMessage(), e);
-            this.setupStatusIndex.markFailed();
+            SetupPlugin.writeMarker(
+                    this::isElectedClusterManager,
+                    this.setupStatusIndex::markFailed,
+                    SetupStatusIndex.SETUP_STATUS_FAILED);
+        }
+    }
+
+    /**
+     * Writes the readiness marker at the end of an initialization, but only while this node is the
+     * elected cluster manager. A node that lost the election after its last guarded step leaves the
+     * marker to the node elected next, which runs the initialization again from the records when the
+     * marker says it is unfinished: a late {@code ready} or {@code failed} from the demoted node
+     * would stop it from doing so.
+     *
+     * @param clusterManager answers whether this node is the elected cluster manager right now.
+     * @param write writes the marker.
+     * @param status the status the marker would get, for the log.
+     */
+    static void writeMarker(BooleanSupplier clusterManager, Runnable write, String status) {
+        if (clusterManager.getAsBoolean()) {
+            write.run();
+        } else {
+            log.warn(
+                    "Setup initialization stopped before setting the marker to [{}]: this node is no longer the elected cluster manager.",
+                    status);
         }
     }
 
@@ -376,6 +406,9 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
             SetupStatusIndex setupStatusIndex,
             Path configDirectory,
             NamedXContentRegistry xContentRegistry) {
+        // The initialization can run more than once on a node (InitializationTrigger): each run
+        // starts with the whole retry budget of every index.
+        setupStatusIndex.resetCreationAttempts();
         setupStatusIndex.initialize();
 
         List<String> templates = indices.stream().map(Index::getTemplate).toList();
@@ -386,6 +419,7 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
 
         for (Index index : indices) {
             if (index != setupStatusIndex) {
+                index.resetCreationAttempts();
                 index.setConfig(config);
                 try {
                     index.initialize();
