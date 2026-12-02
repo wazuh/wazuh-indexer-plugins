@@ -1514,6 +1514,33 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         Assert.assertEquals(CALLER, run.callerAfter);
     }
 
+    /**
+     * A rule delete that Security Analytics refuses can still have removed the rule from some of its
+     * detectors: the delete updates the detectors before it deletes the rule. The rollback adds the
+     * rule back to the detectors read before the delete, as the plugin, even though the rule was not
+     * deleted and so is not created again.
+     */
+    public void testRollbackAddsARuleWhoseDeleteWasRefusedBackToItsDetectors() {
+        PromotionRun run =
+                this.promote(
+                        TEST_TO_CUSTOM_ADD_RT_REMOVE_RC,
+                        id -> null,
+                        id -> "rc".equals(id) ? RULE_DELETE_REFUSAL : null,
+                        false,
+                        Map.of("rc", List.of("det-1", "det-2")),
+                        null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "delete rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "upsert rule rt " + Space.CUSTOM + " as " + CALLER,
+                        "delete rule rt " + Space.CUSTOM + " as null",
+                        "add rule rc to [det-1, det-2] as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
     /** A promotion that completes leaves the detectors as Security Analytics left them. */
     public void testCompletedPromotionDoesNotTouchDetectors() {
         PromotionRun run =

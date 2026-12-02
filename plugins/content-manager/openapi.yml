@@ -1363,7 +1363,8 @@ paths:
         3. **SAP reconciliation** (best-effort): After CM rollback completes, SAP resources
            are reconciled in dependency order — rules are reverted before integrations, then
            the resources SAP deleted are restored. A rule restored in `custom` is also added
-           back to the detectors it was removed from, read before the delete. The reconciliation
+           back to the detectors it was removed from, read before the delete, and so is a rule
+           whose delete did not complete after it had removed it from some detectors. The reconciliation
            runs with the plugin's permissions, since the user may lack one an undo needs. SAP
            reconciliation failures are logged but do not cause the overall rollback to fail.
         4. **Engine reload**: if the promotion had already loaded the new content into the

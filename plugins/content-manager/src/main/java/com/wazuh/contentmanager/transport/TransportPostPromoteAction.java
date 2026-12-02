@@ -1448,10 +1448,62 @@ public class TransportPostPromoteAction
                                                                                                 Constants.KEY_RULES, Collections.emptyMap()),
                                                                                         Constants.KEY_RULES,
                                                                                         targetSpaceEnum,
-                                                                                        listener),
+                                                                                        ActionListener.wrap(
+                                                                                                v4 ->
+                                                                                                        this.addBackRulesNotDeletedAsync(
+                                                                                                                context, listener),
+                                                                                                e ->
+                                                                                                        this.addBackRulesNotDeletedAsync(
+                                                                                                                context, listener))),
                                                                         e -> listener.onResponse(null))),
                                                 e -> listener.onResponse(null))),
                         e -> listener.onResponse(null)));
+    }
+
+    /**
+     * Adds back to their detectors the removed rules whose delete did not complete. A rule delete
+     * updates every detector that uses the rule before it deletes the rule, so a delete refused on one
+     * detector (for example, one whose source indices the user cannot read) can leave the rule already
+     * removed from the others. The rule is still in Security Analytics, so {@link
+     * #restoreSapDeletedAsync} does not create it again and does not add it back. Security Analytics
+     * answers the delete only once every detector update has finished, so the detectors read here are
+     * final; the action leaves alone the ones that still hold the rule. A failure is logged and the
+     * next rule goes on.
+     */
+    private void addBackRulesNotDeletedAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        List<Map.Entry<String, List<String>>> pending = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : context.ruleDetectors.entrySet()) {
+            if (!entry.getValue().isEmpty()
+                    && !context.sapDeleted.contains(
+                            TransportPostPromoteAction.sapKey(Constants.KEY_RULES, entry.getKey()))) {
+                pending.add(entry);
+            }
+        }
+        this.addBackRuleToDetectorsAsync(pending, 0, listener);
+    }
+
+    private void addBackRuleToDetectorsAsync(
+            List<Map.Entry<String, List<String>>> pending, int idx, ActionListener<Void> listener) {
+        if (idx >= pending.size()) {
+            listener.onResponse(null);
+            return;
+        }
+        String id = pending.get(idx).getKey();
+        List<String> detectors = pending.get(idx).getValue();
+        this.securityAnalyticsService.addRuleToDetectors(
+                id,
+                detectors,
+                ActionListener.wrap(
+                        added -> {
+                            log.debug(Constants.D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED, id, detectors);
+                            this.addBackRuleToDetectorsAsync(pending, idx + 1, listener);
+                        },
+                        e -> {
+                            log.warn(
+                                    Constants.W_LOG_SAP_ROLLBACK_DETECTORS_FAILED, id, detectors, e.getMessage());
+                            this.addBackRuleToDetectorsAsync(pending, idx + 1, listener);
+                        }));
     }
 
     private void revertSapAppliedAsync(

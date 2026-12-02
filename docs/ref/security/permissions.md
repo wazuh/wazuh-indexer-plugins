@@ -60,6 +60,7 @@ Wazuh custom actions:
 - `cluster:admin/wazuh/securityanalytics/detector/write`
 - `cluster:admin/wazuh/securityanalytics/detector/delete`
 - `cluster:admin/wazuh/securityanalytics/detector/set_enabled` — switch an existing detector on or off without changing anything else (used by the Content Manager when an integration is enabled or disabled)
+- `cluster:admin/wazuh/securityanalytics/detector/add_rule` — add a custom rule back to the detectors it was removed from, leaving the rest of each detector as it is (used by the Content Manager, with its own permissions, when it rolls back a promotion)
 - `cluster:admin/wazuh/securityanalytics/logtype/write`
 - `cluster:admin/wazuh/securityanalytics/logtype/delete`
 - `cluster:admin/wazuh/securityanalytics/rule/write`
