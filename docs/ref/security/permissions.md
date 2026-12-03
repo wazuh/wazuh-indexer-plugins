@@ -36,6 +36,23 @@ Other Content Manager permissions:
 - `plugin:content_manager/space/delete` — reset a space (`DELETE /_plugins/_content_manager/space/{space}`) and clear only its normalization or detection resources (`DELETE .../space/{space}/normalization`, `DELETE .../space/{space}/detection`); all three are authorized by this same action, so the scoped clears add no new permission. The three run one at a time per space (a space lock), so a request that arrives while another is clearing the same space is answered `429`. The action group also grants the Security Analytics delete actions and the cluster `indices:data/write/bulk`, `indices:data/read/scroll` and `indices:data/read/scroll/clear` these deletions run. A role that uses it also needs `read`, `write`, `delete` and `indices:admin/refresh` on the `wazuh-threatintel-*` and `.opensearch-sap-*` indices (the Security Analytics rule delete refreshes its index). `indices:admin/exists` is **not** required: the resource deletes and the hash recompute tolerate a missing index through lenient search options instead of an existence pre-check.
 - `plugin:content_manager/version/check` — check the catalog version
 
+### What a role built from these groups also needs
+
+The Content Manager runs part of each request as the user who sent it: the Ruleset Management actions for rules, integrations and promotions, and the reads and writes on its own indices. Each action group grants the cluster actions its request runs: the Content Manager action itself, each Ruleset Management action together with the upstream OpenSearch Security Analytics action it calls, and the cluster `indices:data/write/bulk` that updates the space hash after a write. An action group can't grant index privileges, so a role that uses one also needs the index privileges listed for it:
+
+| Action group | Also grants | Index privileges the role needs |
+|---|---|---|
+| `integration/create` | `cluster:admin/wazuh/securityanalytics/logtype/write`, `cluster:admin/opensearch/securityanalytics/logtype/write` | `read`, `write` on `wazuh-threatintel-*` |
+| `integration/update` | the `logtype/write` pair above, `cluster:admin/wazuh/securityanalytics/detector/set_enabled`, `cluster:admin/opensearch/securityanalytics/detector/write` | `read`, `write` on `wazuh-threatintel-*`. To enable or disable a Standard integration, also `read` on `.opensearch-sap-detectors-config` and on the event indices its detector reads (`wazuh-events-v5-*`): Ruleset Management checks that the user who changes a detector can read its source indices. |
+| `integration/delete` | `cluster:admin/wazuh/securityanalytics/logtype/delete`, `cluster:admin/opensearch/securityanalytics/logtype/delete` | `read`, `write` on `wazuh-threatintel-*`; `read` on `.opensearch-sap-log-types-config` |
+| `rule/create`, `rule/update` | `cluster:admin/wazuh/securityanalytics/rule/custom/write`, `cluster:admin/opensearch/securityanalytics/rule/write` | `read`, `write` on `wazuh-threatintel-*` |
+| `rule/delete` | `cluster:admin/wazuh/securityanalytics/rule/custom/delete`, `cluster:admin/opensearch/securityanalytics/rule/delete`, `indices:data/read/scroll`, `indices:data/read/scroll/clear` | `read`, `write` on `wazuh-threatintel-*`; `read`, `write`, `indices:admin/refresh*` on `.opensearch-sap-custom-rules-config` (the Security Analytics rule delete runs a delete by query and refreshes the index) |
+| `decoder/*`, `kvdb/*`, `filter/*`, `policy/update` | — | `read`, `write` on `wazuh-threatintel-*` |
+| `promote/get` | — | `read` on `wazuh-threatintel-*` |
+| `promote/post` | the `rule/custom/write`, `rule/custom/delete`, `logtype/write` and `logtype/delete` pairs above, `cluster:admin/opensearch/securityanalytics/detector/write`, `indices:data/read/scroll`, `indices:data/read/scroll/clear` | `read`, `write` on `wazuh-threatintel-*`; `read` on `.opensearch-sap-detectors-config` and `.opensearch-sap-log-types-config`; `read`, `write`, `indices:admin/refresh*` on `.opensearch-sap-custom-rules-config`; `read` on the event indices the detectors read (`wazuh-events-v5-*`), when the promotion changes the rules of a detector: Ruleset Management checks that the user who changes a detector can read its source indices. |
+
+The action groups are reserved, so a running cluster keeps the ones it was set up with until the security configuration is applied again (for example with `securityadmin.sh -t actiongroups`).
+
 ## Ruleset Management plugin permissions
 
 Wazuh custom actions:
@@ -43,6 +60,7 @@ Wazuh custom actions:
 - `cluster:admin/wazuh/securityanalytics/detector/write`
 - `cluster:admin/wazuh/securityanalytics/detector/delete`
 - `cluster:admin/wazuh/securityanalytics/detector/set_enabled` — switch an existing detector on or off without changing anything else (used by the Content Manager when an integration is enabled or disabled)
+- `cluster:admin/wazuh/securityanalytics/detector/add_rule` — add a custom rule back to the detectors it was removed from, leaving the rest of each detector as it is (used by the Content Manager, with its own permissions, when it rolls back a promotion)
 - `cluster:admin/wazuh/securityanalytics/logtype/write`
 - `cluster:admin/wazuh/securityanalytics/logtype/delete`
 - `cluster:admin/wazuh/securityanalytics/rule/write`
@@ -54,4 +72,4 @@ Wazuh custom actions:
 
 No default role grants the upstream OpenSearch Security Analytics actions (`cluster:admin/opensearch/securityanalytics/*`); the full `/*` set is held only by `all_access`.
 
-> **Note:** `cluster:admin/opensearch/securityanalytics/detector/write` is the permission that switches a detector on or off, and no default role holds it — out of the box only `all_access` does. Disabling a detector stops detection for its integration and the interval missed is never re-evaluated — see [Enabling and disabling detectors](../modules/ruleset-management/index.md#enabling-and-disabling-detectors).
+> **Note:** `cluster:admin/opensearch/securityanalytics/detector/write` is the permission that switches a detector on or off, and no default role holds it — out of the box only `all_access` does. The `plugin:content_manager/integration/update` and `plugin:content_manager/promote/post` action groups grant it, because enabling or disabling a Standard integration and promoting a rule removal run it. Disabling a detector stops detection for its integration and the interval missed is never re-evaluated — see [Enabling and disabling detectors](../modules/ruleset-management/index.md#enabling-and-disabling-detectors).
