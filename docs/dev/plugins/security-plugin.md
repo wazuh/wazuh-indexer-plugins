@@ -4,7 +4,7 @@ This document describes the `wazuh-indexer-security` repository: what the fork i
 
 ## Overview
 
-The Security plugin provides encryption, authentication and authorization for the Wazuh Indexer: Transport Layer Security (TLS) on the HTTP and transport layers, an internal user database plus LDAP, Kerberos, JSON Web Token (JWT), OpenID Connect, SAML and proxy authentication, role-based access control (RBAC) at cluster, index, document and field level, audit logging, and multi-tenancy for the Wazuh Dashboard.
+The Security plugin provides encryption, authentication and authorization for the Wazuh Indexer: Transport Layer Security (TLS) on the HTTP and transport layers, an internal user database plus Lightweight Directory Access Protocol (LDAP), Kerberos, JSON Web Token (JWT), OpenID Connect (OIDC), Security Assertion Markup Language (SAML) and proxy authentication, role-based access control (RBAC) at cluster, index, document and field level, audit logging, and multi-tenancy for the Wazuh Dashboard.
 
 [`wazuh-indexer-security`](https://github.com/wazuh/wazuh-indexer-security) is a Wazuh fork of the [OpenSearch Security plugin](https://github.com/opensearch-project/security), kept on the same footing as the Alerting, Notifications, Reporting, Security Analytics and Common Utils forks. The Wazuh Indexer packages install the plugin built from this repository instead of the release published on Maven Central.
 
@@ -22,18 +22,16 @@ The rule for fixes is upstream first: every fix in the fork has an upstream pull
 
 ## Repository layout
 
-| Path | Contents |
-| --- | --- |
-| `src/main/java/org/opensearch/security/` | The plugin: authentication backends, authorization, document- and field-level security, TLS, audit logging, the REST management API and the `securityadmin` tool. |
-| `src/test/`, `src/integrationTest/` | The upstream unit and integration test suites. |
-| `spi/` | The Service Provider Interface other plugins use to declare resources the Security plugin protects. |
-| `sample-resource-plugin/` | A reference plugin built on the SPI, used by the integration tests. |
-| `bwc-test/` | Backwards-compatibility tests between plugin versions (rolling and full-restart upgrades). |
-| `libs/opensaml/` | The OpenSAML dependencies bundled for the SAML authentication backend. |
-| `config/` | The upstream default security configuration. The Wazuh Indexer packages extend these files with the Wazuh users, roles, role mappings and action groups kept in the `wazuh-indexer` repository, and drop the upstream demo users and role mappings they do not ship. |
-| `tools/` | The scripts shipped inside the plugin (`securityadmin.sh`, `hash.sh`, `install_demo_configuration.sh`, the audit configuration migrater) and, next to them, the repository maintenance scripts (`repository_bumper.sh`, `changelog_sync.sh`, `workflow_refs_sync.sh`, the version helpers and the `pre-commit` hook). `build.gradle` excludes the maintenance scripts from the plugin bundle. |
-| `VERSION.json`, `CHANGELOG.md` | The Wazuh version and stage, and the changelog in the team's table format. |
-| `DEVELOPER_GUIDE.md` | The upstream developer guide, kept with its paths updated to the renamed plugin and configuration directory: it still describes the code, the demo configuration and the test layout. |
+- **`src/main/java/org/opensearch/security/`** — The plugin: authentication backends, authorization, document- and field-level security, TLS, audit logging, the REST management API and the `securityadmin` tool.
+- **`src/test/`, `src/integrationTest/`** — The upstream unit and integration test suites.
+- **`spi/`** — The Service Provider Interface other plugins use to declare resources the Security plugin protects.
+- **`sample-resource-plugin/`** — A reference plugin built on the SPI, used by the integration tests.
+- **`bwc-test/`** — Backwards-compatibility tests between plugin versions (rolling and full-restart upgrades).
+- **`libs/opensaml/`** — The OpenSAML dependencies bundled for the SAML authentication backend.
+- **`config/`** — The upstream default security configuration. The Wazuh Indexer packages extend these files with the Wazuh users, roles, role mappings and action groups kept in the `wazuh-indexer` repository, and drop the upstream demo users and role mappings they do not ship.
+- **`tools/`** — The scripts shipped inside the plugin (`securityadmin.sh`, `hash.sh`, `install_demo_configuration.sh`, the audit configuration migrater) and, next to them, the repository maintenance scripts (`repository_bumper.sh`, `changelog_sync.sh`, `workflow_refs_sync.sh`, the version helpers and the `pre-commit` hook). `build.gradle` excludes the maintenance scripts from the plugin bundle.
+- **`VERSION.json`, `CHANGELOG.md`** — The Wazuh version and stage, and the changelog in the team's table format.
+- **`DEVELOPER_GUIDE.md`** — The upstream developer guide, kept with its paths updated to the renamed plugin and configuration directory: it still describes the code, the demo configuration and the test layout.
 
 ## Branches and versions
 
@@ -99,10 +97,8 @@ When the Wazuh Indexer moves to a new OpenSearch version, the branch is re-cut f
 
 ## Continuous integration
 
-| Workflow | Purpose |
-| --- | --- |
-| `5_builderpackage_security.yml` | Builds the plugin zip and uploads it as a Workflow artifact. |
-| `5_testintegration_gradlecheck.yml` | Runs the unit suite split into its tasks, the integration suite, Spotless, Checkstyle and SpotBugs on pull requests. |
-| `5_codequality_changelog.yml`, `5_codequality_email.yml`, `5_codequality_signed_commits.yml` | The changelog, author email and commit signature checks. |
-| `5_bumper_repository.yml` | The repository bumper that updates `VERSION.json` and the Workflow references. |
-| `codeql.yml`, `links.yml` | Static analysis and link checking. |
+- **`5_builderpackage_security.yml`** — Builds the plugin zip and uploads it as a Workflow artifact.
+- **`5_testintegration_gradlecheck.yml`** — Runs the unit suite split into its tasks, the integration suite, Spotless, Checkstyle and SpotBugs on pull requests.
+- **`5_codequality_changelog.yml`, `5_codequality_email.yml`, `5_codequality_signed_commits.yml`** — The changelog, author email and commit signature checks.
+- **`5_bumper_repository.yml`** — The repository bumper that updates `VERSION.json` and the Workflow references.
+- **`codeql.yml`, `links.yml`** — Static analysis and link checking.
