@@ -23,7 +23,12 @@ import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.OpenSearchStatusException;
+import org.opensearch.action.ActionType;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.rest.RestRequest.Method;
 import org.opensearch.index.query.BoolQueryBuilder;
@@ -34,18 +39,29 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WAddRuleToDetectorsAction;
+import com.wazuh.securityanalytics.action.WAddRuleToDetectorsRequest;
+import com.wazuh.securityanalytics.action.WDeleteDetectorAction;
+import com.wazuh.securityanalytics.action.WDeleteIntegrationAction;
+import com.wazuh.securityanalytics.action.WEvaluateRulesResponse;
 import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -67,7 +83,9 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
     private AutoCloseable closeable;
 
     @Mock private Client client;
+    @Mock private ThreadPool threadPool;
     @Mock private SearchRequestBuilder searchRequestBuilder;
+    private ThreadContext threadContext;
 
     private static final String RULE_1 = "5312c4d3-0aa6-4690-b2d9-e8175416d889";
     private static final String RULE_2 = "d1638368-27f8-4071-a22c-7b0e4e05cbe8";
@@ -83,6 +101,9 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
         super.setUp();
         this.closeable = MockitoAnnotations.openMocks(this);
         PluginSettings.getInstance(Settings.EMPTY);
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        when(this.threadPool.getThreadContext()).thenReturn(this.threadContext);
+        when(this.client.threadPool()).thenReturn(this.threadPool);
         this.service = new SecurityAnalyticsServiceImpl(this.client);
     }
 
@@ -284,6 +305,65 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
         assertTrue(rules.contains(RULE_1));
         assertTrue(rules.contains(RULE_3));
         assertFalse("Disabled rule should not be in detector", rules.contains(RULE_2));
+    }
+
+    // --- Rules CTI deleted (wazuh-indexer-plugins#1818) -------------------------------------
+
+    /**
+     * A rule CTI deleted has to leave the detectors that used it, which the issue asks for
+     * explicitly.
+     *
+     * <p>Deleting a standard rule in Security Analytics does not strip it from them: {@code
+     * TransportDeleteRuleAction} only cleans detector references for rules in the {@code custom}
+     * space. What does strip it is this rebuild. The detector is built from the rule ids its
+     * integration lists, and {@code fetchEnabledRuleIds} resolves them against the content index, so
+     * an id CTI removed is not there to be returned and does not reach the request. The integration
+     * document still lists it -- CTI does not unlink before deleting, measured on the issue -- and
+     * that is exactly the case this covers.
+     */
+    public void testARuleDeletedByCtiIsStrippedFromTheDetector() throws Exception {
+        JsonNode doc = this.integrationDoc(RULE_1, RULE_2, RULE_3);
+        // RULE_2 is no longer a document in the content index: CTI deleted it, and the integration
+        // was never updated to stop listing it.
+        this.mockSearch(this.createSearchResponse(this.createHit(RULE_1), this.createHit(RULE_3)));
+
+        WIndexDetectorRequest request = this.service.buildDetectorRequest(doc, true, null);
+
+        verify(this.client).prepareSearch(Constants.INDEX_RULES);
+        this.assertQueryCorrect(RULE_1, RULE_2, RULE_3);
+
+        assertNotNull("the detector is still built from the rules that survive", request);
+        List<String> rules = request.getRules();
+        assertEquals(2, rules.size());
+        assertTrue(rules.contains(RULE_1));
+        assertTrue(rules.contains(RULE_3));
+        assertFalse(
+                "a rule CTI deleted must not reach the detector", rules.contains(RULE_2));
+    }
+
+    /**
+     * When CTI deleted every rule an integration lists, there is no detector to rebuild: this returns
+     * null, the detectors phase skips the document and the detector already in Security Analytics is
+     * left as it was, keeping the monitor it was built with and going on producing findings. That is
+     * the state measured on the issue, and the reason {@link StandardSpaceReconciler} deletes such a
+     * detector instead of trusting the rebuild.
+     *
+     * <p>Note what this does <em>not</em> distinguish: the same null comes back when the user
+     * disables the last rule, which is why the reconciliation triggers on "no rule this integration
+     * lists still exists in the content" and never on this return value. See {@code
+     * StandardSpaceReconcilerTests.testPlan_integrationWhoseRulesTheUserDisabled_keepsItsDetector}.
+     */
+    public void testEveryRuleDeletedByCtiLeavesNoDetectorToRebuild() throws Exception {
+        JsonNode doc = this.integrationDoc(RULE_1, RULE_2);
+        this.mockSearch(this.createEmptySearchResponse());
+
+        WIndexDetectorRequest request = this.service.buildDetectorRequest(doc, true, null);
+
+        verify(this.client).prepareSearch(Constants.INDEX_RULES);
+        this.assertQueryCorrect(RULE_1, RULE_2);
+        assertNull(
+                "with no rule left in the content there is nothing to rebuild the detector from",
+                request);
     }
 
     /** All rules disabled: query sent with all candidates, returns null (empty result). */
@@ -493,5 +573,274 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
         ActionListener<ActionResponse> listener = mock(ActionListener.class);
         this.service.upsertIntegration(doc, Space.DRAFT, Method.POST, listener);
         verify(listener).onResponse(null);
+    }
+
+    // --- Deleting an integration that has no detector (wazuh-indexer-plugins#1818) -------------
+
+    /**
+     * Records which Security Analytics actions were executed, answering the detector deletion with
+     * {@code status} and every other action with success.
+     *
+     * @param status what the detector deletion answers, or {@code null} for success.
+     * @return the names of the actions executed, in order.
+     */
+    @SuppressWarnings("unchecked")
+    private List<String> executedWithDetectorDeleteAnswering(RestStatus status) {
+        List<String> executed = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            ActionType<?> action = invocation.getArgument(0);
+                            ActionListener<Object> listener = invocation.getArgument(2);
+                            executed.add(action.name());
+                            if (WDeleteDetectorAction.INSTANCE.name().equals(action.name())
+                                    && status != null) {
+                                listener.onFailure(
+                                        new OpenSearchStatusException("detector is not found", status));
+                            } else {
+                                listener.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any());
+        return executed;
+    }
+
+    /**
+     * Most standard integrations have no detector: one is only built from enabled rules, and an
+     * integration that lists none never gets one. Chaining the log type deletion behind a detector
+     * that was never there left those integrations impossible to delete, so the reconciliation would
+     * report them as pending on every pass and never converge.
+     */
+    public void testDeleteIntegration_withNoDetector_stillDeletesTheLogType() {
+        List<String> executed = executedWithDetectorDeleteAnswering(RestStatus.NOT_FOUND);
+        AtomicBoolean ok = new AtomicBoolean();
+
+        this.service.deleteIntegration(
+                "integration-1",
+                Space.STANDARD,
+                ActionListener.wrap(r -> ok.set(true), e -> ok.set(false)));
+
+        assertTrue("the deletion must be reported as done", ok.get());
+        assertEquals(
+                "the detector is tried first, then the log type",
+                List.of(WDeleteDetectorAction.INSTANCE.name(), WDeleteIntegrationAction.INSTANCE.name()),
+                executed);
+    }
+
+    /** A detector deletion that fails for any other reason still holds the log type back. */
+    public void testDeleteIntegration_detectorDeletionFailing_doesNotDeleteTheLogType() {
+        List<String> executed = executedWithDetectorDeleteAnswering(RestStatus.INTERNAL_SERVER_ERROR);
+        AtomicBoolean failed = new AtomicBoolean();
+
+        this.service.deleteIntegration(
+                "integration-1",
+                Space.STANDARD,
+                ActionListener.wrap(r -> failed.set(false), e -> failed.set(true)));
+
+        assertTrue("the failure must reach the caller", failed.get());
+        assertEquals(
+                "the log type must not be deleted behind a detector that failed",
+                List.of(WDeleteDetectorAction.INSTANCE.name()),
+                executed);
+    }
+
+    /** With a detector present, the order is unchanged: detector first, log type second. */
+    public void testDeleteIntegration_withDetector_deletesBothInOrder() {
+        List<String> executed = executedWithDetectorDeleteAnswering(null);
+        AtomicBoolean ok = new AtomicBoolean();
+
+        this.service.deleteIntegration(
+                "integration-1",
+                Space.STANDARD,
+                ActionListener.wrap(r -> ok.set(true), e -> ok.set(false)));
+
+        assertTrue(ok.get());
+        assertEquals(
+                List.of(WDeleteDetectorAction.INSTANCE.name(), WDeleteIntegrationAction.INSTANCE.name()),
+                executed);
+    }
+
+    // --- The caller's thread context around a Security Analytics call --------------------------
+
+    private static final String CALLER_TRANSIENT = "caller_context_test";
+    private static final String CALLER = "the-caller";
+
+    /**
+     * Stands in for the Security Analytics actions, which run on this node, switch to the plugin's
+     * thread context and do not switch back. The action records the caller's transient as it sees
+     * it, switches to the plugin's context, and answers either on the calling thread or from another
+     * one, which starts with an empty context.
+     *
+     * @param answer what the action does with its listener.
+     * @param fromAnotherThread whether the action answers from another thread.
+     * @return the caller's transient as the action saw it when it was called.
+     */
+    @SuppressWarnings("unchecked")
+    private AtomicReference<Object> whenActionsSwitchToThePluginAndAnswer(
+            Consumer<ActionListener<Object>> answer, boolean fromAnotherThread) {
+        AtomicReference<Object> seenByTheAction = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Object> listener = invocation.getArgument(2);
+                            seenByTheAction.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                            this.threadContext.stashContext();
+                            if (fromAnotherThread) {
+                                Thread thread = new Thread(() -> answer.accept(listener));
+                                thread.start();
+                                thread.join();
+                            } else {
+                                answer.accept(listener);
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any());
+        return seenByTheAction;
+    }
+
+    /**
+     * Upserts a rule as the caller and asserts that the caller's context reached Security Analytics,
+     * the listener, and the calling thread after the call.
+     *
+     * @param fromAnotherThread whether the action answers from another thread.
+     * @param succeed whether the action answers with a response or a failure.
+     */
+    private void assertRuleUpsertKeepsTheCallersContext(boolean fromAnotherThread, boolean succeed)
+            throws Exception {
+        AtomicReference<Object> seenByTheAction =
+                this.whenActionsSwitchToThePluginAndAnswer(
+                        listener -> {
+                            if (succeed) {
+                                listener.onResponse(null);
+                            } else {
+                                listener.onFailure(
+                                        new OpenSearchStatusException("invented failure", RestStatus.FORBIDDEN));
+                            }
+                        },
+                        fromAnotherThread);
+        AtomicReference<Object> seenByTheListener = new AtomicReference<>();
+        AtomicReference<Boolean> succeeded = new AtomicReference<>();
+        JsonNode rule =
+                MAPPER.readTree(
+                        "{\"id\":\"rule-1\",\"metadata\":{\"title\":\"Invented rule\"},"
+                                + "\"logsource\":{\"product\":\"invented-product\"}}");
+        this.threadContext.putTransient(CALLER_TRANSIENT, CALLER);
+
+        this.service.upsertRule(
+                rule,
+                Space.DRAFT,
+                Method.POST,
+                ActionListener.wrap(
+                        response -> {
+                            succeeded.set(true);
+                            seenByTheListener.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                        },
+                        e -> {
+                            succeeded.set(false);
+                            seenByTheListener.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                        }));
+
+        Assert.assertEquals("the listener was not notified as expected", succeed, succeeded.get());
+        Assert.assertEquals(
+                "Security Analytics must check the caller's permissions", CALLER, seenByTheAction.get());
+        Assert.assertEquals("the listener must run as the caller", CALLER, seenByTheListener.get());
+        Assert.assertEquals(
+                "the calling thread must go on as the caller",
+                CALLER,
+                this.threadContext.getTransient(CALLER_TRANSIENT));
+    }
+
+    public void testUpsertRule_answeredOnTheCallingThread_keepsTheCallersContext()
+            throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(false, true);
+    }
+
+    public void testUpsertRule_answeredFromAnotherThread_keepsTheCallersContext() throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(true, true);
+    }
+
+    public void testUpsertRule_failingOnTheCallingThread_keepsTheCallersContext() throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(false, false);
+    }
+
+    public void testUpsertRule_failingFromAnotherThread_keepsTheCallersContext() throws Exception {
+        this.assertRuleUpsertKeepsTheCallersContext(true, false);
+    }
+
+    /**
+     * Rule evaluation for the log test goes through its own call site; the caller's context must
+     * survive it too, whichever thread answers.
+     */
+    public void testEvaluateRules_keepsTheCallersContext() throws Exception {
+        for (boolean fromAnotherThread : List.of(false, true)) {
+            this.threadContext = new ThreadContext(Settings.EMPTY);
+            when(this.threadPool.getThreadContext()).thenReturn(this.threadContext);
+            AtomicReference<Object> seenByTheAction =
+                    this.whenActionsSwitchToThePluginAndAnswer(
+                            listener -> listener.onResponse(new WEvaluateRulesResponse("{\"matches\":[]}")),
+                            fromAnotherThread);
+            AtomicReference<String> result = new AtomicReference<>();
+            AtomicReference<Object> seenByTheListener = new AtomicReference<>();
+            this.threadContext.putTransient(CALLER_TRANSIENT, CALLER);
+
+            this.service.evaluateRulesAsync(
+                    "{}",
+                    List.of(),
+                    "integration-1",
+                    "invented-product",
+                    List.of(),
+                    ActionListener.wrap(
+                            json -> {
+                                result.set(json);
+                                seenByTheListener.set(this.threadContext.getTransient(CALLER_TRANSIENT));
+                            },
+                            e -> Assert.fail("unexpected failure: " + e)));
+
+            String where = fromAnotherThread ? "from another thread" : "on the calling thread";
+            Assert.assertEquals("{\"matches\":[]}", result.get());
+            Assert.assertEquals(where, CALLER, seenByTheAction.get());
+            Assert.assertEquals(where, CALLER, seenByTheListener.get());
+            Assert.assertEquals(where, CALLER, this.threadContext.getTransient(CALLER_TRANSIENT));
+        }
+    }
+
+    /**
+     * A rule is added back to detectors through the Wazuh action, which identifies the rule by its
+     * content-manager id, the way detectors reference it.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAddRuleToDetectorsSendsTheRuleAndTheDetectors() {
+        AtomicReference<String> sent = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            ActionType<?> action = invocation.getArgument(0);
+                            WAddRuleToDetectorsRequest request = invocation.getArgument(1);
+                            sent.set(
+                                    action.name()
+                                            + " "
+                                            + request.getRuleId()
+                                            + " "
+                                            + request.getDetectorIds()
+                                            + " "
+                                            + request.getRefreshPolicy());
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any());
+        AtomicBoolean ok = new AtomicBoolean();
+
+        this.service.addRuleToDetectors(
+                "rule-1",
+                List.of("detector-1", "detector-2"),
+                ActionListener.wrap(r -> ok.set(true), e -> ok.set(false)));
+
+        assertTrue(ok.get());
+        assertEquals(
+                WAddRuleToDetectorsAction.NAME
+                        + " rule-1 [detector-1, detector-2] "
+                        + WriteRequest.RefreshPolicy.IMMEDIATE,
+                sent.get());
     }
 }

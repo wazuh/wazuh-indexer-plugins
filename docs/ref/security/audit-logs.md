@@ -37,7 +37,7 @@ In the Wazuh Dashboard, create an index pattern for `security-auditlogs*` with `
 
 ## Which events are recorded
 
-The audit configuration is stored in the security index and can be changed at runtime on the dashboard's **Audit logs** page, or in `/etc/wazuh-indexer/opensearch-security/audit.yml` followed by `securityadmin.sh`. The shipped defaults are:
+The audit configuration is stored in the security index and can be changed at runtime on the dashboard's **Audit logs** page, or in `/etc/wazuh-indexer/wazuh-indexer-security/audit.yml` followed by `securityadmin.sh`. The shipped defaults are:
 
 - REST and transport auditing enabled, except for the `AUTHENTICATED` and `GRANTED_PRIVILEGES` categories. Those two record every successful request, including each request the dashboard makes for a logged-in user, and would fill a small deployment's disk.
 - Index administration requests, including reads of index templates, mappings and data streams, are recorded as `INDEX_EVENT`. A tool that polls those APIs with an administrative user adds one event per call.

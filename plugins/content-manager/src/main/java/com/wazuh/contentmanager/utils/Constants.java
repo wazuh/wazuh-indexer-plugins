@@ -106,6 +106,16 @@ public class Constants {
     public static final String E_400_PROMOTION_EMPTIES_DETECTORS =
             "This promotion would leave %d detectors without enabled rules: %s. "
                     + "Disable or delete them, or keep one of their rules enabled.";
+    public static final String E_PROMOTION_SAP_REFUSED =
+            "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
+
+    public static final String E_400_PROMOTION_STALE_CHANGES =
+            "The promotion does not match the content of the spaces: %s. "
+                    + "Refresh the promotion preview (GET /promote) and try again.";
+    public static final String E_400_PROMOTION_CHANGE_NOT_IN_SPACE =
+            "[%s] %s [%s] is not in the '%s' space";
+    public static final String E_400_PROMOTION_UPDATE_NOT_IN_TARGET =
+            "[%s] update [%s] is not in the '%s' space, use add";
 
     public static final String E_400_NO_OFFLINE_SNAPSHOTS =
             "No snapshot file to load in [%s] on node [%s]. Place the new snapshot files in that"
@@ -157,7 +167,6 @@ public class Constants {
     public static final String I_LOG_SUCCESS = "{} {} successfully (id={})";
     public static final String D_LOG_OPERATION = "{} {} (id={})";
     public static final String E_LOG_ENGINE_IS_NULL = "Engine instance unavailable.";
-    public static final String E_LOG_INDEX_NOT_FOUND = "Index [{}] not found.";
     public static final String E_LOG_SAP_SYNC_FAILED = "Failed to sync {} in Security Analytics: {}";
     public static final String E_LOG_OPERATION_FAILED = "Error {} {}: {}";
     public static final String E_LOG_FAILED_TO =
@@ -220,6 +229,9 @@ public class Constants {
             "Failed to persist pending sync phases for [{}]: {}";
     public static final String D_LOG_CONSUMER_PHASES_OWED_RECORDED =
             "Consumer [{}] content is about to change; pending sync phases recorded as {}";
+    public static final String D_LOG_CONSUMER_WRITE_CONFLICT =
+            "Consumer [{}] document changed while it was being written (attempt {}); writing it again "
+                    + "on top of that change.";
     public static final String D_LOG_CONSUMER_RESOURCE_READ_FAILED =
             "Could not read existing consumer resource for [{}]: {}";
     public static final String D_LOG_CONSUMER_T0_WRITTEN =
@@ -417,6 +429,19 @@ public class Constants {
     public static final String D_LOG_ENGINE_SPACE_REFUSED_UNCHANGED =
             "Engine refused the {} space at this content hash; skipping it until the scheduled retry "
                     + "or a content change.";
+    // Engine load result recorded in the ruleset consumer document
+    public static final String ENGINE_LOAD_CALL_FAILED_MESSAGE =
+            "The load request could not be sent to the Engine.";
+    public static final String D_LOG_ENGINE_LOAD_RESULT_RECORDED =
+            "Engine load result of node [{}] recorded in consumer [{}]: {}";
+    public static final String D_LOG_ENGINE_LOAD_RESULT_UNCHANGED =
+            "Engine load result of node [{}] already recorded in consumer [{}]: {}";
+    public static final String D_LOG_ENGINE_LOAD_RESULT_DOC_ABSENT =
+            "Consumer [{}] document not present; the Engine load result of node [{}] is not recorded.";
+    public static final String W_LOG_ENGINE_LOAD_RESULT_FAILED =
+            "Could not record the Engine load result in consumer [{}], retrying in [{}]: {}";
+    public static final String D_LOG_ENGINE_LOAD_RESULT_NODE_STOPPING =
+            "Node is shutting down; the Engine load result is not recorded: {}";
     public static final String D_LOG_ENGINE_RELOAD_BROADCAST_SENT =
             "Broadcast engine content reload to all nodes after content update.";
     public static final String W_LOG_ENGINE_RELOAD_BROADCAST_FAILED =
@@ -459,6 +484,77 @@ public class Constants {
                     + " later pass may upsert the same detectors while they run.";
     public static final String W_LOG_HIT_MISSING_DOCUMENT =
             "Hit [{}] missing 'document' field, skipping";
+    public static final String E_INTEGRATION_DELETE_STILL_HAS_RESOURCES =
+            "CTI deleted integration [%s] while it still lists %d %s. Applying the change would leave"
+                    + " those resources with no owner in Security Analytics, so the change is rejected and"
+                    + " the consumer stops at this offset.";
+
+    public static final String E_INTEGRATION_DELETE_UNREADABLE =
+            "CTI deleted integration [%s] and its document could not be read, so whether it still"
+                    + " lists resources is unknown. The change is rejected and the consumer stops at this"
+                    + " offset rather than risk orphaning them.";
+
+    public static final String E_SAP_RECONCILE_UNREADABLE =
+            "%d content document(s) could not be read; the reconciliation would take them for content"
+                    + " that is no longer published and delete their Security Analytics counterparts.";
+    public static final String E_SAP_RECONCILE_TRUNCATED =
+            "Found %d documents in [%s], more than the %d one search returns; the reconciliation"
+                    + " will not act on a partial read.";
+
+    public static final String E_SAP_RECONCILE_PAGINATION_CAP =
+            "Reading [%s] took more than the %d pages of %d documents the reconciliation allows.";
+
+    // Log messages - Security Analytics reconciliation (StandardSpaceReconciler)
+    public static final String W_LOG_SAP_RECONCILE_READ_FAILED =
+            "Could not read what Security Analytics and the content hold; nothing is deleted this"
+                    + " pass: {}";
+    public static final String D_LOG_SAP_RECONCILE_NO_CONTENT =
+            "No standard integrations in the content indices; skipping the Security Analytics"
+                    + " reconciliation rather than treating the space as emptied.";
+    public static final String W_LOG_SAP_RECONCILE_NO_CONTENT_RULES =
+            "No standard rules in the content indices, while Security Analytics holds {}; skipping the"
+                    + " reconciliation. Every integration would read as having lost all of its rules,"
+                    + " which would delete every standard detector.";
+    public static final String D_LOG_SAP_RECONCILE_NOTHING_ANYWHERE =
+            "Neither the content nor Security Analytics holds anything in the standard space;"
+                    + " nothing to reconcile.";
+    public static final String W_LOG_SAP_RECONCILE_UNREADABLE_ON_SAP =
+            "{} Security Analytics document(s) carry no readable id and were left out of the"
+                    + " comparison, so anything they stand for is not deleted.";
+    public static final String D_LOG_SAP_RECONCILE_NO_SORT =
+            "[{}] cannot be paged on, falling back to a single capped read: {}";
+    public static final String D_LOG_SAP_RECONCILE_NOTHING_STALE =
+            "Security Analytics holds nothing the content no longer has.";
+    public static final String I_LOG_SAP_RECONCILE_STALE =
+            "Deleting from Security Analytics content CTI no longer publishes: {} detector(s) whose"
+                    + " rules are all gone, {} detector(s) no integration owns, {} rule(s) and {}"
+                    + " integration(s).";
+    public static final String I_LOG_SAP_RECONCILE_DELETED =
+            "Deleted {} detector(s), {} rule(s) and {} integration(s) from Security Analytics.";
+    public static final String D_LOG_SAP_RECONCILE_DELETE_FAILED =
+            "Could not delete {} [{}] from Security Analytics: {}";
+    public static final String E_LOG_SAP_RECONCILE_UNEXPECTED =
+            "Unexpected error reconciling the standard space with Security Analytics; the rest of the"
+                    + " pass continues: {}";
+    public static final String E_LOG_SAP_RECONCILE_STILL_IN_FLIGHT =
+            "{} deletion(s) of {} still running {} s after the timeout; the pass ends anyway and a"
+                    + " later one may delete the same resources while they run.";
+    public static final String D_LOG_SAP_INTEGRATION_HAD_NO_DETECTOR =
+            "Integration [{}] had no detector to delete; deleting the log type alone.";
+    public static final String W_LOG_SAP_RECONCILE_TIMEOUT =
+            "Timed out deleting {} from Security Analytics with {} still unanswered; they are"
+                    + " retried on the next sync pass.";
+    public static final String W_LOG_SAP_RECONCILE_INTERRUPTED =
+            "Interrupted while deleting {} from Security Analytics; they are retried on the next"
+                    + " sync pass.";
+    public static final String E_LOG_SAP_RECONCILE_PENDING =
+            "{} resource(s) CTI no longer publishes could not be deleted from Security Analytics:"
+                    + " {}. One immediate retry follows; after that they are retried on every scheduled"
+                    + " sync pass.";
+    public static final String D_LOG_SAP_RECONCILE_STILL_PENDING =
+            "The same {} resource(s) still cannot be deleted from Security Analytics; already"
+                    + " reported.";
+
     public static final String E_LOG_SAP_SYNC_DEGRADED =
             "Security Analytics content sync degraded for consumer [{}]: phase(s) {} still pending. "
                     + "One immediate retry follows; after that the phase is retried on every scheduled "
@@ -860,12 +956,20 @@ public class Constants {
             "Security Analytics rollback: deleted {} [{}] from space [{}]";
     public static final String D_LOG_SAP_ROLLBACK_RESTORED =
             "Security Analytics rollback: restored {} [{}] in space [{}]";
+    public static final String W_LOG_SAP_UNDO_FAILED =
+            "Failed to undo the Security Analytics change of {} [{}] after its content write failed: {}";
     public static final String W_LOG_SAP_ROLLBACK_FAILED =
             "Security Analytics rollback failed for {} [{}]: {}";
     public static final String D_LOG_SAP_ROLLBACK_RESTORED_DELETED =
             "Security Analytics rollback: restored deleted {} [{}] in space [{}]";
     public static final String W_LOG_SAP_ROLLBACK_RESTORE_DELETED_FAILED =
             "Security Analytics rollback failed to restore deleted {} [{}]: {}";
+    public static final String D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED =
+            "Security Analytics rollback: added rule [{}] back to detectors {}";
+    public static final String W_LOG_SAP_ROLLBACK_DETECTORS_FAILED =
+            "Security Analytics rollback failed to add rule [{}] back to detectors {}: {}";
+    public static final String W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED =
+            "Failed to load the rolled-back [{}] space into the Engine: {}";
 
     // Index Constants
     public static final String INDEX_POLICIES = "wazuh-threatintel-policies";

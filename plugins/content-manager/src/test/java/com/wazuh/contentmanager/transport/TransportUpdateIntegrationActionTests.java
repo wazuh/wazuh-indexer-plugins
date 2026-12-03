@@ -19,18 +19,24 @@ package com.wazuh.contentmanager.transport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import org.opensearch.action.ActionType;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.rest.RestRequest;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
 
@@ -40,6 +46,8 @@ import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.cti.catalog.service.UserOverridesService;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.securityanalytics.action.WIndexIntegrationRequest;
+import com.wazuh.securityanalytics.action.WSetDetectorEnabledRequest;
 import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -237,5 +245,70 @@ public class TransportUpdateIntegrationActionTests extends OpenSearchTestCase {
                 "the stored detector block must survive the request",
                 storedDetector,
                 resource.get("detector"));
+    }
+
+    // --- Restoring Security Analytics after a failed content write ----------------------------
+
+    /**
+     * Builds an action whose Security Analytics calls go to a client that records each request, and
+     * answers them.
+     */
+    @SuppressWarnings("unchecked")
+    private TransportUpdateIntegrationAction actionRecording(List<Object> sent) throws Exception {
+        TransportUpdateIntegrationActionTests.clearPluginSettingsInstance();
+        PluginSettings.getInstance(
+                Settings.builder().put("plugins.content_manager.engine.mock", false).build());
+        Client client = mock(Client.class);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        when(client.threadPool()).thenReturn(threadPool);
+        doAnswer(
+                        invocation -> {
+                            sent.add(invocation.getArgument(1));
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(client)
+                .execute(any(ActionType.class), any(), any(ActionListener.class));
+        return new TransportUpdateIntegrationAction(
+                mock(TransportService.class),
+                mock(ActionFilters.class),
+                client,
+                mock(EngineService.class),
+                this.overridesService);
+    }
+
+    /**
+     * A Standard integration whose content write failed gets its detector back to the stored {@code
+     * enabled}, the same mapping the toggle applies.
+     */
+    public void testAStandardIntegrationGetsItsDetectorStateBack() throws Exception {
+        List<Object> sent = new ArrayList<>();
+        TransportUpdateIntegrationAction recording = this.actionRecording(sent);
+        ObjectNode stored = MAPPER.createObjectNode().put("id", "int-1").put("enabled", true);
+
+        recording.restoreExternalServices("int-1", stored, Space.STANDARD);
+
+        Assert.assertEquals(1, sent.size());
+        WSetDetectorEnabledRequest request = (WSetDetectorEnabledRequest) sent.get(0);
+        Assert.assertEquals("int-1", request.getDetectorId());
+        Assert.assertTrue(request.isEnabled());
+    }
+
+    /** A draft integration whose content write failed gets its stored log type back. */
+    public void testADraftIntegrationGetsItsStoredLogTypeBack() throws Exception {
+        List<Object> sent = new ArrayList<>();
+        TransportUpdateIntegrationAction recording = this.actionRecording(sent);
+        ObjectNode stored =
+                MAPPER.createObjectNode().put("id", "int-1").put("category", "cloud-services");
+        stored.putObject("metadata").put("title", "stored-integration");
+
+        recording.restoreExternalServices("int-1", stored, Space.DRAFT);
+
+        Assert.assertEquals(1, sent.size());
+        WIndexIntegrationRequest request = (WIndexIntegrationRequest) sent.get(0);
+        Assert.assertEquals(RestRequest.Method.PUT, request.getMethod());
+        Assert.assertEquals("int-1", request.getId());
+        Assert.assertEquals("stored-integration", request.getIntegration().getName());
     }
 }
