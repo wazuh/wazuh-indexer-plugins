@@ -19,8 +19,8 @@ Documentation:
   the events generator, the generated templates and dashboards, and the tests.
 
 The integrations of Wazuh 4.x, for the `wazuh-alerts-4.x-*` indices, are a separate product that
-will be deprecated. They live in the 4.x branches of
-[wazuh-indexer](https://github.com/wazuh/wazuh-indexer/tree/4.14.11/integrations).
+will be deprecated. They live in the 4.x tags of
+[wazuh-indexer](https://github.com/wazuh/wazuh-indexer/tree/v4.14.11/integrations).
 
 **Compatibility matrix**
 

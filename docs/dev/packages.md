@@ -60,7 +60,7 @@ A package is built in two stages, each driven by its own script:
 flowchart LR
     src["wazuh-indexer sources"] -->|build.sh| min["wazuh-indexer-min package"]
     min --> asm["assemble.sh"]
-    plugins["Wazuh plugin ZIPs"] --> asm
+    plugins["Wazuh plugin ZIPs<br/>(incl. the Security plugin)"] --> asm
     central["OpenSearch plugins<br/>(Maven Central)"] --> asm
     engine["Wazuh Engine tarball"] --> asm
     cti["CTI snapshots"] --> asm
@@ -92,12 +92,16 @@ it to `artifacts/dist/` under the name given with `-n`.
 2. Installs the plugins with `opensearch-plugin`, from three lists at the top of the script:
    `plugins`, the OpenSearch plugins, downloaded from Maven Central at the OpenSearch version in
    `buildSrc/version.properties`; `internal_plugins`, built by `build.sh`; and `wazuh_plugins`,
-   read from `artifacts/plugins/`.
+   read from `artifacts/plugins/`. The Security plugin is in the last list: it is installed from
+   `artifacts/plugins/wazuh-indexer-security-<version>.<revision>.zip`, built from the
+   [`wazuh-indexer-security`](plugins/security-plugin.md) fork, not from Maven Central. The plugin
+   installer leaves its configuration under `etc/wazuh-indexer/wazuh-indexer-security/`, where the
+   plugin reads it.
 3. Copies the Content Manager's Cyber Threat Intelligence (CTI) snapshots, when
    `artifacts/snapshots/` exists, into `plugins/wazuh-indexer-content-manager/snapshots/`.
 4. Installs the Wazuh Engine from the tarball in `artifacts/engine/` into `engine/`.
 5. Applies the Wazuh configuration. Once the Security plugin has created its default files in
-   `opensearch-security/`, the script appends Wazuh's `*.wazuh.yml` files to them (see
+   `wazuh-indexer-security/`, the script appends Wazuh's `*.wazuh.yml` files to them (see
    [Security](plugins/security.md)), deletes the demo users and role mappings the product does not
    use, replaces the `admin` and `kibanaserver` hashes with credential placeholders (see
    [How a password reaches the cluster](#how-a-password-reaches-the-cluster)) and disables
@@ -126,14 +130,14 @@ exception, as described in [File ownership](#file-ownership).
 `Dockerfile` in the same directory) that carries JDK 21 and every packaging tool, so nothing has
 to be installed on the host. The container's `entrypoint.sh`:
 
-1. Clones the six plugin repositories at the branch, tag or commit given for each, into named
+1. Clones the seven plugin repositories at the branch, tag or commit given for each, into named
    volumes that persist between runs.
 2. Downloads the CTI snapshots with `build-scripts/download_snapshots.sh` from `CTI_API_URL`,
    which defaults to the production CTI API.
 3. Builds the plugins with `./gradlew publishToMavenLocal -x check`, versioned
    `<version>.<revision>`, in dependency order: Common Utils, Alerting, Security Analytics (its
-   `commons` module first), Notifications, Reporting, and last the Setup and Content Manager
-   plugins from `wazuh-indexer-plugins`.
+   `commons` module first), Notifications, Reporting, the Setup and Content Manager plugins from
+   `wazuh-indexer-plugins`, and last the Security plugin from `wazuh-indexer-security`.
 4. Copies the plugin ZIPs to `artifacts/plugins/` and the Engine tarball to `artifacts/engine/`.
 5. Clears `artifacts/dist/` and `artifacts/tmp/`, names the minimal package with `baptizer.sh`,
    and runs `build.sh` and `assemble.sh`.
@@ -180,10 +184,11 @@ There are two conventions:
   - RPM: `wazuh-indexer-<version>-<revision>.<architecture>.rpm`
 - **Development** — the default, the same for every format:
   `wazuh-indexer_<version>-<revision>_<architecture>_<commits>.<extension>`. `<commits>` is the
-  short hash of the `wazuh-indexer` commit or, when all five plugin hashes are given (the builder
-  always gives them), six hashes joined by `-`: `wazuh-indexer`, `wazuh-indexer-plugins`,
-  `wazuh-indexer-reporting`, `wazuh-indexer-security-analytics`, `wazuh-indexer-notifications`
-  and `wazuh-indexer-alerting`, in that order.
+  short hash of the `wazuh-indexer` commit or, when all six plugin hashes are given (the builder
+  always gives them), seven hashes joined by `-`: `wazuh-indexer`, `wazuh-indexer-plugins`,
+  `wazuh-indexer-reporting`, `wazuh-indexer-security-analytics`, `wazuh-indexer-notifications`,
+  `wazuh-indexer-alerting` and `wazuh-indexer-security`, in that order. `assemble.sh` and
+  `baptizer.sh` take the `wazuh-indexer-security` hash with `-u` (default `0`).
 
 `-m` replaces the `wazuh-indexer` prefix with `wazuh-indexer-min`, the name `build.sh` gives the
 minimal package. `assemble.sh` drops the `-min` again.
@@ -206,7 +211,7 @@ bash build-scripts/baptizer.sh -d rpm -a x64 -r 0
 ```
 
 The `commit` field `assemble.sh` writes into `/usr/share/wazuh-indexer/VERSION.json` holds the
-same six hashes, so an installed node records what it was built from even under a release name.
+same seven hashes, so an installed node records what it was built from even under a release name.
 The `wazuh-indexer-common-utils` commit, which several of the plugins are built against, appears
 in neither the name nor that field.
 
@@ -287,7 +292,7 @@ The package manager never overwrites a configuration file the operator changed. 
 handle the conflict differently:
 
 - **RPM** — the files marked `%config(noreplace)` in `%files`: `opensearch.yml`, `jvm.options`,
-  `log4j2.properties`, the `opensearch-security/` files, `/etc/sysconfig/wazuh-indexer` and a few
+  `log4j2.properties`, the `wazuh-indexer-security/` files, `/etc/sysconfig/wazuh-indexer` and a few
   others. An upgrade replaces an unmodified file. A modified one is kept, and when the packaged
   version changed, the new version is written beside it with the `.rpmnew` suffix. On erase, a
   modified file is saved with the `.rpmsave` suffix.
@@ -567,7 +572,7 @@ kept would be wrong.
 The purge deletes only what the package itself created:
 
 - `tmp/`, and each of the four directories once nothing else is left in it. On RPM,
-  `opensearch-security/` and the product directory go as well: rpm could not remove them while the
+  `wazuh-indexer-security/` and the product directory go as well: rpm could not remove them while the
   `.rpmsave` file and the engine's runtime files that `%postun` deletes were still in them.
 - `/tmp/hsperfdata_wazuh-indexer`, when the account owns it. A Java Virtual Machine (JVM) keeps
   its performance data there, and a node the SysV script starts runs outside the unit's private

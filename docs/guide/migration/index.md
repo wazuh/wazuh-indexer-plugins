@@ -43,7 +43,7 @@ The canonical 5.x configuration layout is:
 | `/etc/wazuh-indexer/local.env` | Optional. Passwords and certificate names you supply before installing. New in 5.x, never written by the package |
 | `/etc/wazuh-indexer/export/` | Passwords and CA certificate published for the Wazuh manager and the Wazuh dashboard. New in 5.x |
 | `/etc/wazuh-indexer/opensearch.keystore` | Secure settings (see [Keystore](#keystore)) |
-| `/etc/wazuh-indexer/opensearch-security/` | Security plugin configuration (see [Security migration](#security-migration)) |
+| `/etc/wazuh-indexer/wazuh-indexer-security/` | Security plugin configuration, `/etc/wazuh-indexer/opensearch-security/` in 4.x (see [Security migration](#security-migration)) |
 
 For a full description of each file, see [Configuration](../../ref/configuration/index.md).
 
@@ -122,7 +122,7 @@ The 5.x package creates its own `/etc/wazuh-indexer/opensearch.keystore`. Do not
 
 Authentication and authorization are managed by the OpenSearch Security plugin in both versions, but 5.x ships a new set of default internal users, roles, and role mappings tailored to the Wazuh stack — the 4.x defaults are not carried over. For the full, up-to-date list of 5.x default users, roles, and permissions, see [Access control](../../ref/security/access-control.md).
 
-In 5.x, all security plugin configuration lives under `/etc/wazuh-indexer/opensearch-security/`:
+In 5.x, all security plugin configuration lives under `/etc/wazuh-indexer/wazuh-indexer-security/`, which replaces the 4.x `/etc/wazuh-indexer/opensearch-security/`. The files keep their names:
 
 | File | Purpose |
 | --- | --- |
@@ -140,8 +140,8 @@ In 5.x, all security plugin configuration lives under `/etc/wazuh-indexer/opense
 
 Step 1 runs on the 4.x cluster. The remaining steps run on the new 5.x cluster: step 2 on every node, with the service running or stopped, and steps 3 and 4 with the service running on every node.
 
-1. Export the live 4.x security configuration. The on-disk files under `/etc/wazuh-indexer/opensearch-security/` may be stale, since the active configuration is stored in the security index. Use the backup procedure to write the live configuration to disk before reusing it. See [Back up and restore](../../ref/backup-restore.md).
-2. On **every** node of the new 5.x cluster, do **not** overwrite the shipped files. Edit them in place under `/etc/wazuh-indexer/opensearch-security/`, making the same changes on each node. For each custom entry in the 4.x files, decide whether it should be re-created in 5.x:
+1. Export the live 4.x security configuration. The on-disk files under `/etc/wazuh-indexer/opensearch-security/` may be stale, since the active configuration is stored in the security index. Use the backup procedure to write the live configuration to disk before reusing it, with `/etc/wazuh-indexer/opensearch-security` as the backup directory on 4.x. See [Back up and restore](../../ref/backup-restore.md).
+2. On **every** node of the new 5.x cluster, do **not** overwrite the shipped files. Edit them in place under `/etc/wazuh-indexer/wazuh-indexer-security/`, making the same changes on each node. For each custom entry in the 4.x files, decide whether it should be re-created in 5.x:
     - Custom internal users → add to `internal_users.yml` (existing password hashes can be reused as-is).
     - Custom roles → add to `roles.yml`, keeping the 5.x index patterns and permission names.
     - Role mappings → add to `roles_mapping.yml`, referencing the new role names.
@@ -154,7 +154,7 @@ Step 1 runs on the 4.x cluster. The remaining steps run on the new 5.x cluster: 
 4. Verify authentication works for each backend, against every node, before pointing production traffic at the new cluster. Changes applied with the script take effect without a restart.
 
 > **Warning**
-> `indexer-security-init.sh` uploads the files under `/etc/wazuh-indexer/opensearch-security/` of the node it runs on to the security index, replacing the configuration of the whole cluster. Running it later from a node whose files lack the migrated entries removes them on every node, and the migrated users can no longer log in. Keep the files of all nodes in sync, both now and whenever you change the security configuration later.
+> `indexer-security-init.sh` uploads the files under `/etc/wazuh-indexer/wazuh-indexer-security/` of the node it runs on to the security index, replacing the configuration of the whole cluster. Running it later from a node whose files lack the migrated entries removes them on every node, and the migrated users can no longer log in. Keep the files of all nodes in sync, both now and whenever you change the security configuration later.
 
 > The exact syntax for each external authentication backend is defined and maintained by the upstream OpenSearch Security plugin and may evolve between OpenSearch versions. Always cross-check the backend configuration against the upstream documentation before applying it:
 >
