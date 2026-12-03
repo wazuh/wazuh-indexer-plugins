@@ -107,6 +107,18 @@ public interface SecurityAnalyticsService {
             String id, boolean enabled, ActionListener<? extends ActionResponse> listener);
 
     /**
+     * Asynchronously adds a custom rule to existing Threat Detectors in SAP, leaving the rest of each
+     * detector as it is. It undoes what deleting the custom copy of a rule does to the detectors that
+     * used it. A detector that already holds the rule, or that no longer exists, is left alone.
+     *
+     * @param ruleId The content-manager id of the rule, which is how detectors reference it.
+     * @param detectorIds The detectors to add the rule to.
+     * @param listener The listener to be notified when the operation completes.
+     */
+    void addRuleToDetectors(
+            String ruleId, List<String> detectorIds, ActionListener<? extends ActionResponse> listener);
+
+    /**
      * Asynchronously deletes a Threat Detector from SAP.
      *
      * @param id The identifier of the detector to delete.

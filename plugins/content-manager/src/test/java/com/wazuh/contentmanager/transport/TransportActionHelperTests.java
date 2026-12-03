@@ -23,16 +23,21 @@ import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.NotSerializableExceptionWrapper;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.wazuh.contentmanager.action.ReloadEngineContentAction;
 import com.wazuh.contentmanager.action.ReloadEngineContentRequest;
@@ -46,6 +51,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for {@link TransportActionHelper}. {@link
@@ -57,12 +63,17 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 public class TransportActionHelperTests extends OpenSearchTestCase {
 
     private Client client;
+    private ThreadContext threadContext;
 
     @Before
     @Override
     public void setUp() throws Exception {
         super.setUp();
         this.client = mock(Client.class);
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(this.threadContext);
+        when(this.client.threadPool()).thenReturn(threadPool);
     }
 
     /**
@@ -79,7 +90,33 @@ public class TransportActionHelperTests extends OpenSearchTestCase {
                         eq(ReloadEngineContentAction.INSTANCE),
                         any(ReloadEngineContentRequest.class),
                         any(ActionListener.class));
+        verify(this.client).threadPool();
         verifyNoMoreInteractions(this.client);
+    }
+
+    /**
+     * The reload follows a change the caller was allowed to make, and is sent as the plugin so that
+     * no role needs the internal reload action. The caller's context is back on the calling thread
+     * once it is sent.
+     */
+    public void testReloadIsSentAsThePlugin() {
+        AtomicReference<Object> sentWith = new AtomicReference<>("never sent");
+        doAnswer(
+                        invocation -> {
+                            sentWith.set(this.threadContext.getTransient("caller"));
+                            return null;
+                        })
+                .when(this.client)
+                .execute(
+                        eq(ReloadEngineContentAction.INSTANCE),
+                        any(ReloadEngineContentRequest.class),
+                        any(ActionListener.class));
+        this.threadContext.putTransient("caller", "the-caller");
+
+        TransportActionHelper.broadcastEngineReload(this.client);
+
+        Assert.assertNull("the reload must be sent without the caller's context", sentWith.get());
+        Assert.assertEquals("the-caller", this.threadContext.getTransient("caller"));
     }
 
     public void testSkipsReloadWhenStandardSpaceUnchanged() {

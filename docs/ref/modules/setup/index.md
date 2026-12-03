@@ -7,6 +7,8 @@ The Wazuh Indexer Setup plugin is responsible for:
 - Creating the initial indices. We distinguish between **stateful** and **stream** indices. While stream indices contain immutable time-series data and are rolled over periodically, stateful indices store dynamic data that can change over time and reside in a single index.
 - Stream indices are created with a data stream configuration and an ISM rollover policy. See [Retention](retention.md) for what those policies actually guarantee — rollover is driven by volume, so the deletion ages are a floor and not a ceiling.
 
+The shards, replicas, refresh interval, codec and translog durability of these indices, and the ISM policies, can be changed through the plugin's configuration file. See [Customization](customization.md).
+
 ## Indices
 
 The following tables list the indices created by this plugin.
@@ -27,6 +29,8 @@ The following tables list the indices created by this plugin.
 The events, raw events and findings streams acknowledge a write before it is synced to disk. See [Write durability of the stream indices](architecture.md#write-durability-of-the-stream-indices) for what an abrupt stop of a node can lose.
 
 ### Stateful indices
+
+Each stateful index is an alias over a concrete index named `<name>-a` (or `<name>-b` after a rebuild). The Wazuh server, the dashboard and the API read and write through `<name>`; the alias is what lets a breaking schema change be applied by rebuilding the data into the spare slot and switching the alias atomically. See [Alias-backed indices](architecture.md#alias-backed-indices).
 
 | Index                                       | Description                                                                                                                                                                                                   |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -57,7 +61,7 @@ These indices support the plugin's own operation rather than storing Wazuh data 
 
 | Index                     | Description                                                                                                          |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `.wazuh-setup-status`      | Hidden, single-document index recording the plugin's initialization state (`running`, `ready`, or `failed`). See [Architecture](architecture.md#readiness-marker). |
+| `.wazuh-setup-status`      | Hidden index recording the plugin's initialization state (`running`, `ready`, or `failed`) and, per managed index, the schema version it carries and whether it needs an upgrade. See [Readiness marker](architecture.md#readiness-marker) and [Schema versions](architecture.md#schema-versions). |
 | `.wazuh-settings`          | Stores cluster-wide Wazuh settings managed through the [API reference](api-reference.md), such as the Engine's raw-event indexing flag. |
 | `.wazuh-internal-state` | Hidden system index holding the AI assistant's providers configuration, assistant-wide settings and field policy, plus Content Manager's internal state. Reachable only through the plugin's administrative AI assistant API. |
 | ISM policy config index    | Internal OpenSearch Index State Management configuration index used to register the plugin's rollover policies.       |
