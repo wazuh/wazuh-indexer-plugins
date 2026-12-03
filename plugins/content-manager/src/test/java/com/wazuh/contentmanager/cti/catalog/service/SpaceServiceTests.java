@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequest;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequestBuilder;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
@@ -35,6 +36,7 @@ import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.node.NodeClosedException;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -45,9 +47,11 @@ import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.IndicesAdminClient;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -620,6 +624,102 @@ public class SpaceServiceTests extends OpenSearchTestCase {
                 query.contains(Constants.Q_DOCUMENT_ID));
     }
 
+    // ── Promotion lookups refuse partial results (wazuh-indexer-plugins#1852) ──
+
+    /** Answers every search with no hits, capturing the requests. */
+    private ArgumentCaptor<SearchRequest> mockEmptySearches() {
+        ArgumentCaptor<SearchRequest> searchCaptor = ArgumentCaptor.forClass(SearchRequest.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<SearchResponse>>getArgument(1)
+                                    .onResponse(emptySearchResponse());
+                            return null;
+                        })
+                .when(this.client)
+                .search(searchCaptor.capture(), any());
+        return searchCaptor;
+    }
+
+    /**
+     * The lookup by space the promotion checks every change with refuses partial results, so a {@code
+     * null} answer means the space does not hold the document, not that its shard failed.
+     */
+    public void testDocumentLookupBySpaceRefusesPartialResults() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+
+        AtomicReference<Map<String, Object>> found = new AtomicReference<>(Map.of());
+        this.policyHashService.getDocumentAsync(
+                RULE_IDX,
+                "test",
+                "rule-doc-id",
+                ActionListener.wrap(found::set, e -> fail(e.getMessage())));
+
+        assertNull(found.get());
+        assertEquals(Boolean.FALSE, searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /** The promotion writes resolve their target documents refusing partial results too. */
+    public void testPromotionWritesResolveRefusingPartialResults() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+        mockSuccessfulBulk();
+
+        this.policyHashService.promoteSpaceAsync(
+                RULE_IDX,
+                promotableResource("rule-doc-id"),
+                "test",
+                ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertEquals(Boolean.FALSE, searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /** The promotion deletions resolve their target documents refusing partial results too. */
+    public void testPromotionDeletesResolveRefusingPartialResults() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+
+        this.policyHashService.deleteResourcesAsync(
+                RULE_IDX,
+                Set.of("rule-doc-id"),
+                "test",
+                ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertEquals(Boolean.FALSE, searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /**
+     * The public lookup keeps the cluster default: its other callers (user overrides, policy update)
+     * are outside the promotion and keep their behaviour.
+     */
+    public void testPublicDocumentIdLookupKeepsTheClusterDefault() {
+        ArgumentCaptor<SearchRequest> searchCaptor = this.mockEmptySearches();
+
+        this.policyHashService.findDocumentIdAsync(
+                RULE_IDX, "test", "rule-doc-id", ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
+
+        assertNull(searchCaptor.getValue().allowPartialSearchResults());
+    }
+
+    /** A failed search fails the lookup by space; it is never answered as "not found". */
+    public void testFailedDocumentLookupBySpaceIsNotAnsweredAsNotFound() {
+        Exception failure = allShardsFailed(new NodeClosedException((DiscoveryNode) null));
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
+
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        this.policyHashService.getDocumentAsync(
+                RULE_IDX,
+                "test",
+                "rule-doc-id",
+                ActionListener.wrap(r -> fail("answered " + r), failed::set));
+
+        assertSame(failure, failed.get());
+    }
+
     // ── Engine payload (wazuh-indexer#2026) ──────────────────────────────────
 
     /**
@@ -631,7 +731,18 @@ public class SpaceServiceTests extends OpenSearchTestCase {
             Map<String, Map<String, Object>> kvdbs,
             Map<String, Map<String, Object>> decoders,
             Set<String> decodersToDelete) {
-        mockPolicyIndexExists(false);
+        // The target indices hold nothing, as a lenient search of a missing index answers.
+        List<SearchRequest> searches = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            searches.add(invocation.getArgument(0));
+                            invocation
+                                    .<ActionListener<SearchResponse>>getArgument(1)
+                                    .onResponse(this.emptySearchResponse());
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
         Map<String, Object> policy = new HashMap<>();
         policy.put(Constants.KEY_ID, "policy-id");
         policy.put("root_decoder", null);
@@ -652,7 +763,76 @@ public class SpaceServiceTests extends OpenSearchTestCase {
                 Set.of(),
                 ActionListener.wrap(payload::set, e -> fail(e.getMessage())));
         assertNotNull("The payload should be built", payload.get());
+        SpaceServiceTests.assertReadLenientlyWithoutExistsCheck(searches, this.client);
         return payload.get();
+    }
+
+    /**
+     * The promotion reads the content indices with lenient options, so a missing index counts as
+     * empty and a role needs only {@code read}: an {@code indices:admin/exists} pre-check through the
+     * admin client would need that privilege too.
+     */
+    private static void assertReadLenientlyWithoutExistsCheck(
+            List<SearchRequest> searches, Client client) {
+        Assert.assertFalse("the content indices should be searched", searches.isEmpty());
+        for (SearchRequest search : searches) {
+            Assert.assertTrue(
+                    "a missing index must count as empty: " + List.of(search.indices()),
+                    search.indicesOptions().ignoreUnavailable());
+        }
+        verify(client, never()).admin();
+    }
+
+    // ── Promotion preview reads ───────────────────────────────────────────────
+
+    /** A space whose content indices are missing previews as empty, with only read needed. */
+    public void testSpaceResourcesOfMissingIndicesAreEmpty() {
+        List<SearchRequest> searches = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            searches.add(invocation.getArgument(0));
+                            invocation
+                                    .<ActionListener<SearchResponse>>getArgument(1)
+                                    .onResponse(this.emptySearchResponse());
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
+
+        AtomicReference<Map<String, Map<String, String>>> resources = new AtomicReference<>();
+        this.policyHashService.getSpaceResourcesAsync(
+                Space.DRAFT.toString(),
+                ActionListener.wrap(resources::set, e -> Assert.fail(e.getMessage())));
+
+        Assert.assertNotNull(resources.get());
+        Assert.assertEquals(Constants.RESOURCE_INDICES.keySet(), resources.get().keySet());
+        resources.get().values().forEach(items -> Assert.assertTrue(items.isEmpty()));
+        SpaceServiceTests.assertReadLenientlyWithoutExistsCheck(searches, this.client);
+    }
+
+    /**
+     * An index the caller cannot read fails the preview. Reported as empty, the preview would show
+     * nothing to promote while the space holds changes.
+     */
+    public void testSpaceResourcesFailWhenAnIndexCannotBeRead() {
+        OpenSearchSecurityException denied =
+                new OpenSearchSecurityException(
+                        "no permissions for [indices:data/read/search]", RestStatus.FORBIDDEN);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onFailure(denied);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
+
+        AtomicReference<Object> resources = new AtomicReference<>("not answered");
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        this.policyHashService.getSpaceResourcesAsync(
+                Space.DRAFT.toString(), ActionListener.wrap(resources::set, failure::set));
+
+        Assert.assertSame(denied, failure.get());
+        Assert.assertEquals("not answered", resources.get());
     }
 
     private static Map<String, Map<String, Object>> resources(String... ids) {

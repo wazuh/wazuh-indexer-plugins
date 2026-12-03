@@ -180,8 +180,7 @@ public class TransportCreateIntegrationAction extends AbstractTransportCreateAct
     @Override
     protected void rollbackExternalServices(
             String id, SecurityAnalyticsService securityAnalyticsService) {
-        securityAnalyticsService.deleteIntegration(
-                id, Space.DRAFT, ActionListener.wrap(response -> {}, e -> {}));
+        securityAnalyticsService.deleteIntegration(id, Space.DRAFT, this.undoListener(id));
     }
 
     @Override

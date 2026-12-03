@@ -25,7 +25,6 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.DocWriteRequest;
-import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.delete.DeleteRequest;
@@ -365,6 +364,11 @@ public class SpaceService {
     /**
      * Asynchronously fetches all resources (document.id and Hash) for a given space.
      *
+     * <p>A missing index counts as empty, and only the {@code read} privilege is needed (no {@code
+     * indices:admin/exists} pre-check). An index that cannot be read fails the listener instead of
+     * being reported as empty: the promotion preview built from it would otherwise show nothing to
+     * promote.
+     *
      * @param spaceName The space to filter by (e.g., "draft", "test")
      * @param listener receives a map where Key=ResourceType and Value=Map(document.id -> Hash)
      */
@@ -378,7 +382,7 @@ public class SpaceService {
     /**
      * Fetches the document ids of the given resource types in a space, sorted.
      *
-     * <p>Unlike {@link #getSpaceResourcesAsync}, a resource index that cannot be read fails the
+     * <p>As in {@link #getSpaceResourcesAsync}, a resource index that cannot be read fails the
      * listener instead of being reported as empty, so a caller can tell "none" from "not readable". A
      * missing index counts as empty, and only the {@code read} privilege is needed (no {@code
      * indices:admin/exists} pre-check).
@@ -441,38 +445,8 @@ public class SpaceService {
 
         String resourceType = entries.get(idx).getKey();
         String indexName = entries.get(idx).getValue();
-
-        this.client
-                .admin()
-                .indices()
-                .exists(
-                        new IndicesExistsRequest(indexName),
-                        ActionListener.wrap(
-                                existsResponse -> {
-                                    if (!existsResponse.isExists()) {
-                                        log.warn(
-                                                Constants.W_LOG_FETCH_RESOURCE_TYPE_FAILED,
-                                                resourceType,
-                                                indexName,
-                                                spaceName,
-                                                "Index [" + indexName + "] not found.");
-                                        accumulator.put(resourceType, new HashMap<>());
-                                        fetchResourceTypeAsync(spaceName, entries, idx + 1, accumulator, listener);
-                                        return;
-                                    }
-                                    searchResourceTypeAsync(
-                                            spaceName, resourceType, indexName, entries, idx, accumulator, listener);
-                                },
-                                e -> {
-                                    log.warn(
-                                            Constants.W_LOG_FETCH_RESOURCE_TYPE_FAILED,
-                                            resourceType,
-                                            indexName,
-                                            spaceName,
-                                            e.getMessage());
-                                    accumulator.put(resourceType, new HashMap<>());
-                                    fetchResourceTypeAsync(spaceName, entries, idx + 1, accumulator, listener);
-                                }));
+        this.searchResourceTypeAsync(
+                spaceName, resourceType, indexName, entries, idx, accumulator, listener);
     }
 
     private void searchResourceTypeAsync(
@@ -483,7 +457,8 @@ public class SpaceService {
             int idx,
             Map<String, Map<String, String>> accumulator,
             ActionListener<Map<String, Map<String, String>>> listener) {
-        SearchRequest searchRequest = new SearchRequest(indexName);
+        SearchRequest searchRequest =
+                new SearchRequest(indexName).indicesOptions(IndicesOptions.lenientExpandOpen());
         SearchSourceBuilder sourceBuilder = new SearchSourceBuilder();
         sourceBuilder.query(QueryBuilders.termQuery(Constants.Q_SPACE_NAME, spaceName));
         sourceBuilder.fetchSource(new String[] {Constants.Q_HASH, Constants.Q_DOCUMENT_ID}, null);
@@ -503,7 +478,7 @@ public class SpaceService {
                                 }
                             }
                             accumulator.put(resourceType, items);
-                            fetchResourceTypeAsync(spaceName, entries, idx + 1, accumulator, listener);
+                            this.fetchResourceTypeAsync(spaceName, entries, idx + 1, accumulator, listener);
                         },
                         e -> {
                             log.warn(
@@ -512,8 +487,7 @@ public class SpaceService {
                                     indexName,
                                     spaceName,
                                     e.getMessage());
-                            accumulator.put(resourceType, new HashMap<>());
-                            fetchResourceTypeAsync(spaceName, entries, idx + 1, accumulator, listener);
+                            listener.onFailure(e);
                         }));
     }
 
@@ -543,63 +517,42 @@ public class SpaceService {
             Space space,
             String[] includes,
             ActionListener<Map<String, Map<String, Object>>> listener) {
-        this.client
-                .admin()
-                .indices()
-                .exists(
-                        new IndicesExistsRequest(indexName),
-                        ActionListener.wrap(
-                                existsResponse -> {
-                                    if (!existsResponse.isExists()) {
-                                        listener.onResponse(new HashMap<>());
-                                        return;
-                                    }
-                                    SearchRequest searchRequest = new SearchRequest(indexName);
-                                    SearchSourceBuilder sourceBuilder = new SearchSourceBuilder();
-                                    sourceBuilder.query(
-                                            QueryBuilders.termQuery(Constants.Q_SPACE_NAME, space.toString()));
-                                    sourceBuilder.size(Constants.MAX_RESULT_WINDOW);
-                                    if (includes != null) {
-                                        sourceBuilder.fetchSource(includes, null);
-                                    }
-                                    searchRequest.source(sourceBuilder);
+        // No indices:admin/exists pre-check: lenient options treat a missing index as empty, so the
+        // promotion that reads through here needs only read.
+        SearchRequest searchRequest =
+                new SearchRequest(indexName).indicesOptions(IndicesOptions.lenientExpandOpen());
+        SearchSourceBuilder sourceBuilder = new SearchSourceBuilder();
+        sourceBuilder.query(QueryBuilders.termQuery(Constants.Q_SPACE_NAME, space.toString()));
+        sourceBuilder.size(Constants.MAX_RESULT_WINDOW);
+        if (includes != null) {
+            sourceBuilder.fetchSource(includes, null);
+        }
+        searchRequest.source(sourceBuilder);
 
-                                    this.client.search(
-                                            searchRequest,
-                                            ActionListener.wrap(
-                                                    response -> {
-                                                        Map<String, Map<String, Object>> resources = new HashMap<>();
-                                                        for (SearchHit hit : response.getHits().getHits()) {
-                                                            String docId = this.getDocumentId(hit.getSourceAsMap());
-                                                            if (docId != null) {
-                                                                resources.put(docId, hit.getSourceAsMap());
-                                                            }
-                                                        }
-                                                        listener.onResponse(resources);
-                                                    },
-                                                    e -> {
-                                                        log.log(
-                                                                TransientFailures.levelFor(e, Level.ERROR),
-                                                                Constants.E_LOG_FETCH_RESOURCES_FAILED,
-                                                                indexName,
-                                                                space,
-                                                                e.getMessage(),
-                                                                e);
-                                                        listener.onFailure(
-                                                                new IOException("Failed to fetch resources: " + e.getMessage(), e));
-                                                    }));
-                                },
-                                e -> {
-                                    log.log(
-                                            TransientFailures.levelFor(e, Level.ERROR),
-                                            Constants.E_LOG_FETCH_RESOURCES_FAILED,
-                                            indexName,
-                                            space,
-                                            e.getMessage(),
-                                            e);
-                                    listener.onFailure(
-                                            new IOException("Failed to fetch resources: " + e.getMessage(), e));
-                                }));
+        this.client.search(
+                searchRequest,
+                ActionListener.wrap(
+                        response -> {
+                            Map<String, Map<String, Object>> resources = new HashMap<>();
+                            for (SearchHit hit : response.getHits().getHits()) {
+                                String docId = this.getDocumentId(hit.getSourceAsMap());
+                                if (docId != null) {
+                                    resources.put(docId, hit.getSourceAsMap());
+                                }
+                            }
+                            listener.onResponse(resources);
+                        },
+                        e -> {
+                            log.log(
+                                    TransientFailures.levelFor(e, Level.ERROR),
+                                    Constants.E_LOG_FETCH_RESOURCES_FAILED,
+                                    indexName,
+                                    space,
+                                    e.getMessage(),
+                                    e);
+                            listener.onFailure(
+                                    new IOException("Failed to fetch resources: " + e.getMessage(), e));
+                        }));
     }
 
     /**
@@ -866,17 +819,20 @@ public class SpaceService {
     /**
      * Asynchronously retrieves a document by its logical ID (document.id) within a space.
      *
+     * <p>The lookup refuses partial search results: a failed shard fails it instead of answering
+     * {@code null}, so {@code null} only ever means the space does not hold the document.
+     *
      * @param indexName The name of the index to search.
      * @param space The space name.
      * @param documentId The logical document ID.
-     * @param listener receives the document as a Map, or null if not found.
+     * @param listener receives the document as a Map, or null if the space does not hold it.
      */
     public void getDocumentAsync(
             String indexName,
             String space,
             String documentId,
             ActionListener<Map<String, Object>> listener) {
-        findDocumentIdAsync(
+        this.findCompleteDocumentIdAsync(
                 indexName,
                 space,
                 documentId,
@@ -893,6 +849,9 @@ public class SpaceService {
 
     /**
      * Asynchronously consolidates resources by applying ADD/UPDATE operations.
+     *
+     * <p>Each target document is resolved refusing partial search results, so a failed shard fails
+     * the write instead of indexing a second copy of a document it holds.
      *
      * @param indexName The index to update.
      * @param resourcesToConsolidate Map of resource ID (document.id) to resource document.
@@ -964,6 +923,9 @@ public class SpaceService {
 
     /**
      * Asynchronously deletes resources from the target space.
+     *
+     * <p>Each document is resolved refusing partial search results, so a failed shard fails the
+     * deletion instead of skipping a document it holds.
      *
      * @param indexName The index to delete from.
      * @param resourceIdsToDelete Set of resource IDs (document.id) to delete.
@@ -1045,7 +1007,7 @@ public class SpaceService {
             // nothing, and the policy is then indexed as a second policy document for the space.
             findPolicyIdAsync(spaceName, idListener);
         } else {
-            findDocumentIdAsync(indexName, spaceName, docIds.get(idx), idListener);
+            this.findCompleteDocumentIdAsync(indexName, spaceName, docIds.get(idx), idListener);
         }
     }
 
@@ -1150,6 +1112,30 @@ public class SpaceService {
      */
     public void findDocumentIdAsync(
             String indexName, String spaceName, String documentId, ActionListener<String> listener) {
+        this.findDocumentIdAsync(indexName, spaceName, documentId, false, listener);
+    }
+
+    /**
+     * Like {@link #findDocumentIdAsync(String, String, String, ActionListener)}, but refusing partial
+     * search results, so {@code null} only ever means the space does not hold the document.
+     *
+     * <p>With partial results, a failed shard answers "not found" for the documents it holds. The
+     * promotion reads that as a fact: it would report a change as not matching the spaces, index a
+     * duplicate instead of updating, skip a delete, or snapshot nothing for the rollback. A failed
+     * shard fails the lookup instead (wazuh-indexer-plugins#1852). The other callers keep the lenient
+     * lookup.
+     */
+    private void findCompleteDocumentIdAsync(
+            String indexName, String spaceName, String documentId, ActionListener<String> listener) {
+        this.findDocumentIdAsync(indexName, spaceName, documentId, true, listener);
+    }
+
+    private void findDocumentIdAsync(
+            String indexName,
+            String spaceName,
+            String documentId,
+            boolean complete,
+            ActionListener<String> listener) {
         SearchRequest searchRequest = new SearchRequest(indexName);
         SearchSourceBuilder sourceBuilder = new SearchSourceBuilder();
         sourceBuilder.query(
@@ -1159,6 +1145,9 @@ public class SpaceService {
         sourceBuilder.size(1);
         sourceBuilder.fetchSource(false);
         searchRequest.source(sourceBuilder);
+        if (complete) {
+            searchRequest.allowPartialSearchResults(false);
+        }
 
         this.client.search(
                 searchRequest,
@@ -1632,45 +1621,26 @@ public class SpaceService {
             return;
         }
         String index = indices.get(idx);
-        this.client
-                .admin()
-                .indices()
-                .exists(
-                        new IndicesExistsRequest(index),
-                        ActionListener.wrap(
-                                existsResponse -> {
-                                    if (!existsResponse.isExists()) {
-                                        checkEngineIndexAsync(space, indices, idx + 1, listener);
-                                        return;
-                                    }
-                                    SearchRequest searchRequest = new SearchRequest(index);
-                                    searchRequest
-                                            .source()
-                                            .query(QueryBuilders.termQuery(Constants.Q_SPACE_NAME, space.toString()))
-                                            .size(1);
-                                    this.client.search(
-                                            searchRequest,
-                                            ActionListener.wrap(
-                                                    response -> {
-                                                        if (response.getHits().getTotalHits().value() > 0) {
-                                                            listener.onResponse(true);
-                                                        } else {
-                                                            checkEngineIndexAsync(space, indices, idx + 1, listener);
-                                                        }
-                                                    },
-                                                    e -> {
-                                                        log.warn(
-                                                                Constants.W_LOG_CHECK_ENGINE_RESOURCES_FAILED,
-                                                                space,
-                                                                index,
-                                                                e.getMessage());
-                                                        checkEngineIndexAsync(space, indices, idx + 1, listener);
-                                                    }));
-                                },
-                                e -> {
-                                    log.warn(
-                                            Constants.W_LOG_CHECK_ENGINE_RESOURCES_FAILED, space, index, e.getMessage());
-                                    checkEngineIndexAsync(space, indices, idx + 1, listener);
-                                }));
+        // No indices:admin/exists pre-check: lenient options treat a missing index as empty.
+        SearchRequest searchRequest =
+                new SearchRequest(index).indicesOptions(IndicesOptions.lenientExpandOpen());
+        searchRequest
+                .source()
+                .query(QueryBuilders.termQuery(Constants.Q_SPACE_NAME, space.toString()))
+                .size(1);
+        this.client.search(
+                searchRequest,
+                ActionListener.wrap(
+                        response -> {
+                            if (response.getHits().getTotalHits().value() > 0) {
+                                listener.onResponse(true);
+                            } else {
+                                this.checkEngineIndexAsync(space, indices, idx + 1, listener);
+                            }
+                        },
+                        e -> {
+                            log.warn(Constants.W_LOG_CHECK_ENGINE_RESOURCES_FAILED, space, index, e.getMessage());
+                            this.checkEngineIndexAsync(space, indices, idx + 1, listener);
+                        }));
     }
 }
