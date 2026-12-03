@@ -266,7 +266,7 @@ percolator index mappings, and owns `.opensearch-sap-<logtype>-detectors-queries
 
 | Test class | Covers |
 | --- | --- |
-| `LogtestIT` | End-to-end REST workflow against a live test cluster (request validation, integration lookup, promote + logtest, response structure) and real percolation through the detection endpoint: exact-case matching, case-sensitivity, non-matching events, and rules reported as skipped |
+| `LogtestIT` | End-to-end REST workflow against a live test cluster (request validation, integration lookup, promote + logtest, response structure) and real percolation through the detection endpoint: exact-case matching, matching whatever the case, non-matching events, and rules reported as skipped |
 
 Integration tests extend `ContentManagerRestTestCase` and run against a real OpenSearch cluster.
 Since the Wazuh Engine is not available in the test environment, engine-dependent tests validate
@@ -303,5 +303,5 @@ compiles rules with the same backend.
 2. Render it in `OSQueryBackend`, and pin the generated query in `QueryBackendTests`.
 3. Cover it end to end in `LogtestIT` (detection endpoint) so the percolate path is exercised.
 4. Update the Sigma rules doc ([Sigma Rules](../../ref/modules/ruleset-management/rules.md)),
-   including the case-sensitivity behaviour.
+   including how the modifier behaves with the case of a value.
 
