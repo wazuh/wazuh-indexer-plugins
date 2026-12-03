@@ -1384,6 +1384,10 @@ paths:
 
         A space can be promoted regardless of its policy's `enabled` value — promoting a space
         whose policy has `enabled: false` is expected behavior, not an error condition.
+
+        A promotion to `custom` that would leave a running detector without enabled rules, by
+        disabling or deleting its last enabled Custom rule, is rejected with `400`. A user detector
+        that also holds an enabled Standard rule keeps running, so it does not block the promotion.
       operationId: promote
       requestBody:
         required: true
