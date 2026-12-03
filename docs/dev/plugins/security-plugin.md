@@ -1,6 +1,6 @@
 # Wazuh Indexer Security plugin — development guide
 
-This document describes the `wazuh-indexer-security` repository: what the fork is for, how it is laid out, how to build and test it, and how a change travels from a fix to a Wazuh Indexer package. For the users and roles the packages ship, see [Default users and roles](security.md). For the user-facing documentation of the plugin, see the Reference Manual's [Security](../../ref/security/index.md) section.
+This document describes the `wazuh-indexer-security` repository: what the fork is for, how it is laid out, and how to build and test it. For the users and roles the packages ship, see [Default users and roles](security.md). For the user-facing documentation of the plugin, see the Reference Manual's [Security](../../ref/security/index.md) section.
 
 ## Overview
 
@@ -16,9 +16,9 @@ The fork differs from upstream in three ways a contributor meets right away:
 
 ## Why a fork
 
-Upstream releases the Security plugin together with each OpenSearch version, and a Wazuh Indexer release is pinned to one OpenSearch version. A fix the Wazuh Indexer needs before the next OpenSearch bump can only ship through a build of our own. The fork carries such fixes, with the upstream test suite run on each, until the OpenSearch version they were merged into reaches the Wazuh Indexer.
+Upstream releases the Security plugin together with each OpenSearch version, and a Wazuh Indexer release is pinned to one OpenSearch version. A fix the Wazuh Indexer needs before the next OpenSearch bump can only ship through a build of our own. The fork carries such fixes, with the upstream test suite run on each.
 
-The rule for fixes is upstream first: every fix in the fork has an upstream pull request, or a report through the OpenSearch private security channel when it fixes a vulnerability, and is dropped once the OpenSearch version that contains it reaches the Wazuh Indexer. The fork also carries a small number of Wazuh-specific changes that never go upstream: the adaptations listed above (the plugin name, its version and the configuration directory) and features the Wazuh product needs, such as the dashboard session timeout of the dynamic configuration. Each of those is marked in the code with a `Wazuh (<issue>)` comment, so that whoever re-cuts the branch at the next OpenSearch bump can tell what to carry over from what to drop.
+The fork also carries the Wazuh-specific changes: the adaptations listed above (the plugin name, its version and the configuration directory) and features the Wazuh product needs, such as the dashboard session timeout of the dynamic configuration.
 
 ## Repository layout
 
@@ -35,7 +35,7 @@ The rule for fixes is upstream first: every fix in the fork has an upstream pull
 
 ## Branches and versions
 
-The repository follows the branching of the other forks: one branch per Wazuh version under development (`5.0.0`) plus `main`. Each branch is cut from the upstream tag of the OpenSearch version that Wazuh version ships (`3.6.0.0` for 5.0.0, which runs OpenSearch 3.6.0) and carries the Wazuh adaptations and the patches on top of it.
+The repository follows the branching of the other forks: one branch per Wazuh version under development (`5.0.0`) plus `main`. Each branch is cut from the upstream tag of the OpenSearch version that Wazuh version ships (`3.6.0.0` for 5.0.0, which runs OpenSearch 3.6.0) and carries the Wazuh changes on top of it. When the Wazuh Indexer moves to a new OpenSearch version, the branch is re-cut from the new upstream tag and the Wazuh changes are applied on top of it, the same procedure the other forks follow; the repository's "Compatibility request" issue template tracks it.
 
 Two versions matter when building:
 
@@ -84,16 +84,6 @@ Formatting and static analysis:
 ./gradlew spotlessCheck          # or spotlessApply to fix
 ./gradlew checkstyleMain checkstyleTest checkstyleIntegrationTest spotbugsMain
 ```
-
-## Carrying a patch
-
-1. Open the upstream pull request first, or send the report through the OpenSearch private security channel if the change fixes a vulnerability. Link it from the Wazuh issue.
-2. Branch from the version branch (`5.0.0`), apply the change with `git cherry-pick -x` when it already exists upstream, or write it against the branch when it does not. Mark a change that is not meant to go upstream with a `Wazuh (<issue>)` comment at every place it touches.
-3. Add the tests the change needs; the upstream suites must still pass.
-4. Add the `CHANGELOG.md` entry, linking the Wazuh issue.
-5. Open the pull request against the version branch. The checks on the repository are the ones every indexer repository has: signed commits, a `@wazuh.com` author, a changelog entry (or the `no-changelog` label) and the test Workflow. CodeQL runs weekly, not on pull requests.
-
-When the Wazuh Indexer moves to a new OpenSearch version, the branch is re-cut from the new upstream tag and the patches upstream has not yet released are cherry-picked onto it, the same procedure the other forks follow; the repository's "Compatibility request" issue template tracks it. A patch that upstream has released by then is dropped. The Wazuh-specific changes, the ones marked with a `Wazuh (<issue>)` comment, are always carried over, since they never go upstream.
 
 ## Continuous integration
 
