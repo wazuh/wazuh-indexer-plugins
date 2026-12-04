@@ -168,7 +168,7 @@ jobs:
           # (the plugin in the container reports the same plain version to it).
           version=$(jq -r '.version' VERSION.json)
           wget -q -O /tmp/download_snapshots.sh \
-            https://raw.githubusercontent.com/wazuh/wazuh-indexer/refs/tags/v5.0.0-rc3/build-scripts/download_snapshots.sh
+            https://raw.githubusercontent.com/wazuh/wazuh-indexer/refs/heads/5.0.0/build-scripts/download_snapshots.sh
           bash /tmp/download_snapshots.sh \
             --env "https://api.cloud.wazuh.com/api/v1" \
             --version "$version" \
