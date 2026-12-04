@@ -265,7 +265,7 @@ The optional `trace_level` field controls how much detail the Engine returns (`N
 If the results aren't what you expect:
 
 1. **Decoder not matching?** Check `asset_traces` — if your decoder isn't listed, review the `check` conditions. Use `trace_level: ALL` to see which decoders were attempted.
-2. **Rule not matching?** Compare the normalized event fields with your rule's `detection` block. Field names must match exactly. String values match whatever their case, unless the rule uses the `cased` modifier or a regular expression (`|re`), which keep the case.
+2. **Rule not matching?** Compare the normalized event fields with your rule's `detection` block. Field names must match exactly. String values match whatever their case, unless the rule uses the `cased` modifier or a regular expression (`|re`), which keep the case. A regular expression with the `i` flag (`|re|i`) matches whatever the case.
 3. **Unexpected matches?** Review `matched_conditions`: it lists the conditions this event
    satisfies, so it shows what in the event triggered the rule rather than restating the rule.
 

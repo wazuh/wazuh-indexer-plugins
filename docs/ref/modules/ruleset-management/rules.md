@@ -262,7 +262,7 @@ Values match **whatever their case**, as in Sigma. This applies to plain equalit
 | `process.command_line\|re: "-Encoded"` | `-Encoded` only: a regular expression keeps the case |
 | `process.command_line\|re\|i: "-encoded"` | `-encoded`, `-Encoded`, `-ENCODED` |
 
-Detectors and log test match the same way. After an upgrade, no action is needed: the indexer compiles the custom rules again and moves the custom detectors to the new matching when it starts, and the Standard rules and detectors come up to date with the Standard content.
+Detectors and log test match the same way. After an upgrade, no action is needed: the indexer compiles the custom rules again and moves the custom detectors to the new matching when it starts, and the Standard rules and detectors come up to date when the Standard content is loaded again. Until then, the Standard detectors keep matching with the case, while log test already matches whatever the case, so the two can give different results for the same Standard rule.
 
 ##### Rules written for 5.0
 
@@ -272,6 +272,7 @@ In 5.0, values matched with their case. A rule written for 5.0 keeps working, bu
 |---|---|---|
 | A plain value, `contains`, `startswith`, `endswith`, a wildcard value or a keyword | The value in its exact case | The value in any case: every event that matched still matches, and so does the same value in another case |
 | `re` | The pattern with its case | The same: no change |
+| `re` with an inline group, such as `(?i)` or `(?:...)` | Accepted | Refused when the rule is saved: rewrite the group before editing the rule (`\|re\|i` instead of `(?i)`) |
 | A value under `not`, such as `selection and not filter` with `filter: user.name: BackupAdmin` | Excludes `BackupAdmin` only, so `backupadmin` passes the filter | Excludes the value in any case, so `backupadmin` no longer passes it |
 | An aggregation, such as `count() by user.name` | Values with their case | The same: aggregations search the events directly |
 
@@ -360,7 +361,7 @@ Inline groups that start with `(?`, such as the flags `(?i)`, non-capturing grou
 
 #### `cased`
 
-Matches the value with its case. Without it, values match whatever their case (see [Case sensitivity](#case-sensitivity)). It applies to string values, with any of the modifiers above, in any order:
+Matches the value with its case. Without it, values match whatever their case (see [Case sensitivity](#case-sensitivity)). It applies to string values, with any of the modifiers above except `re`, in any order. A regular expression already keeps the case, and `re|cased` is refused:
 
 ```yaml
 process.command_line|contains|cased: "-EncodedCommand"
