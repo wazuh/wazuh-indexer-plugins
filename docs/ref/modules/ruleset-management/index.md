@@ -11,7 +11,7 @@ The Ruleset Management plugin runs inside the Wazuh Indexer and operates as an O
 - **Integration**: a data source and the content that detects on it, delivered by the Wazuh CTI catalog: `aws`, `windows`, `suricata`, and so on. Each integration has a category, which names the data streams its events and findings are written to. Integrations are what the upstream OpenSearch plugin calls log types.
 - **Detector**: evaluates the events of one integration against a set of Sigma rules on a schedule, and records a finding for every event that matches. Wazuh provides one **standard detector** per integration, provisioned from the CTI catalog; users can also create their own.
 - **Rule**: a Sigma detection rule. Standard rules come from the CTI catalog, custom rules are user-created. See [Sigma rules](rules.md).
-- **Space**: the origin of a piece of content, either **Standard** (CTI-provided) or **Custom** (user-created). A single detector references rules from one space only, see [Detector rule space restriction](#detector-rule-space-restriction).
+- **Space**: the origin of a piece of content, either **Standard** (CTI-provided) or **Custom** (user-created). A standard detector references the rules of one space only; a detector a user creates can combine both, see [Combining Standard and Custom rules](#combining-standard-and-custom-rules).
 - **Finding**: the record that an event matched a rule, carrying the triggering event in full together with the relevant fields of the rule. One is written to `wazuh-findings-v5-{category}*` for every match, and that document is what the Wazuh Dashboard reads and [case management](case-management.md) triages, through status, severity, priority and comments held on it. See [Wazuh enriched findings](#wazuh-enriched-findings) for how it is assembled.
 - **Trigger**: a condition on a detector that decides which findings are escalated, together with the actions that deliver a notification through the [Notifications](../notifications/index.md) plugin.
 - **Alert**: the record created when a trigger condition is met, stored in `.opensearch-sap-{integration}-alerts*`.
@@ -19,15 +19,63 @@ The Ruleset Management plugin runs inside the Wazuh Indexer and operates as an O
 
 > **Note:** the standard threat detectors Wazuh provides do not include alerting triggers. They record detections as findings; no alert is raised, and no notification channel is called. Triggers and alerts are available to detectors that users create.
 
-## Detector rule space restriction
+## Combining Standard and Custom rules
 
-A detector can only reference rules from a single space type — either **Standard** (pre-packaged Sigma rules) or **Custom** (user-promoted rules) — never both simultaneously. This applies to both detector creation and update operations.
+A detector a user creates can hold **Standard** rules in `pre_packaged_rules` and **Custom** rules (rules promoted to the Custom space) in `custom_rules` at the same time. Both lists are compiled into the detector's single monitor, so one detector runs them all on the same schedule.
 
-When the restriction is violated, the API returns `400 Bad Request`.
+This is how one Standard rule is replaced while the rest of the integration keeps receiving CTI updates: [stop the standard detector](#enabling-and-disabling-detectors) of the integration, promote a fixed copy of the rule to the Custom space, and create one detector with every Standard rule of the integration except the replaced one, plus the fixed copy.
+
+```bash
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
+  "https://127.0.0.1:9200/_plugins/_security_analytics/detectors" \
+  -H 'Content-Type: application/json' -d '{
+    "name": "apache-http-tuned",
+    "detector_type": "apache-http",
+    "type": "detector",
+    "enabled": true,
+    "schedule": { "period": { "interval": 1, "unit": "MINUTES" } },
+    "triggers": [],
+    "inputs": [{
+      "detector_input": {
+        "description": "Standard apache-http rules, one of them replaced",
+        "indices": ["wazuh-events-v5-applications"],
+        "pre_packaged_rules": [{ "id": "<standard_rule_id_1>" }, { "id": "<standard_rule_id_2>" }],
+        "custom_rules": [{ "id": "<custom_rule_id_1>" }]
+      }
+    }]
+  }'
+```
+
+- **Which rules go where.**
+  - `pre_packaged_rules` takes Standard rules of the detector's integration (`detector_type`), by their id. The standard detector of an integration has the integration's id and already lists every Standard rule of it, so its `pre_packaged_rules` is the list to start from: `GET /_plugins/_security_analytics/detectors/<integration_id>`.
+  - `custom_rules` takes rules promoted to the Custom space, by their Content Manager id. Only their Custom copy runs: a rule that is only in the Draft or Test space does not run. A request where none of the listed Custom rules is in the Custom space is rejected with `400 Bad Request`.
+- **Ids that match no rule.** A listed id that matches no rule (a Standard rule of another integration, a rule not yet promoted to Custom, or an id that does not exist) is saved but never runs, and the request is not rejected while the detector holds at least one rule that runs. Such an entry is stored with its `id` only, without `integration` and `space`. Check the stored detector after saving it.
+- **Where each rule comes from.** Each rule found when the detector is saved carries the `integration` it belongs to and its `space` (`standard` or `custom`). Ruleset Management fills them in every time the detector is saved and ignores any value sent in the request. A detector saved before 5.1.0 gets them on its next update.
+
+  ```json
+  "pre_packaged_rules": [{ "id": "<standard_rule_id_1>", "integration": "apache-http", "space": "standard" }],
+  "custom_rules": [{ "id": "<custom_rule_id_1>", "integration": "apache-http-custom", "space": "custom" }]
+  ```
+
+- **When a Custom rule changes.** A promotion that disables a Custom rule leaves it in `custom_rules`, where it stops matching until a later promotion enables it again. A promotion that deletes it removes it from `custom_rules`. In both cases the detector keeps running its other rules. A promotion is not refused when it disables or deletes the last enabled rule of a running detector: the detector stays enabled and produces no findings until one of its rules is enabled again, and then resumes without being updated. While none of its rules is enabled, updating the detector is rejected with `400 Bad Request` and `Detector must have at least one enabled rule matching its type. If all of its rules are disabled, enable one before saving.`
+- **Telling the rules apart in a finding.** The `wazuh.rule.id` of a finding from a Standard rule is the rule's id. For a Custom rule it is the id of the rule's copy in Ruleset Management, not its Content Manager id. `wazuh.space` in a finding comes from the event, not from the rule, so it does not tell them apart either. The copy holds the Content Manager id in `rule.document.id`:
+
+  ```bash
+  curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
+    "https://127.0.0.1:9200/_plugins/_security_analytics/rules/_search?pre_packaged=false" \
+    -H 'Content-Type: application/json' \
+    -d '{ "_source": ["rule.document.id", "rule.space"], "query": { "ids": { "values": ["<finding_rule_id>"] } } }'
+  ```
+
+- **Where findings go.** As for any detector: `detector_type` names the `.opensearch-sap-<type>-*` findings and alerts indices, and [Wazuh enriched findings](#wazuh-enriched-findings) are written to the data stream of the event's `wazuh.integration.category`.
+- **Rule limit.** `plugins.security_analytics.max_rules_per_detector` counts the rules of both lists together, see [Detector constraints](#detector-constraints).
+- **Standard detectors are not affected.** The standard detectors the Content Manager provisions keep the rules of one space, and still accept only [enabling and disabling](#enabling-and-disabling-detectors). Adding a Custom rule to one is rejected with `400 Bad Request`.
+
+> **Note:** a CTI update rebuilds the standard detectors only. A user detector that holds Standard rules keeps running the version of each rule it had when it was last saved, until it is updated. Updating it with the same body, `PUT /_plugins/_security_analytics/detectors/{detector_id}`, rebuilds it with the current version of its rules.
 
 ## Detector constraints
 
-- **Max rules per detector** — each detector input can reference at most `plugins.security_analytics.max_rules_per_detector` rules (custom or pre-packaged), default `50`. Requests that exceed this limit are rejected with HTTP 400. Detectors created by the Content Manager plugin are not limited.
+- **Max rules per detector** — each detector input can reference at most `plugins.security_analytics.max_rules_per_detector` rules, default `50`, counting its custom and pre-packaged rules together. Requests that exceed this limit are rejected with HTTP 400. Detectors created by the Content Manager plugin are not limited. A user detector that copies the rules of a larger integration, for example to [replace one of them](#combining-standard-and-custom-rules), needs the setting raised first.
 - **Max detectors** — at most `plugins.security_analytics.max_detectors` user-created detectors are allowed, default `10`. Detectors created by the Content Manager plugin do not count towards this limit.
 
 Both limits are dynamic and enforced at the transport layer, on every detector creation and update path. Neither applies to the standard detectors the Content Manager creates from CTI content, which reaches every deployment with the default values. Both accept any value from `0` upwards; there is no hard-coded ceiling. See [Configuration](configuration.md) for details.
@@ -36,13 +84,22 @@ Both limits are dynamic and enforced at the transport layer, on every detector c
 
 A standard detector accepts one user change and one only: switching `enabled` on or off. Every other field is owned by the CTI catalog and is rejected with `400 Bad Request` and `Standard detectors cannot be modified by users. Only enabling or disabling is allowed.` A standard detector also cannot be deleted; the API answers `400 Bad Request` with `Standard detectors cannot be deleted by users.`
 
+The request body is the detector as `GET` returns it, under `detector`, with `enabled` changed and without `last_update_time` and `enabled_time`:
+
 ```bash
 # Disable a detector (as an administrator)
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD \
+  "https://127.0.0.1:9200/_plugins/_security_analytics/detectors/<detector_id>" \
+  | jq '.detector | del(.last_update_time, .enabled_time) | .enabled = false' \
+  > detector-with-enabled-false.json
+
 curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X PUT \
   "https://127.0.0.1:9200/_plugins/_security_analytics/detectors/<detector_id>" \
   -H 'Content-Type: application/json' \
   --data-binary @detector-with-enabled-false.json
 ```
+
+Set `.enabled = true` to enable it again.
 
 > **Note:** the detector API returns `last_update_time` and `enabled_time` as ISO-8601 strings but expects epoch milliseconds on write. Sending back an unmodified response body fails with `illegal_argument_exception: For input string: "..."`, which is a parse error, not a permission one.
 
@@ -120,5 +177,5 @@ See [Architecture](architecture.md) for the data flow, and the development guide
 Most endpoints (detectors, alerts, findings, correlations, and integrations — `logtype` in the upstream API) are inherited from the upstream OpenSearch Security Analytics plugin — see the [OpenSearch API reference](https://opensearch.org/docs/3.6/security-analytics/api-tools/) for those. Wazuh-specific additions and modifications:
 
 - **Case management update** (`PUT /_plugins/_security_analytics/findings/_update`) — see [Case management](case-management.md).
-- **Detector rule-space restriction** and the **per-detector rule and detector-count limits** — see [Detector rule space restriction](#detector-rule-space-restriction) and [Detector constraints](#detector-constraints) above.
+- **Standard and Custom rules in one detector** and the **per-detector rule and detector-count limits** — see [Combining Standard and Custom rules](#combining-standard-and-custom-rules) and [Detector constraints](#detector-constraints) above.
 - **Detector updates** (`PUT /_plugins/_security_analytics/detectors/{detector_id}`) — a detector provisioned from the CTI catalog accepts a change to `enabled` and nothing else, since each content update rebuilds it from the catalog. See [Enabling and disabling detectors](#enabling-and-disabling-detectors) for who may do it and what a disabled detector costs.

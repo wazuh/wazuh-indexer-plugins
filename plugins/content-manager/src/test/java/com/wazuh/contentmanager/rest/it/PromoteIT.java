@@ -349,10 +349,10 @@ public class PromoteIT extends ContentManagerRestTestCase {
     }
 
     // ========================
-    // POST Promote - Detector guard
+    // POST Promote - Many rules and a running detector
     // ========================
 
-    /** Security Analytics detectors index, read by the promotion's detector guard. */
+    /** Security Analytics detectors index. */
     private static final String DETECTORS_INDEX = ".opensearch-sap-detectors-config";
 
     /**
@@ -362,22 +362,16 @@ public class PromoteIT extends ContentManagerRestTestCase {
     private static final int MANY_RULES = 300;
 
     /**
-     * Promote from test to custom a changeset whose rule count used to break the detector guard
-     * (wazuh-indexer#1945).
+     * Promote from test to custom a changeset with many rules, while an enabled detector references
+     * one of them (wazuh-indexer#1945).
      *
-     * <p>The guard queried the detectors with one clause per promoted rule id against {@code
-     * custom_rules.id}, a {@code text} field that splits each UUID into several terms. Past about 200
-     * rules the query exceeded {@code indices.query.bool.max_clause_count}, failed on every shard and
-     * the promotion was refused with a bare {@code Internal Server Error}.
-     *
-     * <p>Verifies, with an enabled detector referencing one of the rules:
+     * <p>Verifies:
      *
      * <ul>
      *   <li>Promoting the rules to custom succeeds and they reach the custom space.
-     *   <li>Promoting the deletion of all of them is rejected with 400, naming the detector: the
-     *       guard still sees the detector however many rules the changeset carries. A lookup that
-     *       silently found no detector would let this through.
-     *   <li>Once the detector is gone, the same deletion goes through.
+     *   <li>Promoting the deletion of all of them also succeeds, although the detector is left
+     *       without enabled rules: that is the user's choice, and the detector simply produces no
+     *       findings.
      * </ul>
      *
      * @throws IOException On communication error
@@ -399,7 +393,7 @@ public class PromoteIT extends ContentManagerRestTestCase {
                     this.makeRequest("POST", PluginSettings.PROMOTE_URI, draftPayload);
             assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(draftPromoteResponse));
 
-            // The guard only runs its query when the detectors index exists and holds a detector.
+            // A running detector referencing one of the rules does not block the promotions.
             createdDetectorsIndex = this.createDetectorsIndex();
             this.indexDetector("promote-many-rules-detector", ruleIds.get(0));
 
@@ -411,7 +405,7 @@ public class PromoteIT extends ContentManagerRestTestCase {
             this.assertResourceExistsInSpace(
                     Constants.INDEX_RULES, ruleIds.get(MANY_RULES - 1), "custom");
 
-            // Deleting every rule would leave the detector with none enabled.
+            // Deleting every rule leaves the detector with none enabled, and is let through.
             for (String ruleId : ruleIds) {
                 this.deleteResource(PluginSettings.RULES_URI, ruleId);
             }
@@ -421,24 +415,6 @@ public class PromoteIT extends ContentManagerRestTestCase {
                     this.getStatusCode(
                             this.makeRequest("POST", PluginSettings.PROMOTE_URI, draftRemovalPayload)));
 
-            String testRemovalPayload = this.buildPromotionPayload("test");
-            ResponseException rejected =
-                    expectThrows(
-                            ResponseException.class,
-                            () -> this.makeRequest("POST", PluginSettings.PROMOTE_URI, testRemovalPayload));
-            assertEquals(
-                    RestStatus.BAD_REQUEST.getStatus(),
-                    rejected.getResponse().getStatusLine().getStatusCode());
-            assertEquals(
-                    String.format(
-                            Locale.ROOT,
-                            Constants.E_400_PROMOTION_EMPTIES_DETECTOR,
-                            ruleIds.get(0),
-                            "promote-many-rules-detector"),
-                    this.responseAsJson(rejected.getResponse()).path("message").asText());
-            this.assertResourceExistsInSpace(Constants.INDEX_RULES, ruleIds.get(0), "custom");
-
-            this.deleteDetector("promote-many-rules-detector");
             Response removed =
                     this.makeRequest("POST", PluginSettings.PROMOTE_URI, this.buildPromotionPayload("test"));
             assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(removed));

@@ -19,13 +19,9 @@ package com.wazuh.contentmanager.transport;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import org.apache.lucene.search.IndexSearcher;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.OpenSearchStatusException;
-import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchRequest;
-import org.opensearch.action.search.SearchResponse;
-import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
@@ -62,7 +58,6 @@ import com.wazuh.contentmanager.action.PostPromoteRequest;
 import com.wazuh.contentmanager.action.ReloadEngineContentAction;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
-import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService.DetectorRules;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
 import com.wazuh.contentmanager.engine.service.EngineService;
@@ -82,33 +77,40 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * Unit tests for {@link TransportPostPromoteAction}: the detector guard, the policy id check, the
- * check of each change against the spaces, request body validation, and the Security Analytics sync
- * of the consolidation phase.
+ * Unit tests for {@link TransportPostPromoteAction}: the policy id check, the check of each change
+ * against the spaces, request body validation, and the Security Analytics sync of the consolidation
+ * phase.
  */
 public class TransportPostPromoteActionTests extends OpenSearchTestCase {
 
-    /** A test to custom promotion carrying one rule, so the detector guard runs. */
+    /** A test to custom promotion that disables rule r1. */
     private static final String TEST_TO_CUSTOM_BODY =
             "{\"space\":\"test\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
-                    + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"add\",\"id\":\"r1\"}]}}";
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"update\",\"id\":\"r1\"}]}}";
 
-    /** Runs a test to custom promotion whose detector lookup fails with {@code failure}. */
+    /**
+     * A promotion into custom goes straight to the gathering phase without reading any detector.
+     * Disabling or deleting the last enabled rule of a running detector is the user's choice: the
+     * detector produces no findings until one of its rules is enabled again, and the promotion is not
+     * refused for it.
+     */
     @SuppressWarnings("unchecked")
-    private MessageStatusResponse promoteWithFailingDetectorLookup(Exception failure) {
+    public void testPromotionToCustomDoesNotReadDetectors() {
         Client client = mock(Client.class);
+        SpaceService spaceService = mock(SpaceService.class);
         doAnswer(
                         invocation -> {
-                            ((ActionListener<SearchResponse>) invocation.getArguments()[1]).onFailure(failure);
+                            ((ActionListener<Map<String, Object>>) invocation.getArguments()[1])
+                                    .onFailure(new IllegalArgumentException(REACHED_PAYLOAD_BUILD));
                             return null;
                         })
-                .when(client)
-                .search(any(SearchRequest.class), any(ActionListener.class));
+                .when(spaceService)
+                .getPolicy(anyString(), any(ActionListener.class));
         TransportPostPromoteAction action =
                 new TransportPostPromoteAction(
                         mock(TransportService.class),
                         mock(ActionFilters.class),
-                        mock(SpaceService.class),
+                        spaceService,
                         mock(EngineService.class),
                         mock(SecurityAnalyticsService.class),
                         client);
@@ -118,123 +120,10 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 mock(Task.class),
                 new PostPromoteRequest(TEST_TO_CUSTOM_BODY),
                 ActionListener.wrap(response::set, e -> fail(e.getMessage())));
-        return response.get();
-    }
 
-    /**
-     * A guard that could not read the detectors refuses the promotion with the root cause named, not
-     * with a bare "Internal Server Error." that needs the Indexer logs to diagnose
-     * (wazuh-indexer#1945).
-     */
-    public void testDetectorLookupFailureNamesTheRootCause() {
-        MessageStatusResponse response =
-                promoteWithFailingDetectorLookup(
-                        new SearchPhaseExecutionException(
-                                "query",
-                                "all shards failed",
-                                new ShardSearchFailure[] {
-                                    new ShardSearchFailure(new IndexSearcher.TooManyClauses())
-                                }));
-
-        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
-        assertEquals(
-                String.format(Locale.ROOT, Constants.E_500_DETECTOR_GUARD_FAILED, "too_many_clauses"),
-                response.getMessage());
-    }
-
-    /** A permission failure while reading the detectors keeps its own status and message. */
-    public void testDetectorLookupSecurityFailureKeepsItsStatus() {
-        MessageStatusResponse response =
-                promoteWithFailingDetectorLookup(
-                        new OpenSearchSecurityException("no permissions", RestStatus.FORBIDDEN));
-
-        assertEquals(RestStatus.FORBIDDEN, response.getStatus());
-        assertEquals("no permissions", response.getMessage());
-    }
-
-    private static DetectorRules detector(String name, String... ruleIds) {
-        return new DetectorRules(name, name, true, List.of(ruleIds));
-    }
-
-    /** Nothing would be emptied, so the promotion proceeds. */
-    public void testNoRejectionWhenEveryDetectorKeepsARule() {
-        String message =
-                TransportPostPromoteAction.rejectionMessage(
-                        List.of(detector("keeps-one", "a", "b")),
-                        Map.of("a", true, "b", true),
-                        Map.of("a", false),
-                        Set.of());
-
-        assertNull(message);
-    }
-
-    /** A single emptied detector keeps the singular wording, naming the rule and the detector. */
-    public void testSingleDetectorIsNamedWithItsRule() {
-        String message =
-                TransportPostPromoteAction.rejectionMessage(
-                        List.of(detector("critical", "a")), Map.of("a", true), Map.of("a", false), Set.of());
-
-        assertNotNull(message);
-        assertTrue(message, message.contains("detector [critical]"));
-        assertTrue(message, message.contains("Rule [a]"));
-        assertFalse(message, message.contains("detectors"));
-    }
-
-    /**
-     * A promotion carrying several rule changes can empty several detectors at once, each through a
-     * different rule. All of them must be reported, so the user is not left fixing one per attempt.
-     */
-    public void testEveryEmptiedDetectorIsReportedWithItsOwnRule() {
-        String message =
-                TransportPostPromoteAction.rejectionMessage(
-                        List.of(detector("config-critical", "a"), detector("audit-critical", "b")),
-                        Map.of("a", true, "b", true),
-                        Map.of("a", false, "b", false),
-                        Set.of());
-
-        assertNotNull(message);
-        assertTrue(message, message.contains("2 detectors"));
-        assertTrue(message, message.contains("[audit-critical] by disabling rule [b]"));
-        assertTrue(message, message.contains("[config-critical] by disabling rule [a]"));
-    }
-
-    /** Detectors that survive the promotion are left out of the message. */
-    public void testSurvivingDetectorsAreNotReported() {
-        String message =
-                TransportPostPromoteAction.rejectionMessage(
-                        List.of(detector("survives", "a", "b"), detector("emptied", "a")),
-                        Map.of("a", true, "b", true),
-                        Map.of("a", false),
-                        Set.of());
-
-        assertNotNull(message);
-        assertTrue(message, message.contains("detector [emptied]"));
-        assertFalse(message, message.contains("survives"));
-    }
-
-    /**
-     * The listing is ordered by detector name, so the same promotion always reports the same text.
-     */
-    public void testListingIsDeterministic() {
-        List<DetectorRules> oneOrder = List.of(detector("zeta", "a"), detector("alpha", "b"));
-        List<DetectorRules> otherOrder = List.of(detector("alpha", "b"), detector("zeta", "a"));
-        Map<String, Boolean> current = Map.of("a", true, "b", true);
-        Map<String, Boolean> incoming = Map.of("a", false, "b", false);
-
-        assertEquals(
-                TransportPostPromoteAction.rejectionMessage(oneOrder, current, incoming, Set.of()),
-                TransportPostPromoteAction.rejectionMessage(otherOrder, current, incoming, Set.of()));
-    }
-
-    /** A removal is reported as the culprit just like a disable. */
-    public void testRemovedRuleIsReportedAsTheCulprit() {
-        String message =
-                TransportPostPromoteAction.rejectionMessage(
-                        List.of(detector("critical", "a")), Map.of("a", true), Map.of(), Set.of("a"));
-
-        assertNotNull(message);
-        assertTrue(message, message.contains("Rule [a]"));
-        assertTrue(message, message.contains("detector [critical]"));
+        verify(spaceService).getPolicy(eq("test"), any(ActionListener.class));
+        verify(client, never()).search(any(SearchRequest.class), any(ActionListener.class));
+        assertNotNull(response.get());
     }
 
     // ── Policy id validation (wazuh-indexer#2006) ────────────────────────────
@@ -1070,8 +959,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
      *
      * @param engineResources whether the test space holds Engine resources, so that a promotion to it
      *     loads the Engine.
-     * @param ruleDetectors the detectors that use each rule; the detector guard finds no detector it
-     *     would empty.
+     * @param ruleDetectors the detectors that use each rule.
      * @param detectorReadFailure the failure of reading the detectors of the removed rules, or {@code
      *     null}.
      */
@@ -1206,15 +1094,6 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 .addRuleToDetectors(anyString(), any(), any());
 
         DetectorLookupService detectorLookup = mock(DetectorLookupService.class);
-        doAnswer(
-                        invocation -> {
-                            invocation
-                                    .<ActionListener<List<DetectorLookupService.DetectorRules>>>getArgument(1)
-                                    .onResponse(List.of());
-                            return null;
-                        })
-                .when(detectorLookup)
-                .findDetectorsUsingRules(any(), any());
         doAnswer(
                         invocation -> {
                             Set<String> ruleIds = invocation.getArgument(0);

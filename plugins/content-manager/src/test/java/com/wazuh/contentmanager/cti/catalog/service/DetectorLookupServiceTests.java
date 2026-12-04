@@ -24,9 +24,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.query.IdsQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
-import org.opensearch.index.query.NestedQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
-import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.test.OpenSearchTestCase;
@@ -35,13 +33,11 @@ import org.junit.Before;
 
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
-import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.utils.Constants;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -96,15 +92,15 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
                 .search(any(SearchRequest.class), any(ActionListener.class));
     }
 
-    /** Enabled detectors referencing one of the requested rules are returned with their rule ids. */
-    public void testFindDetectorsUsingRulesReturnsRuleIds() {
+    /** Detectors referencing one of the requested rules are returned with their rule ids. */
+    public void testFindAllDetectorsUsingRulesReturnsRuleIds() {
         stubSearch(
                 searchResponseOf(
                         "{\"detector\":{\"name\":\"d1\",\"enabled\":true,\"inputs\":[{\"detector_input\":"
                                 + "{\"custom_rules\":[{\"id\":\"r1\"},{\"id\":\"r2\"}]}}]}}"));
 
         AtomicReference<List<DetectorLookupService.DetectorRules>> result = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
 
         assertEquals(1, result.get().size());
@@ -112,32 +108,18 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
         assertEquals(List.of("r1", "r2"), result.get().get(0).ruleIds());
     }
 
-    /** Disabled detectors are filtered out: a stopped detector needs no protection. */
-    public void testFindDetectorsUsingRulesSkipsDisabledOnes() {
-        stubSearch(
-                searchResponseOf(
-                        "{\"detector\":{\"name\":\"off\",\"enabled\":false,\"inputs\":[{\"detector_input\":"
-                                + "{\"custom_rules\":[{\"id\":\"r1\"}]}}]}}"));
-
-        AtomicReference<List<DetectorLookupService.DetectorRules>> result = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
-                Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
-
-        assertTrue(result.get().isEmpty());
-    }
-
     /**
-     * The search reads every enabled detector, so detectors that reference none of the promoted rules
-     * come back too. Those must be discarded by the intersection check.
+     * The search reads every detector, so detectors that reference none of the promoted rules come
+     * back too. Those must be discarded by the intersection check.
      */
-    public void testFindDetectorsUsingRulesDiscardsOverMatches() {
+    public void testFindAllDetectorsUsingRulesDiscardsOverMatches() {
         stubSearch(
                 searchResponseOf(
                         "{\"detector\":{\"name\":\"unrelated\",\"enabled\":true,\"inputs\":[{\"detector_input\":"
                                 + "{\"custom_rules\":[{\"id\":\"other\"}]}}]}}"));
 
         AtomicReference<List<DetectorLookupService.DetectorRules>> result = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
 
         assertTrue(result.get().isEmpty());
@@ -149,7 +131,7 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
      * on every shard (wazuh-indexer#1945).
      */
     @SuppressWarnings("unchecked")
-    public void testFindDetectorsUsingRulesQueryDoesNotDependOnRuleIds() {
+    public void testFindAllDetectorsUsingRulesQueryDoesNotDependOnRuleIds() {
         AtomicReference<SearchRequest> captured = new AtomicReference<>();
         doAnswer(
                         invocation -> {
@@ -165,17 +147,10 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
         for (int i = 0; i < 1000; i++) {
             ruleIds.add(UUID.randomUUID().toString());
         }
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 ruleIds, ActionListener.wrap(r -> {}, e -> fail(e.getMessage())));
 
-        // Security Analytics maps "detector" as nested: a bare term query on detector.enabled would
-        // match no detector at all and let every promotion through unchecked.
         QueryBuilder query = captured.get().source().query();
-        assertTrue(query instanceof NestedQueryBuilder);
-        QueryBuilder inner = ((NestedQueryBuilder) query).query();
-        assertTrue(inner instanceof TermQueryBuilder);
-        assertEquals("detector.enabled", ((TermQueryBuilder) inner).fieldName());
-        assertEquals(true, ((TermQueryBuilder) inner).value());
         assertFalse(
                 "the query must not carry the rule ids",
                 query.toString().contains(ruleIds.iterator().next()));
@@ -228,10 +203,10 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
     }
 
     /**
-     * More enabled detectors than one search returns fails the lookup: the ones left out would
-     * otherwise go unchecked and the promotion could empty them.
+     * More detectors than one search returns fails the lookup: the rollback would otherwise miss the
+     * ones left out.
      */
-    public void testFindDetectorsUsingRulesFailsWhenResultIsTruncated() {
+    public void testFindAllDetectorsUsingRulesFailsWhenResultIsTruncated() {
         stubSearch(
                 searchResponseWithTotal(
                         Constants.MAX_RESULT_WINDOW + 1,
@@ -239,7 +214,7 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
                                 + "{\"custom_rules\":[{\"id\":\"r1\"}]}}]}}"));
 
         AtomicReference<Exception> failure = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 Set.of("r1"),
                 ActionListener.wrap(r -> fail("a truncated result must not be trusted"), failure::set));
 
@@ -247,9 +222,9 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
     }
 
     /** An empty id set short-circuits without querying. */
-    public void testFindDetectorsUsingRulesWithNoIds() {
+    public void testFindAllDetectorsUsingRulesWithNoIds() {
         AtomicReference<List<DetectorLookupService.DetectorRules>> result = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 Set.of(), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
 
         assertTrue(result.get().isEmpty());
@@ -259,11 +234,11 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
      * A cluster with no detectors yet answers with no hits, not with an error: the search is issued
      * with {@code LENIENT_EXPAND_OPEN}, which resolves a missing index to an empty result.
      */
-    public void testFindDetectorsUsingRulesToleratesMissingIndex() {
+    public void testFindAllDetectorsUsingRulesToleratesMissingIndex() {
         stubSearch(searchResponseOf());
 
         AtomicReference<List<DetectorLookupService.DetectorRules>> result = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
 
         assertTrue(result.get().isEmpty());
@@ -271,10 +246,10 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
 
     /**
      * Any other search failure is propagated. Returning an empty list would read as "no detector
-     * references these rules" and let a promotion through on a guard that never ran.
+     * references these rules", and a rollback would not add the rules back to them.
      */
     @SuppressWarnings("unchecked")
-    public void testFindDetectorsUsingRulesPropagatesSearchFailures() {
+    public void testFindAllDetectorsUsingRulesPropagatesSearchFailures() {
         doAnswer(
                         invocation -> {
                             ActionListener<SearchResponse> listener =
@@ -286,37 +261,12 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
                 .search(any(SearchRequest.class), any(ActionListener.class));
 
         AtomicReference<Exception> failure = new AtomicReference<>();
-        this.service.findDetectorsUsingRules(
+        this.service.findAllDetectorsUsingRules(
                 Set.of("r1"),
                 ActionListener.wrap(r -> fail("the failure should not be swallowed"), failure::set));
 
         assertNotNull(failure.get());
         assertEquals("shard failure", failure.get().getMessage());
-    }
-
-    /** Rule states are keyed by document id, defaulting to enabled when the field is absent. */
-    public void testFetchRuleEnabledStates() {
-        stubSearch(
-                searchResponseOf(
-                        "{\"document\":{\"id\":\"r1\",\"enabled\":false}}", "{\"document\":{\"id\":\"r2\"}}"));
-
-        AtomicReference<Map<String, Boolean>> result = new AtomicReference<>();
-        this.service.fetchRuleEnabledStates(
-                Set.of("r1", "r2"),
-                Space.CUSTOM,
-                ActionListener.wrap(result::set, e -> fail(e.getMessage())));
-
-        assertFalse(result.get().get("r1"));
-        assertTrue(result.get().get("r2"));
-    }
-
-    /** An empty id set short-circuits without querying. */
-    public void testFetchRuleEnabledStatesWithNoIds() {
-        AtomicReference<Map<String, Boolean>> result = new AtomicReference<>();
-        this.service.fetchRuleEnabledStates(
-                Set.of(), Space.CUSTOM, ActionListener.wrap(result::set, e -> fail(e.getMessage())));
-
-        assertTrue(result.get().isEmpty());
     }
 
     /** Builds a SearchResponse with one source-less hit per given document id. */

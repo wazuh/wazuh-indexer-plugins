@@ -1334,10 +1334,9 @@ paths:
         the promotion preview is stale, nothing is promoted and the answer is a single
         `400 Bad Request` naming every offending change and asking to refresh the preview with
         `GET /promote`. An `add` of an id the target space already holds answers `409 Conflict`,
-        but only when no change is missing from its space. Two rejections are answered on their
-        own, before this check: a policy `id` that does not match the source space policy (the
-        policy is not part of this check), and a promotion into `custom` that would leave a
-        detector without enabled rules. If a lookup fails during the check (for example, a shard
+        but only when no change is missing from its space. A policy `id` that does not match the
+        source space policy is answered on its own, before this check (the policy is not part of
+        this check). If a lookup fails during the check (for example, a shard
         is unavailable), the promotion answers an error instead of the `400` or `409`, usually
         `500`, and nothing is promoted.
 
@@ -1384,6 +1383,9 @@ paths:
 
         A space can be promoted regardless of its policy's `enabled` value — promoting a space
         whose policy has `enabled: false` is expected behavior, not an error condition.
+
+        A promotion to `custom` may disable or delete the last enabled rule of a running detector.
+        The detector keeps running and produces no findings until one of its rules is enabled again.
       operationId: promote
       requestBody:
         required: true
@@ -1402,8 +1404,7 @@ paths:
             Bad Request - invalid request body (including a missing or unpromotable `space`), a
             policy `id` that is not the source space policy's `document.id`, changes that do not
             match the spaces (an `add` or `update` of an id missing from the source space, an
-            `update` or `remove` of an id missing from the target space), a promotion into
-            `custom` that would leave a detector without enabled rules, or Engine validation
+            `update` or `remove` of an id missing from the target space), or Engine validation
             failure. Nothing is promoted.
           content:
             application/json:
