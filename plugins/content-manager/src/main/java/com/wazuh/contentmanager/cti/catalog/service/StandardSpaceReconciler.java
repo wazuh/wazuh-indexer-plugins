@@ -552,7 +552,7 @@ class StandardSpaceReconciler {
      *
      * <p>Used where the index cannot be paged on, and for the detectors, which carry no sortable id
      * field: theirs is the document {@code _id}. A result that does not fit one search is reported as
-     * a failure rather than used in part, as {@code DetectorLookupService.findDetectorsUsingRules}
+     * a failure rather than used in part, as {@code DetectorLookupService.findAllDetectorsUsingRules}
      * does.
      *
      * @param index the index to read.

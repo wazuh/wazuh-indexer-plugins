@@ -57,7 +57,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
   "custom_rules": [{ "id": "<custom_rule_id_1>", "integration": "apache-http-custom", "space": "custom" }]
   ```
 
-- **When a Custom rule changes.** A promotion that disables a Custom rule leaves it in `custom_rules`, where it stops matching until a later promotion enables it again. A promotion that deletes it removes it from `custom_rules`. In both cases the detector keeps running its other rules.
+- **When a Custom rule changes.** A promotion that disables a Custom rule leaves it in `custom_rules`, where it stops matching until a later promotion enables it again. A promotion that deletes it removes it from `custom_rules`. In both cases the detector keeps running its other rules. A promotion is not refused when it disables or deletes the last enabled rule of a running detector: the detector stays enabled and produces no findings until one of its rules is enabled again, and then resumes without being updated. While none of its rules is enabled, updating the detector is rejected with `400 Bad Request` and `Detector must have at least one enabled rule matching its type. If all of its rules are disabled, enable one before saving.`
 - **Telling the rules apart in a finding.** The `wazuh.rule.id` of a finding from a Standard rule is the rule's id. For a Custom rule it is the id of the rule's copy in Ruleset Management, not its Content Manager id. `wazuh.space` in a finding comes from the event, not from the rule, so it does not tell them apart either. The copy holds the Content Manager id in `rule.document.id`:
 
   ```bash
@@ -69,7 +69,6 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 
 - **Where findings go.** As for any detector: `detector_type` names the `.opensearch-sap-<type>-*` findings and alerts indices, and [Wazuh enriched findings](#wazuh-enriched-findings) are written to the data stream of the event's `wazuh.integration.category`.
 - **Rule limit.** `plugins.security_analytics.max_rules_per_detector` counts the rules of both lists together, see [Detector constraints](#detector-constraints).
-- **Promotions.** A promotion to Custom that would disable or delete every enabled Custom rule of a running detector is refused, unless the detector still holds an enabled Standard rule.
 - **Standard detectors are not affected.** The standard detectors the Content Manager provisions keep the rules of one space, and still accept only [enabling and disabling](#enabling-and-disabling-detectors). Adding a Custom rule to one is rejected with `400 Bad Request`.
 
 > **Note:** a CTI update rebuilds the standard detectors only. A user detector that holds Standard rules keeps running the version of each rule it had when it was last saved, until it is updated. Updating it with the same body, `PUT /_plugins/_security_analytics/detectors/{detector_id}`, rebuilds it with the current version of its rules.
