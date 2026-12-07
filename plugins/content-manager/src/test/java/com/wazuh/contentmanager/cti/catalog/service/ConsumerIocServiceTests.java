@@ -125,6 +125,14 @@ public class ConsumerIocServiceTests extends OpenSearchTestCase {
     }
 
     /**
+     * Issue #1712: IoCs do not reference each other, so an update of one missing from the content is
+     * skipped instead of failing the update.
+     */
+    public void testSkipsUpdatesOfMissingDocuments() {
+        Assert.assertTrue(this.service.skipsUpdatesOfMissingDocuments());
+    }
+
+    /**
      * The IoC consumer's single target index is reported missing when nothing answers to its name, so
      * the synchronization pass can defer instead of letting a write auto-create a dynamically mapped
      * index under the alias name (issues #1476 and #1481).

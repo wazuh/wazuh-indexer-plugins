@@ -416,6 +416,20 @@ For the ruleset consumer, `pending_sync_phases` lists which of `integrations`, `
 
 For the IoC consumer, `pending_sync_phases` holds `ioc_load`, the storing of the IoC type hashes and the export of the IoCs to the engine. It is recorded before the content changes and removed once both finish, so a sync cut before them, by a restart or a failure, has the next sync run them even without new CTI content. The engine's answer does not keep it listed: the node running the sync may have no engine.
 
+For the IoC and vulnerabilities consumers, a CTI change that updates a document their content does not have is skipped rather than failing the sync: their documents do not reference each other, so one missing document does not make the rest unusable. The sync logs a warning with the change's offset and resource, applies the remaining changes and ends `ready`, and the IoCs are loaded into the engine as usual. `skipped_changes` records what was skipped:
+
+```json
+"skipped_changes": {
+  "count": 1,
+  "offsets": [1616756]
+}
+```
+
+- `count`: how many changes were skipped since the content was last loaded from a snapshot.
+- `offsets`: the offsets of the newest 100 of them, in ascending order.
+
+The field is absent until a change is skipped, and a snapshot load, which replaces the content, removes it. The ruleset consumer never skips a change: its resources reference each other, and a partial update could leave a ruleset the engine rejects. A change that does not fit an existing document is not skipped either, on any consumer; see [Troubleshooting](troubleshooting.md#a-consumer-lists-skipped_changes).
+
 For the ruleset consumer, `pending_sync_phases` also lists `engine_load` while some node failed to load the `standard` space into its engine and has not loaded it since. It is not a sync phase: each node records the answer of its own engine, and the sync keeps the entry as it is. `engine_load_error` then tells why:
 
 ```json

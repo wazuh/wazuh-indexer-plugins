@@ -166,6 +166,11 @@ public class ConsumerCveServiceTests extends OpenSearchTestCase {
         verify(this.client, never()).execute(eq(CreatePitAction.INSTANCE), any(CreatePitRequest.class));
     }
 
+    /** Issue #1712: an update of a vulnerability missing from the content is skipped. */
+    public void testSkipsUpdatesOfMissingDocuments() {
+        assertTrue(this.service.skipsUpdatesOfMissingDocuments());
+    }
+
     /** Tests that getMappings returns the CVE mappings. */
     public void testGetMappingsReturnsExpectedMappings() {
         Map<String, String> mappings = this.service.getMappings();

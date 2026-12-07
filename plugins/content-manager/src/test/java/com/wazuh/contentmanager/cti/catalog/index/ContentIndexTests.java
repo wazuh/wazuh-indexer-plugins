@@ -823,6 +823,109 @@ public class ContentIndexTests extends OpenSearchTestCase {
         verify(this.client, times(0)).bulk(any(BulkRequest.class));
     }
 
+    /**
+     * Stubs the MultiGet that opens batchUpdate with one item per distinct document: a stored source,
+     * or {@code null} for a document that does not exist.
+     */
+    private void stubMultiGetSourcesOrMissing(String... sources) {
+        MultiGetItemResponse[] items = new MultiGetItemResponse[sources.length];
+        for (int i = 0; i < sources.length; i++) {
+            GetResponse getResp = mock(GetResponse.class);
+            when(getResp.isExists()).thenReturn(sources[i] != null);
+            if (sources[i] != null) {
+                when(getResp.getSourceAsBytesRef()).thenReturn(new BytesArray(sources[i]));
+            }
+            MultiGetItemResponse item = mock(MultiGetItemResponse.class);
+            when(item.isFailed()).thenReturn(false);
+            when(item.getResponse()).thenReturn(getResp);
+            items[i] = item;
+        }
+        MultiGetResponse mgetResponse = mock(MultiGetResponse.class);
+        when(mgetResponse.getResponses()).thenReturn(items);
+        PlainActionFuture<MultiGetResponse> future = PlainActionFuture.newFuture();
+        future.onResponse(mgetResponse);
+        when(this.client.multiGet(any(MultiGetRequest.class))).thenReturn(future);
+    }
+
+    /**
+     * Issue #1712: with a list to receive them, the changes of a document that does not exist are
+     * skipped, in batch order, and the rest of the batch is patched and indexed in the same bulk.
+     */
+    public void testBatchUpdate_SkipsTheChangesOfAMissingDocument() throws Exception {
+        this.stubMultiGetSourcesOrMissing(
+                null, "{\"type\":\"rule\",\"document\":{\"id\":\"R2\",\"title\":\"Rule 2\"}}");
+        List<BulkRequest> sent = this.stubSyncBulkResponses(bulkResponseWith(successItem(0)));
+        ContentIndex.UpdateTask first =
+                new ContentIndex.UpdateTask(
+                        "R1", List.of(new Operation("replace", "/document/title", null, "U")), 101L);
+        ContentIndex.UpdateTask last =
+                new ContentIndex.UpdateTask(
+                        "R1", List.of(new Operation("replace", "/document/title", null, "V")), 103L);
+        List<ContentIndex.UpdateTask> skipped = new ArrayList<>();
+
+        long result =
+                this.contentIndex.batchUpdate(
+                        List.of(
+                                first,
+                                new ContentIndex.UpdateTask(
+                                        "R2",
+                                        List.of(new Operation("replace", "/document/title", null, "Updated")),
+                                        102L),
+                                last),
+                        skipped);
+
+        Assert.assertEquals(103L, result);
+        Assert.assertEquals(List.of(first, last), skipped);
+        Assert.assertEquals(1, sent.size());
+        Assert.assertEquals(1, sent.get(0).numberOfActions());
+        Assert.assertEquals("R2", sent.get(0).requests().get(0).id());
+        JsonNode r2 = this.indexedSource(sent.get(0), 0);
+        Assert.assertTrue(r2.toString(), r2.toString().contains("\"Updated\""));
+        Assert.assertEquals(102L, r2.get("offset").asLong());
+    }
+
+    /** A batch whose documents are all missing skips every change and indexes nothing. */
+    public void testBatchUpdate_SkipsAWholeBatchOfMissingDocuments() throws Exception {
+        this.stubMultiGetSourcesOrMissing((String) null);
+        List<ContentIndex.UpdateTask> skipped = new ArrayList<>();
+
+        long result = this.contentIndex.batchUpdate(updateTasks("R1", "R1"), skipped);
+
+        Assert.assertEquals(101L, result);
+        Assert.assertEquals(2, skipped.size());
+        verify(this.client, never()).bulk(any(BulkRequest.class));
+    }
+
+    /**
+     * Skipping is only for missing documents: a change that does not fit an existing document still
+     * fails the batch, so the snapshot rebuild of #1649 can recover it, and nothing is indexed.
+     */
+    public void testBatchUpdate_SkippingStillFailsOnAChangeThatDoesNotFit() throws Exception {
+        this.stubMultiGetSourcesOrMissing(
+                null, "{\"type\":\"rule\",\"document\":{\"id\":\"R2\",\"title\":\"Rule 2\"}}");
+        List<BulkRequest> sent = this.stubSyncBulkResponses(bulkResponseWith(successItem(0)));
+
+        ContentIndex.PatchException e =
+                expectThrows(
+                        ContentIndex.PatchException.class,
+                        () ->
+                                this.contentIndex.batchUpdate(
+                                        List.of(
+                                                new ContentIndex.UpdateTask(
+                                                        "R1",
+                                                        List.of(new Operation("replace", "/document/title", null, "U")),
+                                                        101L),
+                                                new ContentIndex.UpdateTask(
+                                                        "R2",
+                                                        List.of(new Operation("add", "/document/missing/child", null, "x")),
+                                                        102L)),
+                                        new ArrayList<>()));
+
+        Assert.assertEquals("R2", e.getId());
+        Assert.assertEquals(Long.valueOf(102L), e.getOffset());
+        Assert.assertTrue(sent.isEmpty());
+    }
+
     /** A change at or below the stored offset is already in the document and is skipped. */
     public void testBatchUpdate_SkipsChangesOlderThanTheStoredOffset() throws Exception {
         this.stubMultiGetSources(

@@ -75,6 +75,24 @@ The node keeps retrying the load on its own, after 5 seconds and then with a del
 
 A node that leaves the cluster is no longer listed. If it rejoins and its engine still fails, it is listed again.
 
+### A consumer lists `skipped_changes`
+
+The IoC or vulnerabilities consumer is `ready` with equal offsets, and its document has a `skipped_changes` field. Wazuh CTI published changes to documents that the content loaded from its snapshot does not have, usually because the snapshot and the change stream disagree. The sync skipped those changes and applied the rest, so the content is usable and, for IoCs, loaded into the engine; only the skipped documents are missing or out of date. Each skipped change is logged:
+
+```
+[WARN ][c.w.c.c.c.s.UpdateServiceImpl] [node-1] Skipping offset [1616756] of consumer [cti:catalog:consumer:iocs] (type=UPDATE, resource=15f46015-dde3-5171-ba9d-415e9e2675ba): the document was not found.
+```
+
+```bash
+curl -sk -u admin:<password> "https://localhost:9200/.wazuh-cti-consumers/_doc/cti:catalog:consumer:iocs?filter_path=_source.status,_source.local_offset,_source.skipped_changes"
+```
+
+#### Resolution
+
+Nothing is needed for the sync to continue. A skipped document stays missing until Wazuh CTI publishes it again or the content is next loaded from a snapshot, which also removes `skipped_changes`. If the count keeps growing on every sync, report the offsets to Wazuh: the CTI content itself is inconsistent.
+
+The ruleset consumer does not skip changes: a ruleset change whose document is missing still makes the consumer `failed`.
+
 ### Sync not running
 
 Content is not being updated despite having a valid subscription.
@@ -299,6 +317,7 @@ Example output:
 - `last_checked_at` (on the `cti:catalog:global` document): when Wazuh CTI last answered a request for changes. If it is much older than the sync interval (`plugins.content_manager.catalog.sync_interval`), either the sync job is not running (see [Sync not running](#sync-not-running)) or the Indexer cannot reach Wazuh CTI: look for the CTI API entries in the [logs](#log-monitoring).
 - `local_offset == 0`: Content has never been synced (snapshot required). With status `running` during a plan change, none of the new plan's content is live yet: it is being prepared (see [Every consumer shows `running` after a plan change](#every-consumer-shows-running-after-a-plan-change)).
 - `pending_sync_phases`: for the ruleset consumer, lists which of `integrations`, `rules`, and `detectors` still have to be synced to Ruleset Management and are retried on the next scheduled sync. They are recorded before the content changes and the ones that succeeded are removed when the sync ends, so a sync cut by a restart leaves them all listed. Empty means nothing is owed; a sync with nothing pending still recreates the detectors if any are missing (see [No detectors while the ruleset consumer is in sync](#no-detectors-while-the-ruleset-consumer-is-in-sync)). For the IoC consumer, it lists `ioc_load` while the IoC type hashes and the load of the IoCs into the engine are still owed: a sync cut by a restart or a failure leaves it listed, and the next sync runs it even without new CTI content. For the ruleset consumer, it also lists `engine_load` while the engine of some node refuses the `standard` space or cannot be reached (see [The ruleset consumer lists `engine_load`](#the-ruleset-consumer-lists-engine_load)).
+- `skipped_changes`: for the IoC and vulnerabilities consumers, the changes skipped because the document they update was not in the content: how many since the last snapshot load (`count`) and the newest 100 `offsets`. Absent when none were skipped (see [A consumer lists `skipped_changes`](#a-consumer-lists-skipped_changes)).
 - `engine_load_error`: present only while `engine_load` is listed. It tells why the last load failed: `reason` (`refused` or `unreachable`), the engine's `message`, the `node` that failed and `failed_at`; `nodes` holds the failure of each failing node.
 
 ### Check sync job

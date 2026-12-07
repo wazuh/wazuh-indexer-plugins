@@ -689,6 +689,12 @@ public class Constants {
                     + " not be applied. The current content is kept.";
     public static final String I_LOG_CONTENT_RELOADED_FROM_SNAPSHOT =
             "Content of consumer [{}] rebuilt from the snapshot at offset [{}].";
+    public static final String W_LOG_UPDATE_SKIPPED_MISSING_DOCUMENT =
+            "Skipping offset [{}] of consumer [{}] (type={}, resource={}): the document was not found.";
+    public static final String W_LOG_UPDATE_SKIPPED_MISSING_DOCUMENTS_SUMMARY =
+            "Skipped [{}] changes of consumer [{}] whose document was not found ([{}] since the last"
+                    + " snapshot load). The newest offsets are listed in the skipped_changes field of"
+                    + " its .wazuh-cti-consumers document.";
     public static final String D_LOG_UPDATE_CHANGE_ALREADY_APPLIED =
             "Skipping offset [{}] for [{}]: the document is already at offset [{}].";
     public static final String W_LOG_UPDATE_NO_INDEX_FOR_TYPE = "No index mapped for type [{}]";
@@ -1079,6 +1085,9 @@ public class Constants {
     public static final String KEY_REMOTE_OFFSET = "remote_offset";
     public static final String KEY_UPDATED_AT = "updated_at";
     public static final String KEY_LAST_CHECKED_AT = "last_checked_at";
+    public static final String KEY_SKIPPED_CHANGES = "skipped_changes";
+    public static final String KEY_COUNT = "count";
+    public static final String KEY_OFFSETS = "offsets";
 
     // API request content fields
     public static final String KEY_TYPE = "type";
