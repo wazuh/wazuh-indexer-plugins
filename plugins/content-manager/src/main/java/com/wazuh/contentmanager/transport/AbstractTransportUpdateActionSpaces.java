@@ -274,6 +274,7 @@ public abstract class AbstractTransportUpdateActionSpaces
 
             final String finalRawYaml = rawYaml;
             final ObjectNode finalResourceNode = resourceNode;
+            final JsonNode storedOffset = Space.STANDARD.equals(space) ? storedOffset(index, id) : null;
 
             // External Sync (async)
             this.syncExternalServices(
@@ -302,7 +303,14 @@ public abstract class AbstractTransportUpdateActionSpaces
                                     return;
                                 }
                                 indexAndUpdateHash(
-                                        id, finalResourceNode, finalRawYaml, spaceName, index, spaceService, listener);
+                                        id,
+                                        finalResourceNode,
+                                        finalRawYaml,
+                                        spaceName,
+                                        storedOffset,
+                                        index,
+                                        spaceService,
+                                        listener);
                             },
                             e -> respondWithError(listener, id, e)));
 
@@ -311,16 +319,36 @@ public abstract class AbstractTransportUpdateActionSpaces
         }
     }
 
+    /**
+     * Reads the CTI offset of a stored Standard document.
+     *
+     * <p>A Standard document is CTI content, and its {@code offset} says which CTI change it holds:
+     * updates use it to skip changes the document already has. A user's update changes the document
+     * but not that, so it keeps the offset.
+     *
+     * @param index the index holding the document.
+     * @param id the document id.
+     * @return the stored {@code offset}, or {@code null} if the document has none.
+     */
+    private static JsonNode storedOffset(ContentIndex index, String id) {
+        JsonNode stored = index.getDocument(id);
+        return stored != null ? stored.get(Constants.KEY_OFFSET) : null;
+    }
+
     private void indexAndUpdateHash(
             String id,
             ObjectNode resourceNode,
             String rawYaml,
             String spaceName,
+            JsonNode storedOffset,
             ContentIndex index,
             SpaceService spaceService,
             ActionListener<ContentResponse> listener) {
         // Indexing (async)
         ObjectNode ctiWrapper = new Resource().wrapResource(resourceNode, spaceName);
+        if (storedOffset != null) {
+            ctiWrapper.set(Constants.KEY_OFFSET, storedOffset);
+        }
 
         if (this.supportsYamlField()) {
             if (rawYaml != null) {

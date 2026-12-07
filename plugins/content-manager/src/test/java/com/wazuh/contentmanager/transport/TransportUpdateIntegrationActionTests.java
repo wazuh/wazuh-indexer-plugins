@@ -131,7 +131,9 @@ public class TransportUpdateIntegrationActionTests extends OpenSearchTestCase {
                 ArgumentCaptor.forClass(UnaryOperator.class);
         verify(this.overridesService).update(any(), captor.capture(), any());
 
-        return captor.getValue().apply(new UserOverrides(null, new ArrayList<>(), new ArrayList<>()));
+        return captor
+                .getValue()
+                .apply(new UserOverrides(null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>()));
     }
 
     /** Disabling an integration in the standard space records the choice under its id. */

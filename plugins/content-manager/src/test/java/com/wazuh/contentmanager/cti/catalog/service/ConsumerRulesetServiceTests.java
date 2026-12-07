@@ -126,7 +126,7 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                         invocation -> {
                             invocation
                                     .<ActionListener<UserOverrides>>getArgument(1)
-                                    .onResponse(new UserOverrides(null, null, null));
+                                    .onResponse(new UserOverrides(null, null, null, new ArrayList<>()));
                             return null;
                         })
                 .when(this.userOverridesService)

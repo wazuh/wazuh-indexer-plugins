@@ -149,6 +149,7 @@ public class OverrideRecorderTests extends OpenSearchTestCase {
                 new UserOverrides(
                         null,
                         new ArrayList<>(java.util.List.of(new UserOverrides.StoredFilter("f1", "{}"))),
+                        new ArrayList<>(),
                         new ArrayList<>());
         assertTrue(
                 "the recorder must not substitute the caller's mutator",

@@ -33,7 +33,7 @@ import com.wazuh.contentmanager.utils.Constants;
  *
  * <p>The {@code standard} space is rebuilt from CTI, so anything a user writes there needs an
  * explicit mechanism to survive: the rebuild replaces the policy document wholesale, and deletes
- * the filters and the integrations outright. All three therefore live here.
+ * the filters, the integrations and the rules outright. All four therefore live here.
  *
  * <p>Absence is meaningful throughout: a {@code null} setting means the user never decided that
  * field and CTI keeps deciding it. Enrichments are held as a delta (the types the user turned off)
@@ -47,6 +47,7 @@ public final class UserOverrides {
     private final PolicySettings policy;
     private final List<StoredFilter> filters;
     private final List<IntegrationOverride> integrations;
+    private final List<RuleOverride> rules;
 
     /**
      * There is deliberately no shorter constructor. Every section is passed explicitly so that adding
@@ -57,12 +58,17 @@ public final class UserOverrides {
      * @param filters the filters the user created; never {@code null} once constructed.
      * @param integrations the integration decisions the user made; never {@code null} once
      *     constructed.
+     * @param rules the rules the user disabled; never {@code null} once constructed.
      */
     public UserOverrides(
-            PolicySettings policy, List<StoredFilter> filters, List<IntegrationOverride> integrations) {
+            PolicySettings policy,
+            List<StoredFilter> filters,
+            List<IntegrationOverride> integrations,
+            List<RuleOverride> rules) {
         this.policy = policy;
         this.filters = filters != null ? filters : new ArrayList<>();
         this.integrations = integrations != null ? integrations : new ArrayList<>();
+        this.rules = rules != null ? rules : new ArrayList<>();
     }
 
     /**
@@ -87,6 +93,23 @@ public final class UserOverrides {
     }
 
     /**
+     * @return the rules the user disabled in this space; empty if none.
+     */
+    public List<RuleOverride> getRules() {
+        return this.rules;
+    }
+
+    /**
+     * @return whether the user decided nothing at all in this space.
+     */
+    public boolean isEmpty() {
+        return this.policy == null
+                && this.filters.isEmpty()
+                && this.integrations.isEmpty()
+                && this.rules.isEmpty();
+    }
+
+    /**
      * Reads one space's overrides out of the registry.
      *
      * @param registryRoot the {@code user_overrides} node of the registry document, or {@code null}
@@ -96,7 +119,7 @@ public final class UserOverrides {
      */
     public static UserOverrides forSpace(JsonNode registryRoot, String spaceName) {
         if (registryRoot == null || !registryRoot.has(spaceName)) {
-            return new UserOverrides(null, new ArrayList<>(), new ArrayList<>());
+            return new UserOverrides(null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
         }
         JsonNode spaceNode = registryRoot.get(spaceName);
 
@@ -127,7 +150,27 @@ public final class UserOverrides {
                                                     readOptionalBoolean(entry.getValue(), Constants.KEY_ENABLED),
                                                     readOptionalBoolean(entry.getValue(), Constants.KEY_DETECTOR_ENABLED))));
         }
-        return new UserOverrides(settings, stored, overriddenIntegrations);
+        List<RuleOverride> disabledRules = new ArrayList<>();
+        if (spaceNode.has(Constants.KEY_RULE_OVERRIDES)) {
+            spaceNode
+                    .get(Constants.KEY_RULE_OVERRIDES)
+                    .properties()
+                    .forEach(
+                            entry -> {
+                                // Only disabled rules have an entry. One that says otherwise is not a decision
+                                // this registry records, so it is dropped on the next write.
+                                if (Boolean.TRUE.equals(
+                                        readOptionalBoolean(entry.getValue(), Constants.KEY_ENABLED))) {
+                                    return;
+                                }
+                                JsonNode offset = entry.getValue().get(Constants.KEY_OFFSET);
+                                disabledRules.add(
+                                        new RuleOverride(
+                                                entry.getKey(),
+                                                offset != null && offset.canConvertToLong() ? offset.asLong() : null));
+                            });
+        }
+        return new UserOverrides(settings, stored, overriddenIntegrations, disabledRules);
     }
 
     /**
@@ -178,6 +221,18 @@ public final class UserOverrides {
             integrationsNode.set(integration.getId(), entry);
         }
         spaceNode.set(Constants.KEY_INTEGRATION_OVERRIDES, integrationsNode);
+
+        // Keyed by id for the same reason as the integrations.
+        ObjectNode rulesNode = registryRoot.objectNode();
+        for (RuleOverride rule : this.rules) {
+            ObjectNode entry = registryRoot.objectNode();
+            entry.put(Constants.KEY_ENABLED, false);
+            if (rule.getOffset() != null) {
+                entry.put(Constants.KEY_OFFSET, rule.getOffset().longValue());
+            }
+            rulesNode.set(rule.getId(), entry);
+        }
+        spaceNode.set(Constants.KEY_RULE_OVERRIDES, rulesNode);
 
         registryRoot.set(spaceName, spaceNode);
     }
@@ -470,6 +525,46 @@ public final class UserOverrides {
          */
         public Boolean getDetectorEnabled() {
             return this.detectorEnabled;
+        }
+    }
+
+    /**
+     * A Standard rule the user disabled.
+     *
+     * <p>Held here rather than on the rule document because the rebuild replaces those documents, so
+     * nothing written on them survives. The document's {@code enabled} is a copy of this entry,
+     * written back after every rebuild.
+     *
+     * <p>Only disabled rules have an entry: enabling a rule removes it, and CTI decides again. The
+     * rule itself is not stored, so it keeps receiving CTI updates while it is disabled.
+     */
+    public static final class RuleOverride {
+
+        private final String id;
+        private final Long offset;
+
+        /**
+         * @param id the rule's document id.
+         * @param offset the CTI offset of the rule when the user disabled it, or {@code null} if the
+         *     stored rule had none. A later offset on the rule means CTI changed it since.
+         */
+        public RuleOverride(String id, Long offset) {
+            this.id = id;
+            this.offset = offset;
+        }
+
+        /**
+         * @return the rule's document id.
+         */
+        public String getId() {
+            return this.id;
+        }
+
+        /**
+         * @return the CTI offset of the rule when the user disabled it, or {@code null}.
+         */
+        public Long getOffset() {
+            return this.offset;
         }
     }
 }

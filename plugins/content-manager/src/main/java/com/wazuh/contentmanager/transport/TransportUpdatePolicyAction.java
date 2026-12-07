@@ -480,7 +480,8 @@ public class TransportUpdatePolicyAction
                             sent.indexDiscardedEvents(),
                             new ArrayList<>(disabled));
         }
-        return new UserOverrides(recorded, current.getFilters(), current.getIntegrations());
+        return new UserOverrides(
+                recorded, current.getFilters(), current.getIntegrations(), current.getRules());
     }
 
     /**

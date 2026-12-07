@@ -5,6 +5,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Document user detectors that combine Standard and Custom rules |
+| [#1772](https://github.com/wazuh/wazuh-indexer-plugins/issues/1772) | Disable and enable a single Standard rule with `PUT /rules/{id}`; the choice survives CTI updates, plan changes, snapshot loads and restarts |
 
 ### Changed
 

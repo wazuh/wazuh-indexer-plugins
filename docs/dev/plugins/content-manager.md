@@ -411,6 +411,20 @@ detector.enabled = integration.enabled && (user override ?? document.detector.en
 
 The integration gates it, so a disabled integration never leaves a running detector whatever the user chose for it. When the integration is on, the user's override wins and CTI's `document.detector.enabled` is the default — absent there means CTI has no preference and the integration alone decides. The rest of the `detector` block is CTI-owned and supplies only the schedule and the source indices.
 
+### Standard rule `enabled`
+
+`PUT /rules/{id}` (`TransportUpdateRuleAction`, on `AbstractTransportUpdateActionSpaces` like the integrations) resolves the space from the stored rule:
+
+| Rule | `PUT /rules/{id}` |
+| --- | --- |
+| `draft` | Fully editable, as before. |
+| `standard` | The request must hold a boolean `enabled` and nothing else, or it is rejected with `400`. Every rule can be toggled, including those of `protected` integrations. |
+| `test`, `custom` | Rejected with `400` (`not in draft space`), as before. |
+
+A `standard` update keeps the stored document byte for byte except `enabled`: no `metadata.modified`, and the wrapper keeps its CTI `offset` (every `standard` update does, integrations included, since the CTI update guard compares it). The rule is sent to Security Analytics through `WIndexRuleAction`, whose flip cascade rebuilds every detector that lists the rule, then it is indexed, the space hash recalculated and the engine reloaded, and the decision recorded in the [registry](#user-overrides-in-the-standard-space) (`setRuleEnabled`).
+
+Disabling is not checked against the detectors: turning off the last enabled rule of a running detector is the user's choice. The detector produces no findings until one of its rules is enabled again, when the same flip cascade brings it back.
+
 The override is the user's Start/Stop from Security Analytics, kept in the [registry](#user-overrides-in-the-standard-space). Toggling the integration clears it, so re-enabling an integration brings its detector back rather than leaving a stale decision in charge.
 
 ---
@@ -574,7 +588,7 @@ Every resource document follows this envelope structure:
 
 ### User overrides in the `standard` space
 
-The `standard` space is rebuilt from CTI, so what the user changes there is recorded in a registry document and re-applied afterwards: the policy's settings, the filters they created, and each integration's `enabled` state along with its detector's.
+The `standard` space is rebuilt from CTI, so what the user changes there is recorded in a registry document and re-applied afterwards: the policy's settings, the filters they created, each integration's `enabled` state along with its detector's, and the rules they disabled.
 
 `UserOverridesService` manages a single document in the policies index under `wazuh-user-overrides` (`Constants.USER_OVERRIDES_DOC_ID`):
 
@@ -592,6 +606,9 @@ The `standard` space is rebuilt from CTI, so what the user changes there is reco
       "integrations": {
         "<uuid>": { "enabled": false },
         "<another uuid>": { "detector_enabled": false }
+      },
+      "rules": {
+        "<rule uuid>": { "enabled": false, "offset": 1496 }
       }
     }
   }
@@ -600,11 +617,13 @@ The `standard` space is rebuilt from CTI, so what the user changes there is reco
 
 Both integration fields are optional, and absence means the user never decided: the two entries above are "the user disabled this integration" and "the user stopped this one's detector without touching the integration".
 
+Only disabled rules have an entry, keyed by id like the integrations. `offset` is the CTI offset the rule had when it was disabled, so a later offset on the rule tells that CTI changed it since. Enabling the rule removes its entry. The rule itself is not stored: the `standard` space keeps receiving it from CTI, and `apply` writes `document.enabled: false` (and a recomputed `hash.sha256`) on whatever version CTI last published. A recorded rule the space no longer holds is logged and kept, so it is disabled again if CTI publishes it back.
+
 It is the one document in that index with **no `space` field**, and that is deliberate. The [pre-snapshot wipe](#initialization-phase) deletes the documents whose `space.name` is the space being replaced, so a document that carries no `space.name` is never matched and stays where it is. The plan-change reindex copies everything that is not `standard`, which carries it into the new physical index for the same reason.
 
 Enrichments are stored as the types the user turned off (`disabled_enrichments`), not as the list kept. A save records the types the request leaves out among those the stored policy has plus those already turned off, because the stored policy already lacks the latter. On apply, the policy gets everything CTI publishes except those types, so a type CTI publishes for the first time is on, and a type turned off stays off even while CTI does not publish it. An override written before this format holds the list kept under `enrichments`; it is converted the first time it is applied or saved, taking as turned off the published or IOC-catalog types missing from that list, and stays as it is until then. Filters are stored as serialized strings, to keep their fields out of the `"dynamic": "true"` policies mapping. Integrations are keyed by id rather than listed, so Security Analytics can record a detector decision with a single partial update — a `doc` merge combines objects recursively but replaces arrays wholesale.
 
-Written on a `standard` policy update, on filter create, update and delete, and on integration update. The detector decision is written by Security Analytics itself, which cannot call this plugin — the dependency only runs the other way — but writes the registry document directly. Applied at the start of `ConsumerRulesetService.onSyncComplete`, before the space hash is recalculated and the engine reloaded. Idempotent, and a failure is logged without aborting the synchronization.
+Written on a `standard` policy update, on filter create, update and delete, on integration update, and on a `standard` rule update. The detector decision is written by Security Analytics itself, which cannot call this plugin — the dependency only runs the other way — but writes the registry document directly. Applied at the start of `ConsumerRulesetService.onSyncComplete`, before the rules are sent to Security Analytics, the space hash is recalculated and the engine reloaded. Idempotent, and a failure is logged without aborting the synchronization.
 
 ---
 

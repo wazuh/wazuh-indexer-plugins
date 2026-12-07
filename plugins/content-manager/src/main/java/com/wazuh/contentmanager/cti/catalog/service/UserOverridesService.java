@@ -29,13 +29,18 @@ import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.index.engine.VersionConflictEngineException;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.transport.client.Client;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -50,8 +55,8 @@ import com.wazuh.contentmanager.utils.Constants;
 
 /**
  * Reads and writes the single registry document that holds the user's overrides for a space: the
- * policy settings they changed, a serialized copy of the filters they created, and the enabled
- * state they chose for each integration.
+ * policy settings they changed, a serialized copy of the filters they created, the enabled state
+ * they chose for each integration, and the rules they disabled.
  *
  * <p>The document lives in the policies index under {@link Constants#USER_OVERRIDES_DOC_ID} and
  * deliberately carries no {@code space} field. That absence is what keeps it out of the
@@ -173,7 +178,7 @@ public class UserOverridesService {
      *
      * <p>Runs after every sync that changed anything, so it must be idempotent: filters are recreated
      * under their original ids, their ids appended to the policy only when missing, and an
-     * integration already in the user's state is left alone.
+     * integration or a rule already in the user's state is left alone.
      *
      * <p>The order matters. Filters are restored first so their ids exist by the time the policy's
      * {@code filters} array is rewritten, and the policy is written once with everything merged
@@ -186,17 +191,15 @@ public class UserOverridesService {
      *
      * @param spaceName the space to restore.
      * @param listener notified once everything has been applied. A missing policy, an unreadable
-     *     stored filter or an integration the catalogue no longer publishes all resolve successfully:
-     *     the registry is durable, so the next sync retries.
+     *     stored filter, or an integration or a rule the catalogue no longer publishes all resolve
+     *     successfully: the registry is durable, so the next sync retries.
      */
     public void apply(String spaceName, ActionListener<Void> listener) {
         this.read(
                 spaceName,
                 ActionListener.wrap(
                         overrides -> {
-                            if (overrides.getPolicy() == null
-                                    && overrides.getFilters().isEmpty()
-                                    && overrides.getIntegrations().isEmpty()) {
+                            if (overrides.isEmpty()) {
                                 listener.onResponse(null);
                                 return;
                             }
@@ -209,8 +212,14 @@ public class UserOverridesService {
                                                             overrides,
                                                             ActionListener.wrap(
                                                                     unused ->
-                                                                            this.applyToPolicy(
-                                                                                    spaceName, overrides, restoredIds, listener),
+                                                                            this.restoreRules(
+                                                                                    spaceName,
+                                                                                    overrides,
+                                                                                    ActionListener.wrap(
+                                                                                            none ->
+                                                                                                    this.applyToPolicy(
+                                                                                                            spaceName, overrides, restoredIds, listener),
+                                                                                            listener::onFailure)),
                                                                     listener::onFailure)),
                                             listener::onFailure));
                         },
@@ -336,6 +345,102 @@ public class UserOverridesService {
         bulk.add(
                 new IndexRequest(Constants.INDEX_INTEGRATIONS)
                         .id(realId)
+                        .source(wrapper.toString(), XContentType.JSON));
+    }
+
+    /**
+     * Disables again the rules the user disabled, on the rule documents the rebuild wrote.
+     *
+     * <p>Like the integrations, the choice is materialised on the document: Security Analytics and
+     * logtest read {@code document.enabled} and know nothing about the registry. The sync sends the
+     * rules to Security Analytics after this, so a disabled rule never reaches a detector as enabled.
+     *
+     * <p>One search reads every recorded rule, rather than one lookup per rule as for the
+     * integrations: a user may disable many rules, and a space holds a few hundred rules at most. A
+     * recorded rule the space no longer holds is logged and kept, so it is disabled again if CTI
+     * publishes it back.
+     *
+     * @param spaceName the space being restored.
+     * @param overrides the stored overrides.
+     * @param listener notified once the writes have landed.
+     */
+    private void restoreRules(
+            String spaceName, UserOverrides overrides, ActionListener<Void> listener) {
+        if (overrides.getRules().isEmpty()) {
+            listener.onResponse(null);
+            return;
+        }
+        List<String> ruleIds = new ArrayList<>();
+        overrides.getRules().forEach(rule -> ruleIds.add(rule.getId()));
+
+        SearchRequest request =
+                new SearchRequest(Constants.INDEX_RULES)
+                        .source(
+                                new SearchSourceBuilder()
+                                        .query(
+                                                QueryBuilders.boolQuery()
+                                                        .filter(QueryBuilders.termsQuery(Constants.Q_DOCUMENT_ID, ruleIds))
+                                                        .filter(QueryBuilders.termQuery(Constants.Q_SPACE_NAME, spaceName)))
+                                        .size(Math.min(ruleIds.size(), Constants.MAX_RESULT_WINDOW)));
+
+        this.client.search(
+                request,
+                ActionListener.wrap(
+                        response -> {
+                            BulkRequest bulk =
+                                    new BulkRequest().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+                            Map<String, SearchHit> found = new LinkedHashMap<>();
+                            for (SearchHit hit : response.getHits().getHits()) {
+                                Object document =
+                                        hit.getSourceAsMap() == null
+                                                ? null
+                                                : hit.getSourceAsMap().get(Constants.KEY_DOCUMENT);
+                                if (document instanceof Map<?, ?> map && map.get(Constants.KEY_ID) != null) {
+                                    found.put(map.get(Constants.KEY_ID).toString(), hit);
+                                }
+                            }
+                            for (String ruleId : ruleIds) {
+                                SearchHit hit = found.get(ruleId);
+                                if (hit == null) {
+                                    log.warn(Constants.W_LOG_USER_OVERRIDES_RULE_MISSING, ruleId, spaceName);
+                                    continue;
+                                }
+                                addRuleWrite(bulk, hit);
+                            }
+                            if (bulk.numberOfActions() == 0) {
+                                listener.onResponse(null);
+                                return;
+                            }
+                            log.info(
+                                    Constants.I_LOG_USER_OVERRIDES_RULES_APPLIED, bulk.numberOfActions(), spaceName);
+                            this.client.bulk(
+                                    bulk,
+                                    ActionListener.wrap(written -> listener.onResponse(null), listener::onFailure));
+                        },
+                        listener::onFailure));
+    }
+
+    /**
+     * Adds the write that disables one rule, unless its document already says so.
+     *
+     * <p>Everything else on the stored document passes through, {@code offset} included: it tells
+     * which CTI change the rule holds. Its {@code hash.sha256} is recomputed, for the same reason as
+     * an integration's.
+     */
+    private static void addRuleWrite(BulkRequest bulk, SearchHit hit) {
+        ObjectNode wrapper = MAPPER.valueToTree(hit.getSourceAsMap());
+        ObjectNode document = (ObjectNode) wrapper.get(Constants.KEY_DOCUMENT);
+
+        JsonNode current = document.get(Constants.KEY_ENABLED);
+        if (current != null && current.isBoolean() && !current.asBoolean()) {
+            return;
+        }
+
+        document.put(Constants.KEY_ENABLED, false);
+        refreshHash(wrapper, document);
+        bulk.add(
+                new IndexRequest(Constants.INDEX_RULES)
+                        .id(hit.getId())
                         .source(wrapper.toString(), XContentType.JSON));
     }
 
@@ -485,7 +590,8 @@ public class UserOverridesService {
                                 ? new UserOverrides(
                                         current.getPolicy().withDisabledEnrichments(disabled),
                                         current.getFilters(),
-                                        current.getIntegrations())
+                                        current.getIntegrations(),
+                                        current.getRules())
                                 : current,
                 ActionListener.wrap(
                         v -> {
@@ -630,7 +736,8 @@ public class UserOverridesService {
             List<UserOverrides.StoredFilter> filters = new ArrayList<>(current.getFilters());
             filters.removeIf(stored -> filterId.equals(stored.getId()));
             filters.add(new UserOverrides.StoredFilter(filterId, document));
-            return new UserOverrides(current.getPolicy(), filters, current.getIntegrations());
+            return new UserOverrides(
+                    current.getPolicy(), filters, current.getIntegrations(), current.getRules());
         };
     }
 
@@ -647,7 +754,8 @@ public class UserOverridesService {
         return current -> {
             List<UserOverrides.StoredFilter> filters = new ArrayList<>(current.getFilters());
             filters.removeIf(stored -> filterId.equals(stored.getId()));
-            return new UserOverrides(current.getPolicy(), filters, current.getIntegrations());
+            return new UserOverrides(
+                    current.getPolicy(), filters, current.getIntegrations(), current.getRules());
         };
     }
 
@@ -674,7 +782,37 @@ public class UserOverridesService {
             // detector decision, so re-enabling an integration brings its detector back instead of
             // leaving a stale override in charge of it.
             integrations.add(new UserOverrides.IntegrationOverride(integrationId, enabled, null));
-            return new UserOverrides(current.getPolicy(), current.getFilters(), integrations);
+            return new UserOverrides(
+                    current.getPolicy(), current.getFilters(), integrations, current.getRules());
+        };
+    }
+
+    /**
+     * A mutator that records the state the user chose for one Standard rule.
+     *
+     * <p>Only a disabled rule has an entry, with the CTI offset the rule had when it was disabled.
+     * Enabling the rule removes its entry, so CTI's {@code enabled} decides again from the next
+     * rebuild on, and nothing of the user's stays on the rule.
+     *
+     * <p>Everything else in the space's overrides passes through untouched, for the same reason as in
+     * {@link #storeFilter(String, String)}.
+     *
+     * @param ruleId the rule's document id.
+     * @param enabled the state the user chose.
+     * @param offset the rule's CTI offset when it was disabled, or {@code null} if unknown. Ignored
+     *     when enabling.
+     * @return a mutator suitable for {@link #update(String, UnaryOperator, ActionListener)}.
+     */
+    public static UnaryOperator<UserOverrides> setRuleEnabled(
+            String ruleId, boolean enabled, Long offset) {
+        return current -> {
+            List<UserOverrides.RuleOverride> rules = new ArrayList<>(current.getRules());
+            rules.removeIf(override -> ruleId.equals(override.getId()));
+            if (!enabled) {
+                rules.add(new UserOverrides.RuleOverride(ruleId, offset));
+            }
+            return new UserOverrides(
+                    current.getPolicy(), current.getFilters(), current.getIntegrations(), rules);
         };
     }
 

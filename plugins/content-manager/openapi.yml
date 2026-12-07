@@ -895,8 +895,18 @@ paths:
       tags: [Rules]
       summary: Update Rule
       description: |
-        Updates an existing rule in the draft space and returns its identifier.
-        The rule is validated against the Wazuh engine before being stored.
+        Updates an existing rule and returns its identifier. The target space is resolved from the
+        stored rule, so no `space` field is required in the request body.
+
+        - `draft` space: fully editable. The rule is validated against the Wazuh engine before being stored.
+        - `standard` space: only `enabled` can change, and the `resource` must hold `enabled` (a boolean)
+          and nothing else, or the request is rejected with `400 Bad Request`. Every Standard rule can be
+          toggled, including the rules of protected integrations. The rest of the rule is kept as CTI
+          published it, so it keeps receiving CTI updates, and `enabled: true` gives back the latest version.
+          The choice is kept in the user overrides registry and survives content updates, plan changes,
+          snapshot loads and restarts. Disabling the last enabled rule of a running detector is allowed:
+          the detector produces no findings until one of its rules is enabled again.
+        - `test` and `custom` spaces: rejected with `400 Bad Request`.
       operationId: updateRule
       parameters:
         - $ref: "#/components/parameters/id"
@@ -911,8 +921,15 @@ paths:
                 - resource
               properties:
                 resource:
-                  $ref: "#/components/schemas/RuleResource"
+                  oneOf:
+                    - $ref: "#/components/schemas/RuleResource"
+                    - $ref: "#/components/schemas/StandardRuleToggle"
             examples:
+              disable_standard_rule:
+                summary: Disable a Standard rule
+                value:
+                  resource:
+                    enabled: false
               update_rule:
                 summary: Example rule update
                 value:
@@ -2705,6 +2722,18 @@ components:
         compliance:
           $ref: "#/components/schemas/ComplianceMapping"
 
+    StandardRuleToggle:
+      type: object
+      description: |
+        The only request accepted for a rule in the `standard` space: turns it on or off.
+      additionalProperties: false
+      required:
+        - enabled
+      properties:
+        enabled:
+          type: boolean
+          description: "`false` disables the rule in every detector that runs it and in logtest; `true` enables it again."
+          example: false
     RuleResource:
       type: object
       additionalProperties: false

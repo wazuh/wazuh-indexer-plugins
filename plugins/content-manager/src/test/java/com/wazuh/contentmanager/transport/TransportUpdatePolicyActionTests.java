@@ -355,7 +355,11 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
         UserOverrides recorded =
                 captureRecordedMutator(incoming)
                         .apply(
-                                new UserOverrides(null, new java.util.ArrayList<>(), new java.util.ArrayList<>()));
+                                new UserOverrides(
+                                        null,
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>()));
 
         Assert.assertEquals(Boolean.TRUE, recorded.getPolicy().getEnabled());
         Assert.assertEquals(Boolean.TRUE, recorded.getPolicy().getIndexUnclassifiedEvents());
@@ -373,6 +377,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                 new UserOverrides(
                         new UserOverrides.PolicySettings(
                                 Boolean.TRUE, Boolean.TRUE, Boolean.FALSE, List.of("geo")),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
@@ -395,6 +400,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                 new UserOverrides(
                         new UserOverrides.PolicySettings(
                                 Boolean.TRUE, Boolean.TRUE, Boolean.FALSE, List.of("geo")),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
@@ -420,6 +426,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                         new UserOverrides.PolicySettings(
                                 Boolean.TRUE, Boolean.TRUE, Boolean.FALSE, List.of("retired")),
                         new java.util.ArrayList<>(),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
         UserOverrides recorded = captureRecordedMutator(CTI_ENRICHMENTS).apply(priorState);
@@ -441,6 +448,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                         UserOverrides.PolicySettings.legacy(
                                 Boolean.TRUE, Boolean.TRUE, Boolean.FALSE, withoutGeo),
                         new java.util.ArrayList<>(),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
         UserOverrides recorded = captureRecordedMutator(withoutGeo).apply(priorState);
@@ -458,6 +466,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                         null,
                         new java.util.ArrayList<>(
                                 List.of(new UserOverrides.StoredFilter("f1", "{\"document\":{}}"))),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
         UserOverrides recorded = captureRecordedMutator(CTI_ENRICHMENTS).apply(priorState);
@@ -561,7 +570,11 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
         UserOverrides recorded =
                 runStandardUpdate(FLAGS_ONLY_BODY)
                         .apply(
-                                new UserOverrides(null, new java.util.ArrayList<>(), new java.util.ArrayList<>()));
+                                new UserOverrides(
+                                        null,
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>()));
 
         Assert.assertEquals(
                 CTI_ENRICHMENTS, textValues(capturedIndexedDocument().path(Constants.KEY_ENRICHMENTS)));
@@ -578,7 +591,11 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
         UserOverrides recorded =
                 runStandardUpdate(body)
                         .apply(
-                                new UserOverrides(null, new java.util.ArrayList<>(), new java.util.ArrayList<>()));
+                                new UserOverrides(
+                                        null,
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>()));
 
         Assert.assertEquals(
                 CTI_ENRICHMENTS, textValues(capturedIndexedDocument().path(Constants.KEY_ENRICHMENTS)));
@@ -595,6 +612,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                 new UserOverrides(
                         new UserOverrides.PolicySettings(
                                 Boolean.TRUE, Boolean.TRUE, Boolean.FALSE, List.of("geo")),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
@@ -618,6 +636,7 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                         UserOverrides.PolicySettings.legacy(
                                 Boolean.TRUE, Boolean.TRUE, Boolean.FALSE, withoutGeo),
                         new java.util.ArrayList<>(),
+                        new java.util.ArrayList<>(),
                         new java.util.ArrayList<>());
 
         UserOverrides recorded = runStandardUpdate(FLAGS_ONLY_BODY).apply(priorState);
@@ -637,7 +656,11 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
         UserOverrides recorded =
                 runStandardUpdate(standardUpdateBody(List.of()))
                         .apply(
-                                new UserOverrides(null, new java.util.ArrayList<>(), new java.util.ArrayList<>()));
+                                new UserOverrides(
+                                        null,
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>(),
+                                        new java.util.ArrayList<>()));
 
         Assert.assertTrue(capturedIndexedDocument().path(Constants.KEY_ENRICHMENTS).isEmpty());
         Assert.assertEquals(CTI_ENRICHMENTS, recorded.getPolicy().getDisabledEnrichments());
