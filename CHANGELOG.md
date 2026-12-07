@@ -5,6 +5,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#1861](https://github.com/wazuh/wazuh-indexer-plugins/issues/1861) | Add the `wazuh.case` fields to the FIM, SCA, vulnerabilities and IT Hygiene inventory state indices, added to existing indices on upgrade |
+| [#1772](https://github.com/wazuh/wazuh-indexer-plugins/issues/1772) | Disable and enable a single Standard rule with `PUT /rules/{id}`; the choice survives CTI updates, plan changes, snapshot loads and restarts |
 
 ### Changed
 

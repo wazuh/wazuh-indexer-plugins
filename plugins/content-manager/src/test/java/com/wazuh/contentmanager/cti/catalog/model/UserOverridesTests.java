@@ -38,6 +38,7 @@ public class UserOverridesTests extends OpenSearchTestCase {
         new UserOverrides(
                         new UserOverrides.PolicySettings(null, null, null, List.of("connection", "url_full")),
                         List.of(),
+                        List.of(),
                         List.of())
                 .writeInto(root, "standard");
 
@@ -57,7 +58,10 @@ public class UserOverridesTests extends OpenSearchTestCase {
         ObjectNode root = MAPPER.createObjectNode();
 
         new UserOverrides(
-                        new UserOverrides.PolicySettings(Boolean.TRUE, null, null, null), List.of(), List.of())
+                        new UserOverrides.PolicySettings(Boolean.TRUE, null, null, null),
+                        List.of(),
+                        List.of(),
+                        List.of())
                 .writeInto(root, "standard");
 
         UserOverrides.PolicySettings read = UserOverrides.forSpace(root, "standard").getPolicy();
@@ -70,7 +74,10 @@ public class UserOverridesTests extends OpenSearchTestCase {
         ObjectNode root = MAPPER.createObjectNode();
 
         new UserOverrides(
-                        new UserOverrides.PolicySettings(null, null, null, List.of()), List.of(), List.of())
+                        new UserOverrides.PolicySettings(null, null, null, List.of()),
+                        List.of(),
+                        List.of(),
+                        List.of())
                 .writeInto(root, "standard");
 
         assertEquals(
@@ -122,7 +129,7 @@ public class UserOverridesTests extends OpenSearchTestCase {
         assertEquals(Boolean.FALSE, converted.getIndexDiscardedEvents());
 
         ObjectNode root = MAPPER.createObjectNode();
-        new UserOverrides(converted, List.of(), List.of()).writeInto(root, "standard");
+        new UserOverrides(converted, List.of(), List.of(), List.of()).writeInto(root, "standard");
         JsonNode policy = root.path("standard").path(Constants.KEY_POLICY_SETTINGS);
         assertFalse(policy.has(Constants.KEY_ENRICHMENTS));
         assertEquals(1, policy.path(Constants.KEY_DISABLED_ENRICHMENTS).size());
@@ -138,6 +145,7 @@ public class UserOverridesTests extends OpenSearchTestCase {
         new UserOverrides(
                         UserOverrides.PolicySettings.legacy(null, null, null, List.of("geo")),
                         List.of(new UserOverrides.StoredFilter("f1", "{}")),
+                        List.of(),
                         List.of())
                 .writeInto(root, "standard");
 
@@ -171,6 +179,7 @@ public class UserOverridesTests extends OpenSearchTestCase {
                         new UserOverrides.PolicySettings(
                                 Boolean.FALSE, Boolean.TRUE, null, List.of("connection")),
                         List.of(new UserOverrides.StoredFilter("filter-id", "{\"document\":{}}")),
+                        List.of(),
                         List.of());
 
         original.writeInto(root, "standard");
@@ -213,10 +222,14 @@ public class UserOverridesTests extends OpenSearchTestCase {
         new UserOverrides(
                         new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
                         List.of(new UserOverrides.StoredFilter("draft-filter", "{}")),
+                        List.of(),
                         List.of())
                 .writeInto(root, "draft");
         new UserOverrides(
-                        new UserOverrides.PolicySettings(Boolean.TRUE, null, null, null), List.of(), List.of())
+                        new UserOverrides.PolicySettings(Boolean.TRUE, null, null, null),
+                        List.of(),
+                        List.of(),
+                        List.of())
                 .writeInto(root, "standard");
 
         assertEquals(Boolean.FALSE, UserOverrides.forSpace(root, "draft").getPolicy().getEnabled());
@@ -234,7 +247,8 @@ public class UserOverridesTests extends OpenSearchTestCase {
         new UserOverrides(
                         new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
                         List.of(new UserOverrides.StoredFilter("f1", "{}")),
-                        List.of(new UserOverrides.IntegrationOverride("i1", false, null)))
+                        List.of(new UserOverrides.IntegrationOverride("i1", false, null)),
+                        List.of())
                 .writeInto(root, "standard");
 
         assertFalse(root.toString().contains("\"" + Constants.KEY_SPACE + "\""));
@@ -255,7 +269,8 @@ public class UserOverridesTests extends OpenSearchTestCase {
                         List.of(),
                         List.of(
                                 new UserOverrides.IntegrationOverride("i1", false, null),
-                                new UserOverrides.IntegrationOverride("i2", true, null)))
+                                new UserOverrides.IntegrationOverride("i2", true, null)),
+                        List.of())
                 .writeInto(root, "standard");
 
         JsonNode written = root.path("standard").path(Constants.KEY_INTEGRATION_OVERRIDES);
@@ -279,7 +294,8 @@ public class UserOverridesTests extends OpenSearchTestCase {
                         List.of(),
                         List.of(
                                 new UserOverrides.IntegrationOverride("detector-only", null, Boolean.FALSE),
-                                new UserOverrides.IntegrationOverride("integration-only", Boolean.FALSE, null)))
+                                new UserOverrides.IntegrationOverride("integration-only", Boolean.FALSE, null)),
+                        List.of())
                 .writeInto(root, "standard");
 
         UserOverrides read = UserOverrides.forSpace(root, "standard");
@@ -301,7 +317,10 @@ public class UserOverridesTests extends OpenSearchTestCase {
     public void testIntegrationsAreReadFromTheMapKey() {
         ObjectNode root = MAPPER.createObjectNode();
         new UserOverrides(
-                        null, List.of(), List.of(new UserOverrides.IntegrationOverride("i1", false, null)))
+                        null,
+                        List.of(),
+                        List.of(new UserOverrides.IntegrationOverride("i1", false, null)),
+                        List.of())
                 .writeInto(root, "standard");
 
         UserOverrides read = UserOverrides.forSpace(root, "standard");
@@ -320,7 +339,8 @@ public class UserOverridesTests extends OpenSearchTestCase {
                         List.of(),
                         List.of(
                                 new UserOverrides.IntegrationOverride("i1", false, null),
-                                new UserOverrides.IntegrationOverride("i2", true, null)))
+                                new UserOverrides.IntegrationOverride("i2", true, null)),
+                        List.of())
                 .writeInto(root, "standard");
 
         UserOverrides read = UserOverrides.forSpace(root, "standard");
@@ -338,7 +358,8 @@ public class UserOverridesTests extends OpenSearchTestCase {
         new UserOverrides(
                         new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
                         List.of(new UserOverrides.StoredFilter("f1", "{}")),
-                        List.of(new UserOverrides.IntegrationOverride("i1", false, null)))
+                        List.of(new UserOverrides.IntegrationOverride("i1", false, null)),
+                        List.of())
                 .writeInto(root, "standard");
 
         UserOverrides read = UserOverrides.forSpace(root, "standard");
@@ -351,9 +372,86 @@ public class UserOverridesTests extends OpenSearchTestCase {
     /** A registry written before integrations existed reads as an empty list, not null. */
     public void testIntegrationsAreEmptyWhenAbsent() {
         ObjectNode root = MAPPER.createObjectNode();
-        new UserOverrides(null, List.of(new UserOverrides.StoredFilter("f1", "{}")), List.of())
+        new UserOverrides(
+                        null, List.of(new UserOverrides.StoredFilter("f1", "{}")), List.of(), List.of())
                 .writeInto(root, "standard");
 
         assertTrue(UserOverrides.forSpace(root, "standard").getIntegrations().isEmpty());
+    }
+
+    /**
+     * Disabled rules are written as a map keyed by rule id, each entry saying it is disabled and
+     * holding the offset the rule had, and read back as written.
+     */
+    public void testRulesRoundTripAsAMapKeyedById() {
+        ObjectNode root = MAPPER.createObjectNode();
+
+        new UserOverrides(
+                        null,
+                        List.of(),
+                        List.of(),
+                        List.of(
+                                new UserOverrides.RuleOverride("r1", 42L),
+                                new UserOverrides.RuleOverride("r2", null)))
+                .writeInto(root, "standard");
+
+        JsonNode rules = root.path("standard").path(Constants.KEY_RULE_OVERRIDES);
+        assertTrue(rules.isObject());
+        assertFalse(rules.path("r1").path(Constants.KEY_ENABLED).asBoolean(true));
+        assertEquals(42L, rules.path("r1").path(Constants.KEY_OFFSET).asLong());
+        assertFalse("an unknown offset is not written", rules.path("r2").has(Constants.KEY_OFFSET));
+
+        List<UserOverrides.RuleOverride> read = UserOverrides.forSpace(root, "standard").getRules();
+        assertEquals(2, read.size());
+        assertEquals("r1", read.get(0).getId());
+        assertEquals(Long.valueOf(42L), read.get(0).getOffset());
+        assertEquals("r2", read.get(1).getId());
+        assertNull(read.get(1).getOffset());
+    }
+
+    /**
+     * Only disabled rules are recorded: an entry that says enabled is not a decision, and is dropped.
+     */
+    public void testARuleEntryThatSaysEnabledIsIgnored() throws Exception {
+        JsonNode registry =
+                MAPPER.readTree(
+                        "{\"standard\":{\"rules\":{\"r1\":{\"enabled\":true},\"r2\":{\"enabled\":false}}}}");
+
+        List<UserOverrides.RuleOverride> read = UserOverrides.forSpace(registry, "standard").getRules();
+
+        assertEquals(1, read.size());
+        assertEquals("r2", read.get(0).getId());
+    }
+
+    /**
+     * A registry written before rules could be disabled reads with no rules, and writing another
+     * section keeps the rules already recorded: the space node is rebuilt from the known sections.
+     */
+    public void testRulesAreEmptyWhenAbsentAndSurviveAWriteOfAnotherSection() throws Exception {
+        assertTrue(
+                UserOverrides.forSpace(MAPPER.readTree("{\"standard\":{\"filters\":[]}}"), "standard")
+                        .getRules()
+                        .isEmpty());
+
+        ObjectNode root =
+                (ObjectNode)
+                        MAPPER.readTree("{\"standard\":{\"rules\":{\"r1\":{\"enabled\":false,\"offset\":3}}}}");
+        UserOverrides current = UserOverrides.forSpace(root, "standard");
+        new UserOverrides(
+                        new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
+                        current.getFilters(),
+                        current.getIntegrations(),
+                        current.getRules())
+                .writeInto(root, "standard");
+
+        assertEquals(3L, root.path("standard").path("rules").path("r1").path("offset").asLong());
+    }
+
+    /** A space where only rules are recorded is not empty, so apply has work to do. */
+    public void testOnlyDisabledRulesAreNotEmpty() {
+        assertTrue(new UserOverrides(null, null, null, null).isEmpty());
+        assertFalse(
+                new UserOverrides(null, null, null, List.of(new UserOverrides.RuleOverride("r1", null)))
+                        .isEmpty());
     }
 }
