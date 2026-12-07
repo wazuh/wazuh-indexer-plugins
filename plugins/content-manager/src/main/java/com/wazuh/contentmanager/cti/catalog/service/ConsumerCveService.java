@@ -65,6 +65,15 @@ public class ConsumerCveService extends AbstractConsumerService {
         return mappings;
     }
 
+    /**
+     * Vulnerabilities do not reference each other, so a change of one missing from the stored content
+     * is skipped and the rest are applied.
+     */
+    @Override
+    protected boolean skipsUpdatesOfMissingDocuments() {
+        return true;
+    }
+
     @Override
     public void onSyncComplete(boolean isUpdated) {
         if (isUpdated) {

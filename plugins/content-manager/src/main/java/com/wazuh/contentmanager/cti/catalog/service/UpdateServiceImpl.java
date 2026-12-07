@@ -43,6 +43,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Changes;
 import com.wazuh.contentmanager.cti.catalog.model.Cve;
 import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
 import com.wazuh.contentmanager.cti.catalog.model.Offset;
+import com.wazuh.contentmanager.cti.catalog.model.SkippedChanges;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.NodeShutdown;
@@ -59,6 +60,16 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
     private final String consumerUri;
     private final ContentIndex singleIndex;
     private final boolean cveCatalog;
+    private final boolean skipMissingUpdateTargets;
+
+    /**
+     * The changes skipped since the content was last loaded from a snapshot: those recorded in the
+     * consumer document when the update started, plus the ones this update skips.
+     */
+    private SkippedChanges skippedChanges = SkippedChanges.NONE;
+
+    /** How many changes this update skipped. */
+    private long skippedThisUpdate;
 
     /**
      * Constructs a new UpdateServiceImpl.
@@ -79,6 +90,32 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
             ApiClient client,
             ConsumersIndex consumersIndex,
             Map<String, ContentIndex> indices) {
+        this(context, consumer, consumerType, consumerUri, client, consumersIndex, indices, false);
+    }
+
+    /**
+     * Constructs a new UpdateServiceImpl.
+     *
+     * @param context The context string (e.g., catalog ID) for the consumer.
+     * @param consumer The name of the consumer entity.
+     * @param consumerType The consumer type identifier used as local document id.
+     * @param consumerUri The full CTI consumer URL used to fetch remote changes.
+     * @param client The API client used to fetch changes.
+     * @param consumersIndex The index responsible for storing consumer state (offsets).
+     * @param indices A map of content type to {@link ContentIndex} managers.
+     * @param skipMissingUpdateTargets Whether an {@code update} change whose document does not exist
+     *     is skipped, logged and recorded in the consumer document instead of failing the update.
+     *     Applies to single-index consumers, whose updates are applied in batches.
+     */
+    public UpdateServiceImpl(
+            String context,
+            String consumer,
+            String consumerType,
+            String consumerUri,
+            ApiClient client,
+            ConsumersIndex consumersIndex,
+            Map<String, ContentIndex> indices,
+            boolean skipMissingUpdateTargets) {
         super(client);
         this.consumersIndex = consumersIndex;
         this.indices = indices;
@@ -88,6 +125,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
         this.consumerUri = consumerUri;
         this.singleIndex = indices.size() == 1 ? indices.values().iterator().next() : null;
         this.cveCatalog = this.singleIndex != null && indices.containsKey(Constants.KEY_CVES);
+        this.skipMissingUpdateTargets = skipMissingUpdateTargets;
     }
 
     /**
@@ -98,6 +136,10 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
      * offsets. 4. Delegates specific operations to {@link #applyOffset(Offset)}. 5. Persists a
      * checkpoint to the {@link LocalConsumer} record after each successful batch so that progress
      * survives failures.
+     *
+     * <p>When the service skips the updates of missing documents, such a change is logged and
+     * recorded in the {@code skipped_changes} of the consumer document with every checkpoint, and the
+     * rest of the changes are applied.
      *
      * <p>On failure the exception propagates to the caller without resetting the consumer offset,
      * allowing the next sync cycle to resume from the last checkpoint. A failure caused by this node
@@ -122,6 +164,8 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
             boolean effectiveIsPublic = current.isPublic();
             List<String> effectivePendingSyncPhases = current.getPendingSyncPhases();
             String effectiveUpdatedAt = current.getUpdatedAt();
+            this.skippedChanges = current.getSkippedChanges();
+            this.skippedThisUpdate = 0;
 
             long currentFromOffset = fromOffset;
             long lastAppliedOffset = fromOffset;
@@ -154,7 +198,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                 for (Offset offset : changes.get()) {
                     try {
                         if (offset.getType() != Offset.Type.UPDATE && !updateBatch.isEmpty()) {
-                            lastAppliedOffset = this.singleIndex.batchUpdate(updateBatch);
+                            lastAppliedOffset = this.applyUpdateBatch(updateBatch);
                             updateBatch.clear();
                         }
 
@@ -163,7 +207,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                                     new ContentIndex.UpdateTask(
                                             offset.getResource(), offset.getOperations(), offset.getOffset()));
                             if (updateBatch.size() >= PluginSettings.getInstance().getUpdateSubBatchSize()) {
-                                lastAppliedOffset = this.singleIndex.batchUpdate(updateBatch);
+                                lastAppliedOffset = this.applyUpdateBatch(updateBatch);
                                 updateBatch.clear();
                             }
                         } else {
@@ -189,7 +233,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
 
                 if (!updateBatch.isEmpty()) {
                     try {
-                        lastAppliedOffset = this.singleIndex.batchUpdate(updateBatch);
+                        lastAppliedOffset = this.applyUpdateBatch(updateBatch);
                     } catch (Exception e) {
                         ContentIndex.UpdateTask last = updateBatch.get(updateBatch.size() - 1);
                         this.logApplyFailure(e, last.offset(), Offset.Type.UPDATE, last.id());
@@ -222,7 +266,8 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                                         lastAppliedOffset,
                                         toOffset,
                                         effectivePendingSyncPhases)
-                                .withUpdatedAt(effectiveUpdatedAt),
+                                .withUpdatedAt(effectiveUpdatedAt)
+                                .withSkippedChanges(this.skippedChanges),
                         true);
 
                 batchCount++;
@@ -237,12 +282,51 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                 idx.flush();
             }
 
+            if (this.skippedThisUpdate > 0) {
+                log.warn(
+                        Constants.W_LOG_UPDATE_SKIPPED_MISSING_DOCUMENTS_SUMMARY,
+                        this.skippedThisUpdate,
+                        this.consumerType,
+                        this.skippedChanges.getCount());
+            }
             log.info(Constants.I_LOG_UPDATE_CONSUMER_SUCCESS, this.consumerType, lastAppliedOffset);
             return true;
         } catch (Exception e) {
             log.log(NodeShutdown.levelFor(e, Level.ERROR), Constants.E_LOG_UPDATE_FAILED, e.getMessage());
             throw new RuntimeException("Update failed for consumer [" + this.consumerType + "]", e);
         }
+    }
+
+    /**
+     * Applies a batch of {@code update} changes to the single content index. When the service skips
+     * the updates of missing documents, the changes of a document that does not exist are logged and
+     * added to {@link #skippedChanges}, and the rest of the batch is applied.
+     *
+     * @param batch The update changes, in offset order. Must not be empty.
+     * @return The offset of the last change of the batch.
+     * @throws Exception If the batch cannot be applied.
+     */
+    private long applyUpdateBatch(List<ContentIndex.UpdateTask> batch) throws Exception {
+        if (!this.skipMissingUpdateTargets) {
+            return this.singleIndex.batchUpdate(batch);
+        }
+        List<ContentIndex.UpdateTask> skipped = new ArrayList<>();
+        long last = this.singleIndex.batchUpdate(batch, skipped);
+        if (!skipped.isEmpty()) {
+            for (ContentIndex.UpdateTask task : skipped) {
+                log.warn(
+                        Constants.W_LOG_UPDATE_SKIPPED_MISSING_DOCUMENT,
+                        task.offset(),
+                        this.consumerType,
+                        Offset.Type.UPDATE,
+                        task.id());
+            }
+            SkippedChanges before = this.skippedChanges;
+            this.skippedChanges =
+                    before.add(skipped.stream().map(ContentIndex.UpdateTask::offset).toList());
+            this.skippedThisUpdate += this.skippedChanges.getCount() - before.getCount();
+        }
+        return last;
     }
 
     /**
@@ -460,7 +544,8 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                                         lastAppliedOffset,
                                         toOffset,
                                         effectivePendingSyncPhases)
-                                .withUpdatedAt(effectiveUpdatedAt),
+                                .withUpdatedAt(effectiveUpdatedAt)
+                                .withSkippedChanges(this.skippedChanges),
                         true);
             } catch (Exception ce) {
                 // Attempted even while the node stops. If it fails, the next update resumes from

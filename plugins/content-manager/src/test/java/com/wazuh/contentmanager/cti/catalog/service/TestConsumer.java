@@ -188,7 +188,10 @@ class TestConsumer extends AbstractConsumerService {
                 : super.rebuildFromSnapshotFile(current, snapshot);
     }
 
-    /** Records the update and, like {@link UpdateServiceImpl}, checkpoints the offset reached. */
+    /**
+     * Records the update and, like {@link UpdateServiceImpl}, checkpoints the offset reached, keeping
+     * the skipped changes.
+     */
     @Override
     boolean performIncrementalUpdate(
             String context,
@@ -213,7 +216,8 @@ class TestConsumer extends AbstractConsumerService {
                                     toOffset,
                                     toOffset,
                                     current.getPendingSyncPhases())
-                            .withUpdatedAt(current.getUpdatedAt()),
+                            .withUpdatedAt(current.getUpdatedAt())
+                            .withSkippedChanges(current.getSkippedChanges()),
                     true);
         } catch (Exception e) {
             throw new IllegalStateException(e);

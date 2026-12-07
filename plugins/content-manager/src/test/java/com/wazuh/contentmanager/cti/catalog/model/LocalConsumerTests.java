@@ -399,4 +399,47 @@ public class LocalConsumerTests extends OpenSearchTestCase {
                 failures, consumer.withUpdatedAt("2025-11-23T07:00:00.000Z").getEngineLoadFailures());
         Assert.assertTrue(consumer.withEngineLoadFailures(null).getEngineLoadFailures().isEmpty());
     }
+
+    /** skipped_changes round-trips through JSON and is absent from documents without it. */
+    public void testSkippedChangesRoundTrip() throws Exception {
+        String json =
+                "{\"name\":\"name\",\"context\":\"ctx\",\"status\":\"ready\","
+                        + "\"type\":\"cti:catalog:consumer:iocs\","
+                        + "\"resource\":\"https://cti/iocs\",\"is_public\":true,"
+                        + "\"local_offset\":5,\"remote_offset\":5";
+        LocalConsumer legacy = this.mapper.readValue(json + "}", LocalConsumer.class);
+        Assert.assertTrue(legacy.getSkippedChanges().isEmpty());
+        Assert.assertFalse(legacy.toXContent().toString().contains("skipped_changes"));
+
+        LocalConsumer stored =
+                this.mapper.readValue(
+                        json + ",\"skipped_changes\":{\"count\":3,\"offsets\":[4,2,3]}}", LocalConsumer.class);
+        Assert.assertEquals(new SkippedChanges(3, List.of(2L, 3L, 4L)), stored.getSkippedChanges());
+        Assert.assertTrue(
+                stored
+                        .toXContent()
+                        .toString()
+                        .contains("\"skipped_changes\":{\"count\":3,\"offsets\":[2,3,4]}"));
+    }
+
+    /** Copies keep the skipped changes, and withSkippedChanges replaces them. */
+    public void testCopiesCarryTheSkippedChanges() {
+        SkippedChanges skipped = new SkippedChanges(1, List.of(7L));
+        LocalConsumer consumer =
+                new LocalConsumer(
+                                "ctx",
+                                "name",
+                                "cti:catalog:consumer:iocs",
+                                "https://cti/iocs",
+                                true,
+                                LocalConsumer.Status.READY,
+                                7L,
+                                7L)
+                        .withSkippedChanges(skipped);
+
+        Assert.assertEquals(
+                skipped, consumer.withUpdatedAt("2026-12-07T15:00:00.000Z").getSkippedChanges());
+        Assert.assertEquals(skipped, consumer.withEngineLoadFailures(null).getSkippedChanges());
+        Assert.assertSame(SkippedChanges.NONE, consumer.withSkippedChanges(null).getSkippedChanges());
+    }
 }
