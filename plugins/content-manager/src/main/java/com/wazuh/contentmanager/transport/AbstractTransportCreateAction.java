@@ -463,7 +463,10 @@ public abstract class AbstractTransportCreateAction
                                         securityAnalyticsService,
                                         integrationService,
                                         listener),
-                        e -> respondWithError(listener, e)));
+                        e -> {
+                            this.rollbackExternalServicesAsPlugin(id, securityAnalyticsService);
+                            respondWithError(listener, e);
+                        }));
     }
 
     private void afterIndex(
@@ -491,7 +494,7 @@ public abstract class AbstractTransportCreateAction
                                     id,
                                     "to parent resource. Rolling back. Reason: " + e.getMessage());
                             index.delete(id);
-                            this.rollbackExternalServices(id, securityAnalyticsService);
+                            this.rollbackExternalServicesAsPlugin(id, securityAnalyticsService);
                             respondWithError(listener, e);
                         }));
     }
@@ -578,8 +581,37 @@ public abstract class AbstractTransportCreateAction
             SecurityAnalyticsService securityAnalyticsService,
             ActionListener<RestResponse> listener);
 
+    /**
+     * Undoes what {@link #syncExternalServices} sent for a resource whose content write or link
+     * failed afterwards, so that Security Analytics does not keep a resource the content never got.
+     * Runs with the plugin's thread context (see {@link TransportActionHelper#runAsPlugin}). Does
+     * nothing by default.
+     *
+     * @param id the id of the resource that was not created.
+     * @param securityAnalyticsService the service the resource was sent to.
+     */
     protected void rollbackExternalServices(
             String id, SecurityAnalyticsService securityAnalyticsService) {}
+
+    private void rollbackExternalServicesAsPlugin(
+            String id, SecurityAnalyticsService securityAnalyticsService) {
+        TransportActionHelper.runAsPlugin(
+                this.client, () -> this.rollbackExternalServices(id, securityAnalyticsService));
+    }
+
+    /**
+     * Listener for the request {@link #rollbackExternalServices} sends: a failure is logged, since
+     * the answer to the caller is already decided.
+     *
+     * @param <T> the response type.
+     * @param id the id of the resource being undone.
+     * @return the listener.
+     */
+    protected <T> ActionListener<T> undoListener(String id) {
+        return ActionListener.wrap(
+                response -> {},
+                e -> log.warn(Constants.W_LOG_SAP_UNDO_FAILED, this.getResourceType(), id, e.getMessage()));
+    }
 
     protected abstract void linkToParent(
             Client client,

@@ -25,7 +25,6 @@ buildscript {
     job_scheduler_version = System.getProperty("job_scheduler.version", opensearch_build)
     version_json = new JsonSlurper().parse(new File(projectDir, "../../VERSION.json"))
     w_version = System.getProperty("version") ?: version_json.version
-    w_stage = System.getProperty("stage") ?: version_json.stage
     revision = System.getProperty("revision", "0")
   }
 
@@ -206,13 +205,21 @@ dependencies {
 
 // Registered-instance tests: own cluster, CTI Console URL pointed at a fake served by the test.
 def ctiConsoleTests = "com.wazuh.contentmanager.rest.it.SubscriptionEnvironmentIT"
+
+// Drives real sync passes against the CTI catalog: around ten minutes, which is past the cap the
+// test framework puts on one suite and more than a shared run should spend. Out of check, with a
+// task of its own.
+def standardSpaceTests = "com.wazuh.contentmanager.rest.it.StandardSpaceReconciliationIT"
 def ctiConsolePort = new ServerSocket(0, 0, InetAddress.loopbackAddress).withCloseable { it.localPort }
 
 task integTest(type: RestIntegTestTask) {
   description = "Run tests against a cluster"
   testClassesDirs = sourceSets.test.output.classesDirs
   classpath = sourceSets.test.runtimeClasspath
-  filter { excludeTestsMatching ctiConsoleTests }
+  filter {
+    excludeTestsMatching ctiConsoleTests
+    excludeTestsMatching standardSpaceTests
+  }
 }
 
 task ctiConsoleIntegTest(type: RestIntegTestTask) {
@@ -222,6 +229,13 @@ task ctiConsoleIntegTest(type: RestIntegTestTask) {
   filter { includeTestsMatching ctiConsoleTests }
   nonInputProperties.systemProperty('tests.cti_console.port', ctiConsolePort)
 }
+task standardSpaceIntegTest(type: RestIntegTestTask) {
+  description = "Run the standard space reconciliation test against a cluster; needs the CTI catalog"
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  filter { includeTestsMatching standardSpaceTests }
+}
+
 tasks.named("check").configure { dependsOn(integTest, ctiConsoleIntegTest) }
 
 tasks.named("publishNebulaPublicationToMavenLocal").configure { dependsOn("generatePomFileForPluginZipPublication") }
@@ -229,7 +243,7 @@ tasks.named("publishNebulaPublicationToMavenLocal").configure { dependsOn("gener
 // Number of nodes to bring up for the integTest cluster. Override with -PnumNodes=N.
 def _numNodes = findProperty('numNodes') as Integer ?: 2
 
-tasks.matching { it.name in ['integTest', 'ctiConsoleIntegTest'] }.configureEach {
+tasks.matching { it.name in ['integTest', 'ctiConsoleIntegTest', 'standardSpaceIntegTest'] }.configureEach {
   // The --debug-jvm command-line option makes the cluster debuggable; this makes the tests debuggable
   if (System.getProperty("test.debug") != null) {
     jvmArgs '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:5005'
@@ -275,7 +289,8 @@ tasks.matching { it.name in ['integTest', 'ctiConsoleIntegTest'] }.configureEach
   }
 }
 
-def integTestClusters = testClusters.matching { it.name in ['integTest', 'ctiConsoleIntegTest'] }
+def integTestClusters =
+        testClusters.matching { it.name in ['integTest', 'ctiConsoleIntegTest', 'standardSpaceIntegTest'] }
 integTestClusters.configureEach {
   // Enable memory tracking to diagnose OOM errors.
   jvmArgs '-Xlog:gc*:file=gc.log:time,uptime,level,tags:filecount=5,filesize=10m'
@@ -290,7 +305,7 @@ integTestClusters.configureEach {
   jvmArgs '-da:org.opensearch.transport.Transports'
   systemProperty "INDEXER_TEST_ENV", "true"
   environment "DEPLOY_KEY", ""
-  systemProperty "wazuh.version", "v${w_version}-${w_stage}"
+  systemProperty "wazuh.version", "v${w_version}"
   setting 'plugins.content_manager.catalog.update_on_start', 'false'
   setting 'plugins.content_manager.catalog.update_on_schedule', 'false'
   setting 'plugins.content_manager.catalog.create_detectors', 'false'
@@ -299,9 +314,9 @@ integTestClusters.configureEach {
   // Security Analytics is installed on this cluster, so rule evaluation runs for real; only the
   // Engine's Unix socket is missing.
   setting 'plugins.content_manager.security_analytics.mock', 'false'
-  setting 'plugins.content_manager.catalog.ruleset', "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/rc3-t1-ruleset-5/consumers/public-ruleset-5"
-  setting 'plugins.content_manager.catalog.iocs', "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/t1-iocs-5/consumers/public-iocs-5"
-  setting 'plugins.content_manager.catalog.vulnerabilities', "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/t1-vulnerabilities-5/consumers/public-vulnerabilities-5"
+  setting 'plugins.content_manager.catalog.ruleset', "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5"
+  setting 'plugins.content_manager.catalog.iocs', "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-iocs-5/consumers/public-iocs-5"
+  setting 'plugins.content_manager.catalog.vulnerabilities', "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-vulnerabilities-5/consumers/public-vulnerabilities-5"
 
   // Cluster shrink exception thrown if numberOfNodes is set to 1, so only apply if > 1
   if (_numNodes > 1) numberOfNodes = _numNodes

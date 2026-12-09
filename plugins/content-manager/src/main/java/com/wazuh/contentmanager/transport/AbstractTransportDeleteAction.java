@@ -132,15 +132,8 @@ public abstract class AbstractTransportDeleteAction
                 return;
             }
 
-            if (!client.admin().indices().prepareExists(this.getIndexName()).get().isExists()) {
-                log.error(Constants.E_LOG_INDEX_NOT_FOUND, this.getIndexName());
-                respond(
-                        listener,
-                        new RestResponse(
-                                "Index not found: " + this.getIndexName(),
-                                RestStatus.INTERNAL_SERVER_ERROR.getStatus()));
-                return;
-            }
+            // No indices:admin/exists pre-check, so a delete needs only read: a missing index fails the
+            // get below.
 
             ContentIndex index = new ContentIndex(client, this.getIndexName(), null);
             if (!index.exists(id)) {

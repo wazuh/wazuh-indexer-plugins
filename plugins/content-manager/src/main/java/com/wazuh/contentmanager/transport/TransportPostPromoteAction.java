@@ -23,10 +23,13 @@ import com.fasterxml.jackson.databind.exc.ValueInstantiationException;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.common.inject.Inject;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.rest.RestStatus;
@@ -43,6 +46,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,8 +56,6 @@ import java.util.stream.Collectors;
 import com.wazuh.contentmanager.action.MessageStatusResponse;
 import com.wazuh.contentmanager.action.PostPromoteAction;
 import com.wazuh.contentmanager.action.PostPromoteRequest;
-import com.wazuh.contentmanager.action.ReloadEngineContentAction;
-import com.wazuh.contentmanager.action.ReloadEngineContentRequest;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
@@ -107,12 +109,31 @@ public class TransportPostPromoteAction
             EngineService engine,
             SecurityAnalyticsService securityAnalyticsService,
             Client client) {
+        this(
+                transportService,
+                actionFilters,
+                spaceService,
+                engine,
+                securityAnalyticsService,
+                client,
+                new DetectorLookupService(client));
+    }
+
+    /** Constructor with the detector lookup to use, for tests. */
+    TransportPostPromoteAction(
+            TransportService transportService,
+            ActionFilters actionFilters,
+            SpaceService spaceService,
+            EngineService engine,
+            SecurityAnalyticsService securityAnalyticsService,
+            Client client,
+            DetectorLookupService detectorLookupService) {
         super(PostPromoteAction.NAME, transportService, actionFilters, PostPromoteRequest::new);
         this.spaceService = spaceService;
         this.engine = engine;
         this.securityAnalyticsService = securityAnalyticsService;
         this.client = client;
-        this.detectorLookupService = new DetectorLookupService(client);
+        this.detectorLookupService = detectorLookupService;
     }
 
     // ── Entry point ──────────────────────────────────────────────────────────
@@ -228,32 +249,75 @@ public class TransportPostPromoteAction
                                             new ResourceChangeEntry(
                                                     changes.getRules(), Constants.KEY_RULES, rulesToApply, rulesToDelete));
 
+                            ChangeCheck check = new ChangeCheck();
                             processAllResourceTypesAsync(
                                     entries,
                                     0,
                                     sourceSpace.toString(),
                                     targetSpace.toString(),
+                                    check,
                                     ActionListener.wrap(
-                                            v ->
-                                                    buildPayloadAndCapture(
-                                                            policyDocument,
-                                                            targetSpace,
-                                                            policyToApply,
-                                                            integrationsToApply,
-                                                            kvdbsToApply,
-                                                            decodersToApply,
-                                                            filtersToApply,
-                                                            rulesToApply,
-                                                            integrationsToDelete,
-                                                            kvdbsToDelete,
-                                                            decodersToDelete,
-                                                            filtersToDelete,
-                                                            rulesToDelete,
-                                                            spaceDiff,
-                                                            listener),
+                                            v -> {
+                                                if (respondToFailedCheck(check, listener)) {
+                                                    return;
+                                                }
+                                                buildPayloadAndCapture(
+                                                        policyDocument,
+                                                        targetSpace,
+                                                        policyToApply,
+                                                        integrationsToApply,
+                                                        kvdbsToApply,
+                                                        decodersToApply,
+                                                        filtersToApply,
+                                                        rulesToApply,
+                                                        integrationsToDelete,
+                                                        kvdbsToDelete,
+                                                        decodersToDelete,
+                                                        filtersToDelete,
+                                                        rulesToDelete,
+                                                        spaceDiff,
+                                                        listener);
+                                            },
                                             e -> respondWithError(listener, e)));
                         },
                         e -> respondWithError(listener, e)));
+    }
+
+    /**
+     * Answers a promotion whose changes do not fit the spaces, and tells whether it did.
+     *
+     * <p>Called once the gathering phase has looked up every change and before anything is written,
+     * so a rejected promotion leaves both spaces as they were. Ids missing from the space they must
+     * be in come first: they are all named in a single {@code 400}, since they usually come from a
+     * stale promotion preview and a fresh one fixes every one of them at once. Only when there is
+     * none, an {@code add} of an id the target space already holds keeps its {@code 409}, reporting
+     * the first one in processing order as it always did.
+     *
+     * <p>The check reflects the spaces as they were read: a change made to them between this check
+     * and the consolidation is not detected.
+     *
+     * @param check the outcome of the gathering phase.
+     * @param listener receives the {@code 400} or {@code 409}, if any.
+     * @return {@code true} when the promotion was answered and must stop.
+     */
+    private boolean respondToFailedCheck(
+            ChangeCheck check, ActionListener<MessageStatusResponse> listener) {
+        if (!check.missing.isEmpty()) {
+            String message =
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_STALE_CHANGES,
+                            String.join("; ", check.missing));
+            log.warn(Constants.W_LOG_VALIDATION_FAILED, message);
+            listener.onResponse(new MessageStatusResponse(message, RestStatus.BAD_REQUEST));
+            return true;
+        }
+        if (check.firstConflict != null) {
+            respondWithError(
+                    listener, new OpenSearchStatusException(check.firstConflict, RestStatus.CONFLICT));
+            return true;
+        }
+        return false;
     }
 
     private void buildPayloadAndCapture(
@@ -326,6 +390,7 @@ public class TransportPostPromoteAction
             int idx,
             String sourceSpace,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         if (idx >= entries.size()) {
             listener.onResponse(null);
@@ -347,8 +412,11 @@ public class TransportPostPromoteAction
                 entry.resourcesToDelete,
                 sourceSpace,
                 targetSpace,
+                check,
                 ActionListener.wrap(
-                        v -> processAllResourceTypesAsync(entries, idx + 1, sourceSpace, targetSpace, listener),
+                        v ->
+                                processAllResourceTypesAsync(
+                                        entries, idx + 1, sourceSpace, targetSpace, check, listener),
                         listener::onFailure));
     }
 
@@ -361,6 +429,7 @@ public class TransportPostPromoteAction
             Set<String> resourcesToDelete,
             String sourceSpace,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         if (idx >= items.size()) {
             listener.onResponse(null);
@@ -381,6 +450,7 @@ public class TransportPostPromoteAction
                                         resourcesToDelete,
                                         sourceSpace,
                                         targetSpace,
+                                        check,
                                         listener),
                         listener::onFailure);
 
@@ -393,15 +463,28 @@ public class TransportPostPromoteAction
                             resourcesToApply,
                             sourceSpace,
                             targetSpace,
+                            check,
                             next);
             case UPDATE ->
                     processUpdateAsync(
-                            resourceId, resourceType, indexName, resourcesToApply, sourceSpace, next);
+                            resourceId,
+                            resourceType,
+                            indexName,
+                            resourcesToApply,
+                            sourceSpace,
+                            targetSpace,
+                            check,
+                            next);
             case REMOVE ->
-                    processRemoveAsync(resourceId, indexName, resourcesToDelete, targetSpace, next);
+                    processRemoveAsync(
+                            resourceId, resourceType, indexName, resourcesToDelete, targetSpace, check, next);
         }
     }
 
+    /**
+     * Stages an {@code add}. An id missing from the source space is recorded in {@code check} and the
+     * target space is not looked at; an id the target space already holds is recorded as a conflict.
+     */
     private void processAddAsync(
             String resourceId,
             String indexName,
@@ -409,6 +492,7 @@ public class TransportPostPromoteAction
             Map<String, Map<String, Object>> resourcesToApply,
             String sourceSpace,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         this.spaceService.getDocumentAsync(
                 indexName,
@@ -417,13 +501,8 @@ public class TransportPostPromoteAction
                 ActionListener.wrap(
                         (Map<String, Object> sourceDoc) -> {
                             if (sourceDoc == null) {
-                                listener.onFailure(
-                                        new IOException(
-                                                "Resource '"
-                                                        + resourceId
-                                                        + "' not found in "
-                                                        + resourceType
-                                                        + " for ADD operation"));
+                                check.notInSpace(resourceType, SpaceDiff.Operation.ADD, resourceId, sourceSpace);
+                                listener.onResponse(null);
                                 return;
                             }
                             validateSourceSpace(sourceDoc, resourceId, sourceSpace);
@@ -441,14 +520,13 @@ public class TransportPostPromoteAction
                                                                     targetDoc.getOrDefault(Constants.KEY_SPACE, new HashMap<>());
                                                     String targetDocSpaceName = targetDocSpace.get(Constants.KEY_NAME);
                                                     if (targetSpace.equals(targetDocSpaceName)) {
-                                                        listener.onFailure(
-                                                                new OpenSearchStatusException(
-                                                                        "Resource '"
-                                                                                + resourceId
-                                                                                + "' already exists in target space '"
-                                                                                + targetSpace
-                                                                                + "', use UPDATE operation instead",
-                                                                        RestStatus.CONFLICT));
+                                                        check.conflict(
+                                                                "Resource '"
+                                                                        + resourceId
+                                                                        + "' already exists in target space '"
+                                                                        + targetSpace
+                                                                        + "', use UPDATE operation instead");
+                                                        listener.onResponse(null);
                                                         return;
                                                     }
                                                 }
@@ -460,37 +538,76 @@ public class TransportPostPromoteAction
                         listener::onFailure));
     }
 
+    /**
+     * Stages an {@code update}. An id missing from the source space, or present there but missing
+     * from the target space, is recorded in {@code check}: an update never creates a resource.
+     *
+     * <p>The policy is left out of that check: its id is matched against the source space's policy
+     * (see {@link #processPolicyUpdateAsync}) and the target policy is resolved by space, which
+     * always holds one.
+     */
     private void processUpdateAsync(
             String resourceId,
             String resourceType,
             String indexName,
             Map<String, Map<String, Object>> resourcesToApply,
             String sourceSpace,
+            String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
-        ActionListener<Map<String, Object>> docListener =
+        if (resourceType.equals(Constants.KEY_POLICY)) {
+            processPolicyUpdateAsync(
+                    resourceId,
+                    sourceSpace,
+                    ActionListener.wrap(
+                            (Map<String, Object> sourcePolicy) -> {
+                                if (sourcePolicy == null) {
+                                    listener.onFailure(
+                                            new IOException(
+                                                    "Resource '"
+                                                            + resourceId
+                                                            + "' not found in "
+                                                            + resourceType
+                                                            + " for UPDATE operation"));
+                                    return;
+                                }
+                                validateSourceSpace(sourcePolicy, resourceId, sourceSpace);
+                                resourcesToApply.put(resourceId, sourcePolicy);
+                                listener.onResponse(null);
+                            },
+                            listener::onFailure));
+            return;
+        }
+
+        this.spaceService.getDocumentAsync(
+                indexName,
+                sourceSpace,
+                resourceId,
                 ActionListener.wrap(
                         (Map<String, Object> sourceDoc) -> {
                             if (sourceDoc == null) {
-                                listener.onFailure(
-                                        new IOException(
-                                                "Resource '"
-                                                        + resourceId
-                                                        + "' not found in "
-                                                        + resourceType
-                                                        + " for UPDATE operation"));
+                                check.notInSpace(resourceType, SpaceDiff.Operation.UPDATE, resourceId, sourceSpace);
+                                listener.onResponse(null);
                                 return;
                             }
                             validateSourceSpace(sourceDoc, resourceId, sourceSpace);
-                            resourcesToApply.put(resourceId, sourceDoc);
-                            listener.onResponse(null);
-                        },
-                        listener::onFailure);
 
-        if (resourceType.equals(Constants.KEY_POLICY)) {
-            processPolicyUpdateAsync(resourceId, sourceSpace, docListener);
-        } else {
-            this.spaceService.getDocumentAsync(indexName, sourceSpace, resourceId, docListener);
-        }
+                            this.spaceService.getDocumentAsync(
+                                    indexName,
+                                    targetSpace,
+                                    resourceId,
+                                    ActionListener.wrap(
+                                            (Map<String, Object> targetDoc) -> {
+                                                if (targetDoc == null) {
+                                                    check.updateNotInTarget(resourceType, resourceId, targetSpace);
+                                                } else {
+                                                    resourcesToApply.put(resourceId, sourceDoc);
+                                                }
+                                                listener.onResponse(null);
+                                            },
+                                            listener::onFailure));
+                        },
+                        listener::onFailure));
     }
 
     /**
@@ -542,11 +659,14 @@ public class TransportPostPromoteAction
         return null;
     }
 
+    /** Stages a {@code remove}. An id missing from the target space is recorded in {@code check}. */
     private void processRemoveAsync(
             String resourceId,
+            String resourceType,
             String indexName,
             Set<String> resourcesToDelete,
             String targetSpace,
+            ChangeCheck check,
             ActionListener<Void> listener) {
         this.spaceService.getDocumentAsync(
                 indexName,
@@ -554,19 +674,22 @@ public class TransportPostPromoteAction
                 resourceId,
                 ActionListener.wrap(
                         (Map<String, Object> targetDoc) -> {
-                            if (targetDoc != null) {
-                                @SuppressWarnings("unchecked")
-                                Map<String, String> targetDocSpace =
-                                        (Map<String, String>)
-                                                targetDoc.getOrDefault(Constants.KEY_SPACE, new HashMap<>());
-                                String targetDocSpaceName = targetDocSpace.get(Constants.KEY_NAME);
-                                if (!targetSpace.equals(targetDocSpaceName)) {
-                                    log.warn(
-                                            Constants.W_LOG_RESOURCE_NOT_IN_TARGET_SPACE,
-                                            resourceId,
-                                            targetDocSpaceName,
-                                            targetSpace);
-                                }
+                            if (targetDoc == null) {
+                                check.notInSpace(resourceType, SpaceDiff.Operation.REMOVE, resourceId, targetSpace);
+                                listener.onResponse(null);
+                                return;
+                            }
+                            @SuppressWarnings("unchecked")
+                            Map<String, String> targetDocSpace =
+                                    (Map<String, String>)
+                                            targetDoc.getOrDefault(Constants.KEY_SPACE, new HashMap<>());
+                            String targetDocSpaceName = targetDocSpace.get(Constants.KEY_NAME);
+                            if (!targetSpace.equals(targetDocSpaceName)) {
+                                log.warn(
+                                        Constants.W_LOG_RESOURCE_NOT_IN_TARGET_SPACE,
+                                        resourceId,
+                                        targetDocSpaceName,
+                                        targetSpace);
                             }
                             resourcesToDelete.add(resourceId);
                             log.debug(Constants.D_LOG_RESOURCE_MARKED_FOR_DELETION, resourceId, targetSpace);
@@ -778,6 +901,7 @@ public class TransportPostPromoteAction
                                 return;
                             }
                             log.debug(Constants.D_LOG_ENGINE_VALIDATION_COMPLETE, targetSpace);
+                            context.engineLoaded = true;
                             consolidateChangesAsync(context, listener);
                         },
                         listener::onFailure));
@@ -802,13 +926,14 @@ public class TransportPostPromoteAction
                                                         sapSyncAsync(
                                                                 context,
                                                                 ActionListener.wrap(
-                                                                        v3 -> afterConsolidationPhase(context, listener),
-                                                                        e -> {
-                                                                            log.warn(
-                                                                                    "SAP sync error during consolidation: {}",
-                                                                                    e.getMessage());
-                                                                            afterConsolidationPhase(context, listener);
-                                                                        })),
+                                                                        v3 -> {
+                                                                            if (context.sapRefusals.isEmpty()) {
+                                                                                this.afterConsolidationPhase(context, listener);
+                                                                            } else {
+                                                                                this.rollbackAfterSapRefusals(context, listener);
+                                                                            }
+                                                                        },
+                                                                        e -> this.rollbackAndFail(context, e, listener))),
                                                 e -> rollbackAndFail(context, e, listener))),
                         e -> rollbackAndFail(context, e, listener)));
     }
@@ -861,46 +986,85 @@ public class TransportPostPromoteAction
                         listener::onFailure));
     }
 
-    // ── SAP synchronization (best-effort) ────────────────────────────────────
+    // ── SAP synchronization ──────────────────────────────────────────────────
 
+    /**
+     * Sends the promoted rules and integrations to Security Analytics, one at a time. A resource that
+     * Security Analytics refuses (see {@link #isRefusal}) is recorded in {@link
+     * PromotionContext#sapRefusals} and the sync goes on with the next one, so the answer can name
+     * every refused resource; the caller rolls the promotion back when any was refused, because the
+     * user may not make that change. Other failures are only logged. The resources Security Analytics
+     * deleted are recorded in {@link PromotionContext#sapDeleted}, for the rollback to restore.
+     */
     private void sapSyncAsync(PromotionContext context, ActionListener<Void> listener) {
-        Space targetSpaceEnum = Space.fromValue(context.targetSpace);
+        this.recordDetectorsOfRemovedRulesAsync(
+                context,
+                ActionListener.wrap(v -> this.sapSyncChangesAsync(context, listener), listener::onFailure));
+    }
 
+    /**
+     * Records, for each rule a promotion into {@code custom} removes, the detectors that use it.
+     *
+     * <p>Deleting the custom copy of a rule from Security Analytics also removes it from every
+     * detector that uses it. If the promotion is rolled back afterwards, the rule is created again
+     * and added back to these detectors (see {@link #restoreSapDeletedEntryAsync}). The detectors are
+     * read before any Security Analytics change, so a failed read fails the promotion while there is
+     * still nothing to undo there. Other target spaces are not read: detectors only use the custom
+     * copies of rules.
+     */
+    private void recordDetectorsOfRemovedRulesAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        if (Space.fromValue(context.targetSpace) != Space.CUSTOM || context.rulesToDelete.isEmpty()) {
+            listener.onResponse(null);
+            return;
+        }
+        this.detectorLookupService.findAllDetectorsUsingRules(
+                context.rulesToDelete,
+                ActionListener.wrap(
+                        detectors -> {
+                            for (DetectorLookupService.DetectorRules detector : detectors) {
+                                for (String ruleId : detector.ruleIds()) {
+                                    if (context.rulesToDelete.contains(ruleId)) {
+                                        context
+                                                .ruleDetectors
+                                                .computeIfAbsent(ruleId, k -> new ArrayList<>())
+                                                .add(detector.id());
+                                    }
+                                }
+                            }
+                            listener.onResponse(null);
+                        },
+                        listener::onFailure));
+    }
+
+    private void sapSyncChangesAsync(PromotionContext context, ActionListener<Void> listener) {
         List<String> rulesToDelete = new ArrayList<>(context.rulesToDelete);
         List<String> integrationsToDelete = new ArrayList<>(context.integrationsToDelete);
 
-        sapDeleteAsync(
+        this.sapDeleteAsync(
+                context,
                 rulesToDelete,
                 0,
                 "rule",
-                targetSpaceEnum,
-                context.targetSpace,
                 ActionListener.wrap(
                         v ->
-                                sapDeleteAsync(
+                                this.sapDeleteAsync(
+                                        context,
                                         integrationsToDelete,
                                         0,
                                         "integration",
-                                        targetSpaceEnum,
-                                        context.targetSpace,
                                         ActionListener.wrap(
                                                 v2 ->
-                                                        upsertSapResourcesAsync(
+                                                        this.upsertSapResourcesAsync(
+                                                                context,
                                                                 context.integrationsToApply,
-                                                                context.oldVersions.getOrDefault(
-                                                                        Constants.KEY_INTEGRATIONS, Collections.emptyMap()),
                                                                 Constants.KEY_INTEGRATIONS,
-                                                                targetSpaceEnum,
-                                                                context.targetSpace,
                                                                 ActionListener.wrap(
                                                                         v3 ->
-                                                                                upsertSapResourcesAsync(
+                                                                                this.upsertSapResourcesAsync(
+                                                                                        context,
                                                                                         context.rulesToApply,
-                                                                                        context.oldVersions.getOrDefault(
-                                                                                                Constants.KEY_RULES, Collections.emptyMap()),
                                                                                         Constants.KEY_RULES,
-                                                                                        targetSpaceEnum,
-                                                                                        context.targetSpace,
                                                                                         listener),
                                                                         listener::onFailure)),
                                                 listener::onFailure)),
@@ -908,11 +1072,10 @@ public class TransportPostPromoteAction
     }
 
     private void sapDeleteAsync(
+            PromotionContext context,
             List<String> ids,
             int idx,
             String kind,
-            Space targetSpaceEnum,
-            String targetSpace,
             ActionListener<Void> listener) {
         if (idx >= ids.size()) {
             listener.onResponse(null);
@@ -921,17 +1084,24 @@ public class TransportPostPromoteAction
         String id = ids.get(idx);
         ActionListener<ActionResponse> itemListener =
                 ActionListener.wrap(
-                        r -> sapDeleteAsync(ids, idx + 1, kind, targetSpaceEnum, targetSpace, listener),
+                        r -> {
+                            context.sapDeleted.add(kind + " " + id);
+                            this.sapDeleteAsync(context, ids, idx + 1, kind, listener);
+                        },
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_DELETE_RESOURCE_FAILED,
                                     kind,
                                     id,
-                                    targetSpace,
+                                    context.targetSpace,
                                     e.getMessage());
-                            sapDeleteAsync(ids, idx + 1, kind, targetSpaceEnum, targetSpace, listener);
+                            if (TransportPostPromoteAction.isRefusal(e)) {
+                                context.sapRefusals.put(kind + " " + id, e);
+                            }
+                            this.sapDeleteAsync(context, ids, idx + 1, kind, listener);
                         });
 
+        Space targetSpaceEnum = Space.fromValue(context.targetSpace);
         if ("rule".equals(kind)) {
             this.securityAnalyticsService.deleteRule(id, targetSpaceEnum, itemListener);
         } else {
@@ -940,24 +1110,19 @@ public class TransportPostPromoteAction
     }
 
     private void upsertSapResourcesAsync(
+            PromotionContext context,
             Map<String, Map<String, Object>> resources,
-            Map<String, Map<String, Object>> oldVersionsForType,
             String resourceType,
-            Space targetSpaceEnum,
-            String targetSpace,
             ActionListener<Void> listener) {
         List<Map.Entry<String, Map<String, Object>>> entries = new ArrayList<>(resources.entrySet());
-        upsertSapEntryAsync(
-                entries, 0, oldVersionsForType, resourceType, targetSpaceEnum, targetSpace, listener);
+        this.upsertSapEntryAsync(context, entries, 0, resourceType, listener);
     }
 
     private void upsertSapEntryAsync(
+            PromotionContext context,
             List<Map.Entry<String, Map<String, Object>>> entries,
             int idx,
-            Map<String, Map<String, Object>> oldVersionsForType,
             String resourceType,
-            Space targetSpaceEnum,
-            String targetSpace,
             ActionListener<Void> listener) {
         if (idx >= entries.size()) {
             listener.onResponse(null);
@@ -967,52 +1132,36 @@ public class TransportPostPromoteAction
         Map<String, Object> doc = entry.getValue();
 
         if (!doc.containsKey(Constants.KEY_DOCUMENT)) {
-            upsertSapEntryAsync(
-                    entries,
-                    idx + 1,
-                    oldVersionsForType,
-                    resourceType,
-                    targetSpaceEnum,
-                    targetSpace,
-                    listener);
+            this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener);
             return;
         }
 
         @SuppressWarnings("unchecked")
         Map<String, Object> document = (Map<String, Object>) doc.get(Constants.KEY_DOCUMENT);
         RestRequest.Method method =
-                oldVersionsForType.get(entry.getKey()) == null
+                context.oldVersions.getOrDefault(resourceType, Collections.emptyMap()).get(entry.getKey())
+                                == null
                         ? RestRequest.Method.POST
                         : RestRequest.Method.PUT;
 
         ActionListener<ActionResponse> itemListener =
                 ActionListener.wrap(
-                        r ->
-                                upsertSapEntryAsync(
-                                        entries,
-                                        idx + 1,
-                                        oldVersionsForType,
-                                        resourceType,
-                                        targetSpaceEnum,
-                                        targetSpace,
-                                        listener),
+                        r -> this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener),
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_SYNC_RESOURCE_FAILED,
                                     resourceType,
                                     entry.getKey(),
-                                    targetSpace,
+                                    context.targetSpace,
                                     e.getMessage());
-                            upsertSapEntryAsync(
-                                    entries,
-                                    idx + 1,
-                                    oldVersionsForType,
-                                    resourceType,
-                                    targetSpaceEnum,
-                                    targetSpace,
-                                    listener);
+                            if (TransportPostPromoteAction.isRefusal(e)) {
+                                context.sapRefusals.put(
+                                        TransportPostPromoteAction.sapKey(resourceType, entry.getKey()), e);
+                            }
+                            this.upsertSapEntryAsync(context, entries, idx + 1, resourceType, listener);
                         });
 
+        Space targetSpaceEnum = Space.fromValue(context.targetSpace);
         if (Constants.KEY_INTEGRATIONS.equals(resourceType)) {
             this.securityAnalyticsService.upsertIntegration(
                     MAPPER.valueToTree(document), targetSpaceEnum, method, itemListener);
@@ -1035,27 +1184,57 @@ public class TransportPostPromoteAction
                             // now-consolidated content into its own Engine, keyed off the target space's
                             // freshly recomputed hash. Reuses the same node-local, hash-gated loader as the
                             // STANDARD path; nodes that are down converge later via the cluster-state listener.
-                            broadcastEngineReload();
+                            TransportActionHelper.broadcastEngineReload(this.client);
                             listener.onResponse(
                                     new MessageStatusResponse(Constants.S_200_PROMOTION_COMPLETED, RestStatus.OK));
                         },
                         e -> respondWithError(listener, e)));
     }
 
+    // ── Rollback ─────────────────────────────────────────────────────────────
+
     /**
-     * Fires the cluster-wide Engine reload broadcast (fire-and-forget). Each node reloads any tracked
-     * space whose hash changed; failures are logged and never affect the promote response.
+     * Whether a Security Analytics failure means the user may not make the change: a security
+     * exception, or a {@code 403} Security Analytics raises itself, such as when the user cannot read
+     * the event indices of a detector the change updates.
      */
-    private void broadcastEngineReload() {
-        this.client.execute(
-                ReloadEngineContentAction.INSTANCE,
-                new ReloadEngineContentRequest(),
-                ActionListener.wrap(
-                        r -> log.debug(Constants.D_LOG_ENGINE_RELOAD_BROADCAST_SENT),
-                        e -> log.warn(Constants.W_LOG_ENGINE_RELOAD_BROADCAST_FAILED, e.getMessage())));
+    private static boolean isRefusal(Exception e) {
+        return TransportActionHelper.extractSecurityException(e) != null
+                || ExceptionsHelper.status(e) == RestStatus.FORBIDDEN;
     }
 
-    // ── Rollback ─────────────────────────────────────────────────────────────
+    /** The key a rule or an integration is recorded under in the promotion context. */
+    private static String sapKey(String resourceType, String id) {
+        return (Constants.KEY_INTEGRATIONS.equals(resourceType) ? "integration " : "rule ") + id;
+    }
+
+    /**
+     * Rolls back a promotion that Security Analytics refused, and answers with the refusal's status,
+     * naming every refused resource. Otherwise the target space would hold changes Security Analytics
+     * never got, and detectors would keep the old rules while the promotion was reported as done. The
+     * hash update and the Engine reload broadcast do not run; the rollback loads the restored space
+     * back into this node's Engine.
+     */
+    private void rollbackAfterSapRefusals(
+            PromotionContext context, ActionListener<MessageStatusResponse> listener) {
+        Exception first = context.sapRefusals.values().iterator().next();
+        String message =
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        String.join(", ", context.sapRefusals.keySet()),
+                        first.getMessage());
+        RestStatus status = ExceptionsHelper.status(first);
+        log.error(Constants.E_LOG_CONSOLIDATION_FAILED, message);
+        this.rollbackChangesAsync(
+                context,
+                ActionListener.wrap(
+                        v -> listener.onResponse(new MessageStatusResponse(message, status)),
+                        rollbackError -> {
+                            log.error("Rollback also failed: {}", rollbackError.getMessage());
+                            listener.onResponse(new MessageStatusResponse(message, status));
+                        }));
+    }
 
     private void rollbackAndFail(
             PromotionContext context, Exception cause, ActionListener<MessageStatusResponse> listener) {
@@ -1080,11 +1259,77 @@ public class TransportPostPromoteAction
                 ActionListener.wrap(
                         v -> {
                             log.info(Constants.I_LOG_ROLLBACK_COMPLETE, context.targetSpace);
-                            reconcileSapAfterRollbackAsync(context, listener);
+                            this.reconcileAfterRollbackAsync(context, listener);
                         },
                         e -> {
                             log.info(Constants.I_LOG_ROLLBACK_COMPLETE, context.targetSpace);
-                            reconcileSapAfterRollbackAsync(context, listener);
+                            this.reconcileAfterRollbackAsync(context, listener);
+                        }));
+    }
+
+    /**
+     * Puts Security Analytics and this node's Engine back in line with the target space the rollback
+     * restored.
+     *
+     * <p>Security Analytics is reconciled with the plugin's thread context: it only puts back what
+     * was there before the request, and the user may lack the permission an undo needs, such as
+     * deleting a rule they were allowed to add. The caller's context is back for what follows.
+     */
+    private void reconcileAfterRollbackAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        ThreadContext threadContext = this.client.threadPool().getThreadContext();
+        ActionListener<Void> reload =
+                ContextPreservingActionListener.wrapPreservingContext(
+                        ActionListener.wrap(
+                                v -> this.reloadTargetSpaceIntoEngineAsync(context, listener),
+                                e -> this.reloadTargetSpaceIntoEngineAsync(context, listener)),
+                        threadContext);
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            this.reconcileSapAfterRollbackAsync(context, reload);
+        }
+    }
+
+    /**
+     * Loads the target space, as the rollback restored it, into this node's Engine when the promotion
+     * had already loaded the new content into it. The space hash did not change, so the Engine
+     * content loader would skip the space. A failure is logged: the rollback is done either way.
+     */
+    private void reloadTargetSpaceIntoEngineAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        if (!context.engineLoaded) {
+            listener.onResponse(null);
+            return;
+        }
+        this.spaceService.buildEnginePayload(
+                context.targetSpace,
+                ActionListener.wrap(
+                        payload ->
+                                this.engine.promoteAsync(
+                                        payload,
+                                        ActionListener.wrap(
+                                                response -> {
+                                                    if (response.getStatus() != RestStatus.OK.getStatus()
+                                                            && response.getStatus() != RestStatus.ACCEPTED.getStatus()) {
+                                                        log.warn(
+                                                                Constants.W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED,
+                                                                context.targetSpace,
+                                                                response.getMessage());
+                                                    }
+                                                    listener.onResponse(null);
+                                                },
+                                                e -> {
+                                                    log.warn(
+                                                            Constants.W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED,
+                                                            context.targetSpace,
+                                                            e.getMessage());
+                                                    listener.onResponse(null);
+                                                })),
+                        e -> {
+                            log.warn(
+                                    Constants.W_LOG_ENGINE_ROLLBACK_RELOAD_FAILED,
+                                    context.targetSpace,
+                                    e.getMessage());
+                            listener.onResponse(null);
                         }));
     }
 
@@ -1190,6 +1435,7 @@ public class TransportPostPromoteAction
                                         ActionListener.wrap(
                                                 v2 ->
                                                         restoreSapDeletedAsync(
+                                                                context,
                                                                 context.deleteSnapshots.getOrDefault(
                                                                         Constants.KEY_INTEGRATIONS, Collections.emptyMap()),
                                                                 Constants.KEY_INTEGRATIONS,
@@ -1197,14 +1443,67 @@ public class TransportPostPromoteAction
                                                                 ActionListener.wrap(
                                                                         v3 ->
                                                                                 restoreSapDeletedAsync(
+                                                                                        context,
                                                                                         context.deleteSnapshots.getOrDefault(
                                                                                                 Constants.KEY_RULES, Collections.emptyMap()),
                                                                                         Constants.KEY_RULES,
                                                                                         targetSpaceEnum,
-                                                                                        listener),
+                                                                                        ActionListener.wrap(
+                                                                                                v4 ->
+                                                                                                        this.addBackRulesNotDeletedAsync(
+                                                                                                                context, listener),
+                                                                                                e ->
+                                                                                                        this.addBackRulesNotDeletedAsync(
+                                                                                                                context, listener))),
                                                                         e -> listener.onResponse(null))),
                                                 e -> listener.onResponse(null))),
                         e -> listener.onResponse(null)));
+    }
+
+    /**
+     * Adds back to their detectors the removed rules whose delete did not complete. A rule delete
+     * updates every detector that uses the rule before it deletes the rule, so a delete refused on one
+     * detector (for example, one whose source indices the user cannot read) can leave the rule already
+     * removed from the others. The rule is still in Security Analytics, so {@link
+     * #restoreSapDeletedAsync} does not create it again and does not add it back. Security Analytics
+     * answers the delete only once every detector update has finished, so the detectors read here are
+     * final; the action leaves alone the ones that still hold the rule. A failure is logged and the
+     * next rule goes on.
+     */
+    private void addBackRulesNotDeletedAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        List<Map.Entry<String, List<String>>> pending = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : context.ruleDetectors.entrySet()) {
+            if (!entry.getValue().isEmpty()
+                    && !context.sapDeleted.contains(
+                            TransportPostPromoteAction.sapKey(Constants.KEY_RULES, entry.getKey()))) {
+                pending.add(entry);
+            }
+        }
+        this.addBackRuleToDetectorsAsync(pending, 0, listener);
+    }
+
+    private void addBackRuleToDetectorsAsync(
+            List<Map.Entry<String, List<String>>> pending, int idx, ActionListener<Void> listener) {
+        if (idx >= pending.size()) {
+            listener.onResponse(null);
+            return;
+        }
+        String id = pending.get(idx).getKey();
+        List<String> detectors = pending.get(idx).getValue();
+        this.securityAnalyticsService.addRuleToDetectors(
+                id,
+                detectors,
+                ActionListener.wrap(
+                        added -> {
+                            log.debug(Constants.D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED, id, detectors);
+                            this.addBackRuleToDetectorsAsync(pending, idx + 1, listener);
+                        },
+                        e -> {
+                            log.warn(
+                                    Constants.W_LOG_SAP_ROLLBACK_DETECTORS_FAILED, id, detectors, e.getMessage());
+                            this.addBackRuleToDetectorsAsync(pending, idx + 1, listener);
+                        }));
     }
 
     private void revertSapAppliedAsync(
@@ -1270,16 +1569,34 @@ public class TransportPostPromoteAction
         }
     }
 
+    /**
+     * Sends back to Security Analytics the resources the promotion deleted from it. Only those in
+     * {@link PromotionContext#sapDeleted}: a delete Security Analytics refused, or that failed,
+     * changed nothing there, and sending the resource again would add a second copy.
+     */
     private void restoreSapDeletedAsync(
+            PromotionContext context,
             Map<String, Map<String, Object>> snapshots,
             String resourceType,
             Space targetSpaceEnum,
             ActionListener<Void> listener) {
-        List<Map.Entry<String, Map<String, Object>>> entries = new ArrayList<>(snapshots.entrySet());
-        restoreSapDeletedEntryAsync(entries, 0, resourceType, targetSpaceEnum, listener);
+        List<Map.Entry<String, Map<String, Object>>> entries = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Object>> entry : snapshots.entrySet()) {
+            if (context.sapDeleted.contains(
+                    TransportPostPromoteAction.sapKey(resourceType, entry.getKey()))) {
+                entries.add(entry);
+            }
+        }
+        restoreSapDeletedEntryAsync(context, entries, 0, resourceType, targetSpaceEnum, listener);
     }
 
+    /**
+     * Creates one deleted resource again in Security Analytics, then the next. A restored rule is
+     * also added back to the detectors the delete removed it from (see {@link
+     * #recordDetectorsOfRemovedRulesAsync}).
+     */
     private void restoreSapDeletedEntryAsync(
+            PromotionContext context,
             List<Map.Entry<String, Map<String, Object>>> entries,
             int idx,
             String resourceType,
@@ -1296,7 +1613,7 @@ public class TransportPostPromoteAction
                 ActionListener.wrap(
                         v ->
                                 restoreSapDeletedEntryAsync(
-                                        entries, idx + 1, resourceType, targetSpaceEnum, listener),
+                                        context, entries, idx + 1, resourceType, targetSpaceEnum, listener),
                         e -> {
                             log.warn(
                                     Constants.W_LOG_SAP_ROLLBACK_RESTORE_DELETED_FAILED,
@@ -1304,7 +1621,7 @@ public class TransportPostPromoteAction
                                     id,
                                     e.getMessage());
                             restoreSapDeletedEntryAsync(
-                                    entries, idx + 1, resourceType, targetSpaceEnum, listener);
+                                    context, entries, idx + 1, resourceType, targetSpaceEnum, listener);
                         });
 
         if (snapshot != null && snapshot.containsKey(Constants.KEY_DOCUMENT)) {
@@ -1320,7 +1637,28 @@ public class TransportPostPromoteAction
                                         resourceType,
                                         id,
                                         targetSpaceEnum);
-                                next.onResponse(null);
+                                List<String> detectors =
+                                        Constants.KEY_RULES.equals(resourceType) ? context.ruleDetectors.get(id) : null;
+                                if (detectors == null || detectors.isEmpty()) {
+                                    next.onResponse(null);
+                                    return;
+                                }
+                                this.securityAnalyticsService.addRuleToDetectors(
+                                        id,
+                                        detectors,
+                                        ActionListener.wrap(
+                                                added -> {
+                                                    log.debug(Constants.D_LOG_SAP_ROLLBACK_DETECTORS_RESTORED, id, detectors);
+                                                    next.onResponse(null);
+                                                },
+                                                e -> {
+                                                    log.warn(
+                                                            Constants.W_LOG_SAP_ROLLBACK_DETECTORS_FAILED,
+                                                            id,
+                                                            detectors,
+                                                            e.getMessage());
+                                                    next.onResponse(null);
+                                                }));
                             },
                             next::onFailure);
 
@@ -1608,6 +1946,45 @@ public class TransportPostPromoteAction
 
     // ── Inner classes ────────────────────────────────────────────────────────
 
+    /**
+     * What the gathering phase found wrong with the requested changes, in processing order (resource
+     * type order of the gathering phase, then payload order).
+     */
+    private static final class ChangeCheck {
+        /** One entry per change whose id is missing from the space it must be in. */
+        final List<String> missing = new ArrayList<>();
+
+        /** The message for the first {@code add} of an id the target space already holds, if any. */
+        String firstConflict;
+
+        void conflict(String message) {
+            if (this.firstConflict == null) {
+                this.firstConflict = message;
+            }
+        }
+
+        void notInSpace(String resourceType, SpaceDiff.Operation operation, String id, String space) {
+            this.missing.add(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_CHANGE_NOT_IN_SPACE,
+                            resourceType,
+                            operation,
+                            id,
+                            space));
+        }
+
+        void updateNotInTarget(String resourceType, String id, String targetSpace) {
+            this.missing.add(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_UPDATE_NOT_IN_TARGET,
+                            resourceType,
+                            id,
+                            targetSpace));
+        }
+    }
+
     private record ResourceChangeEntry(
             List<SpaceDiff.OperationItem> items,
             String resourceType,
@@ -1633,6 +2010,24 @@ public class TransportPostPromoteAction
         final Map<String, Map<String, Map<String, Object>>> oldVersions = new HashMap<>();
         final Map<String, Map<String, Map<String, Object>>> deleteSnapshots = new HashMap<>();
         final List<RollbackStep> rollbackSteps = new ArrayList<>();
+
+        /**
+         * Resources Security Analytics refused (see {@link #isRefusal}), as "rule <id>" or "integration
+         * <id>", in order.
+         */
+        final Map<String, Exception> sapRefusals = new LinkedHashMap<>();
+
+        /** Resources Security Analytics deleted, as "rule <id>" or "integration <id>". */
+        final Set<String> sapDeleted = new HashSet<>();
+
+        /**
+         * For each rule a promotion into {@code custom} removes, the detectors that used it before
+         * Security Analytics deleted it, to add it back on rollback.
+         */
+        final Map<String, List<String>> ruleDetectors = new HashMap<>();
+
+        /** Whether this node's Engine was loaded with the promoted content. */
+        boolean engineLoaded;
 
         PromotionContext(
                 JsonNode enginePayload,

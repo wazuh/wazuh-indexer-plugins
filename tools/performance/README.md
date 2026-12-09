@@ -216,6 +216,31 @@ cold-start view.
 > 9404 (JMX exporter→Prometheus, isolated), 9090/3000 (Prometheus/Grafana). Retrieve
 > artifacts with `scp -r <host>:.../runs ./`.
 
+## Search-side measurements
+
+The search workload measures search latency, optionally under the ingestion load, for search-side changes such as a cluster setting. It runs against any indexer the host can reach (Method 2 style), independent of `run.sh`.
+
+```bash
+# One run: the Dashboard-like workload with concurrent segment search off, under 1000 events/s
+./benchmark/run-search.sh --target https://<indexer>:9200 --user admin --password <pass> \
+  --setting search.concurrent_segment_search.mode=none --ingest-rate 1000 --ingest-warmup 120 \
+  --from 2026-12-02T10:00:00Z --to 2026-12-02T11:00:00Z --iterations 40 --warmup 3 --think 3 \
+  --label load-none-r1 --group load-none --out runs/search/load-none-r1
+
+# The same with the setting at auto, then the comparison table
+./benchmark/run-search.sh ... --setting search.concurrent_segment_search.mode=auto \
+  --label load-auto-r1 --group load-auto --out runs/search/load-auto-r1
+python3 analyze/search-report.py runs/search/*/ --pair load-none,load-auto --out search-report.md
+```
+
+- [benchmark/search-workload.py](benchmark/search-workload.py) runs the queries of a workload file `--iterations` times (after `--warmup` iterations it leaves out) and records the server-side `took` and the client round trip of every request. `--concurrency N` sends the queries of one iteration in parallel, like the panels of a dashboard that refreshes at once, and `--think` pauses between iterations. The shard request cache is bypassed unless `--request-cache` is given. `--from`/`--to` take ISO-8601 or `now-<N><s|m|h|d>` and are resolved once per run, so every iteration searches the same data. A fixed range in the past keeps the searched data identical while new events arrive.
+- [benchmark/workloads/dashboard.json](benchmark/workloads/dashboard.json) is the default workload: date histogram, top-N terms (with and without a pinned filter) and a histogram split by terms over `wazuh-events-v5-*`, date histogram and top-N terms over `wazuh-findings-v5-*`, a Discover request (hits sorted by `@timestamp` plus its histogram) and a filtered query without aggregations. Fields and indices are `params`, overridable with `--param KEY=VALUE`. Other workloads use the same format.
+- [benchmark/run-search.sh](benchmark/run-search.sh) wraps one run: applies the `--setting KEY=VALUE` cluster settings (persistent, `null` resets one), snapshots the node counters, samples the indexer every `--interval` seconds, starts `event-loader.py` at `--ingest-rate` events/s for the whole run when asked (the fixed event, or the documents of `--ingest-corpus FILE`), runs the workload, and writes `run-metadata.json` with the effective settings and the search window.
+- [benchmark/event-loader.py](benchmark/event-loader.py) `--corpus FILE` replays real events instead of the fixed one: an NDJSON file of bare documents (sent to `--index`) or `{"doc": {...}, "category": "<c>"}` records (sent to `wazuh-events-v5-<c>`), in file order, cycling, each with a fresh `@timestamp`. The mix of the file is the mix of the load, and real Engine output lets the detectors produce findings.
+- [analyze/search-report.py](analyze/search-report.py) groups runs by `--group`, pools their latencies (p50/p90 per query), shows the run-to-run spread of the per-run p50 and marks a change within that spread as noise, and lists the cost while the searches ran: stored events/s and drop rate of the loader, node and indexer CPU, heap, `search`/`index_searcher` queue peaks and rejections, and how many shard queries ran concurrently.
+
+Each run directory holds `search-runs.ndjson` (one line per request), `search-summary.json`/`.csv`, `metrics.csv`/`.ndjson` (sampler), `loader.ndjson` (one line per bulk, with ingestion), `node-stats-before.json`/`-after.json`, `cluster-settings.json` and `run-metadata.json`.
+
 ## Layout
 
 ```
@@ -227,6 +252,7 @@ tools/performance/
 ├── analyze/report.py               # aggregates a run → labeled hardware-utilization report.md
 ├── analyze/compare.py              # diffs two+ runs side by side → compare.md (e.g. 4.x vs 5.x)
 ├── analyze/plot.py                 # --kind timeline → timeline.png (spikes) | --kind average → averages.png (moving-average line)
+├── analyze/search-report.py        # search runs → latency p50/p90 per query + cost table (search-side)
 ├── vagrant/
 │   ├── Vagrantfile                 # PERF_SCENARIO=isolated (indexer+monitor) | real-world (aio+agents)
 │   ├── lib.sh                      # shared helpers (rsync, password/version detect, results pull)
@@ -251,9 +277,12 @@ tools/performance/
 │       ├── dashboard-provider.yml  # tells Grafana to load JSON dashboards at start
 │       ├── host-overview.json      # Host Overview dashboard (node_exporter PromQL)
 │       └── jvm-overview.json       # JVM Overview dashboard (JMX exporter PromQL)
-└── benchmark/                      # isolated-scenario findings load
+└── benchmark/                      # isolated-scenario findings load + search workload
     ├── event-loader.py             # steady-rate loader: TEST_EVENT → wazuh-events-v5-system-activity
-    └── run-load.sh                 # loader + sampler, then reports the findings count
+    ├── run-load.sh                 # loader + sampler, then reports the findings count
+    ├── search-workload.py          # repeatable search workload, took of every request → p50/p90
+    ├── run-search.sh               # one search run: settings + sampler + optional ingestion + workload
+    └── workloads/dashboard.json    # default workload: Dashboard-like panels, Discover, filtered query
 ```
 
 ## Output
@@ -328,6 +357,8 @@ indexing pressure, write/search thread-pool queue depth + **rejections/s** (attr
 to the window, not since boot), JVM heap %, GC count/time, segments, merge/refresh/flush,
 store size, doc count. See [metrics/sampler.py](metrics/sampler.py) for the exact fields,
 the labeled `report.md` surfaces avg + peak for each.
+
+**Search side:** indexer-process CPU %, active/queue/rejections/completed of the `search` and `index_searcher` pools, and the shard queries that ran with concurrent segment search (rate, latency, average slice count). [analyze/search-report.py](analyze/search-report.py) shows them per search run. The average slice count is node-wide and counts a shard without documents as 0 slices, so the empty backing indices of the other categories pull it below the slices of the shards that hold data; a search with `"profile": true` shows the `slice_count` of each shard.
 
 ## Troubleshooting
 

@@ -77,24 +77,6 @@ The logtest endpoints are deliberately reachable by low-privilege accounts. To k
 - **Body-size cap (413).** Every logtest REST handler checks the raw request-body length against `plugins.content_manager.logtest.max_body_bytes` (default 1 MiB; dynamic; range 1 KiB–16 MiB) before parsing or dispatching, via the shared `PayloadValidations.validateLogtestBodySize(...)` helper. An oversized body is rejected with **413 `REQUEST_ENTITY_TOO_LARGE`** and the message `logtest payload exceeds the maximum allowed size of <N> bytes.`, and the offending account and size are logged at `WARN`. This removes the input-to-response amplification the endpoint would otherwise permit, since the input is bounded before any work happens.
 - **Bounded thread pool (429).** The three transport actions offload execution onto a dedicated `FixedExecutorBuilder` pool named `content_manager_logtest` (size `max(1, allocatedProcessors / 2)`, queue 100), registered in `ContentManagerPlugin.getExecutorBuilders(...)`. This keeps the blocking Engine-socket call off the transport threads, and when the bounded queue is full excess requests are shed with **429 `TOO_MANY_REQUESTS`** (`logtest is busy: too many concurrent requests. Please retry later.`) instead of accumulating on the heap. Worst-case in-flight payload is bounded to roughly `(pool size + queue) * max_body_bytes`.
 
-All three transport actions run this work on the dedicated `content_manager_logtest` thread pool rather than the transport thread (see [Request size limit and concurrency](#request-size-limit-and-concurrency)).
-
-### Request size limit and concurrency
-
-The logtest endpoints are deliberately reachable by low-privilege accounts. To keep that surface from being used to exhaust the indexer's heap, two independent controls bound the work each request can cause:
-
-- **Body-size cap (413).** Every logtest REST handler checks the raw request-body length against `plugins.content_manager.logtest.max_body_bytes` (default 1 MiB; dynamic; range 1 KiB–16 MiB) before parsing or dispatching, via the shared `PayloadValidations.validateLogtestBodySize(...)` helper. An oversized body is rejected with **413 `REQUEST_ENTITY_TOO_LARGE`** and the message `logtest payload exceeds the maximum allowed size of <N> bytes.`, and the offending account and size are logged at `WARN`. This removes the input-to-response amplification the endpoint would otherwise permit, since the input is bounded before any work happens.
-- **Bounded thread pool (429).** The three transport actions offload execution onto a dedicated `FixedExecutorBuilder` pool named `content_manager_logtest` (size `max(1, allocatedProcessors / 2)`, queue 100), registered in `ContentManagerPlugin.getExecutorBuilders(...)`. This keeps the blocking Engine-socket call off the transport threads, and when the bounded queue is full excess requests are shed with **429 `TOO_MANY_REQUESTS`** (`logtest is busy: too many concurrent requests. Please retry later.`) instead of accumulating on the heap. Worst-case in-flight payload is bounded to roughly `(pool size + queue) * max_body_bytes`.
-
-All three transport actions run this work on the dedicated `content_manager_logtest` thread pool rather than the transport thread (see [Request size limit and concurrency](#request-size-limit-and-concurrency)).
-
-### Request size limit and concurrency
-
-The logtest endpoints are deliberately reachable by low-privilege accounts. To keep that surface from being used to exhaust the indexer's heap, two independent controls bound the work each request can cause:
-
-- **Body-size cap (413).** Every logtest REST handler checks the raw request-body length against `plugins.content_manager.logtest.max_body_bytes` (default 1 MiB; dynamic; range 1 KiB–16 MiB) before parsing or dispatching, via the shared `PayloadValidations.validateLogtestBodySize(...)` helper. An oversized body is rejected with **413 `REQUEST_ENTITY_TOO_LARGE`** and the message `logtest payload exceeds the maximum allowed size of <N> bytes.`, and the offending account and size are logged at `WARN`. This removes the input-to-response amplification the endpoint would otherwise permit, since the input is bounded before any work happens.
-- **Bounded thread pool (429).** The three transport actions offload execution onto a dedicated `FixedExecutorBuilder` pool named `content_manager_logtest` (size `max(1, allocatedProcessors / 2)`, queue 100), registered in `ContentManagerPlugin.getExecutorBuilders(...)`. This keeps the blocking Engine-socket call off the transport threads, and when the bounded queue is full excess requests are shed with **429 `TOO_MANY_REQUESTS`** (`logtest is busy: too many concurrent requests. Please retry later.`) instead of accumulating on the heap. Worst-case in-flight payload is bounded to roughly `(pool size + queue) * max_body_bytes`.
-
 ### LogtestService
 
 **Path**: `cti/catalog/service/LogtestService.java`
