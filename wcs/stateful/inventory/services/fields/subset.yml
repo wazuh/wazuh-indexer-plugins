@@ -83,6 +83,8 @@ fields:
                   platform: {}
                   type: {}
                   version: {}
+      case:
+        fields: "*"
       cluster:
         fields: "*"
       schema:

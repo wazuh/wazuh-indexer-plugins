@@ -13,9 +13,11 @@ When a detection rule matches an event, Ruleset Management creates a **finding**
 - **User attribution** — record which analyst last updated the case.
 - **Timestamps** — track when the case was created and last updated.
 
+The same `wazuh.case` object can be added to state documents (`wazuh-states-*`). See [Cases on state documents](#cases-on-state-documents).
+
 ## Case fields
 
-The following fields are available under `wazuh.case` in the findings data stream:
+The following fields are available under `wazuh.case` in the findings data stream and in the state indices:
 
 - **`wazuh.case.title`** (`match_only_text`) — short summary of the case.
 - **`wazuh.case.description`** (`match_only_text`) — longer free-form description of the case.
@@ -109,7 +111,56 @@ All fields inside `case` are optional — you can update only the fields you nee
 ### Error responses
 
 - **400** — invalid JSON, missing required fields, empty array, unknown or invalid `case` field, exceeding the configured bulk-size limit, or case management disabled (limit set to `0`).
-- **207** — partial failure; some items succeeded, some failed (e.g., document not found, or `_index` naming the data stream instead of its backing index).
+- **207** — partial failure; some items succeeded, some failed (e.g., document not found, `_index` naming the data stream instead of its backing index, an index whose mapping does not declare `wazuh.case`, or an item still in conflict after its retries).
+
+Each update is retried up to 3 times when the document changes between the read and the write of the update. Only `wazuh.case` is merged, so applying the update again over the newer version of the document loses nothing. An item that still conflicts after its retries fails with status `409` inside a `207` response, and its case is not saved.
+
+## Cases on state documents
+
+State documents describe the current state of an agent, and the Wazuh manager writes them. A case can be added to these state indices:
+
+- `wazuh-states-fim-files`, `wazuh-states-fim-registry-keys`, `wazuh-states-fim-registry-values`
+- `wazuh-states-sca`
+- `wazuh-states-vulnerabilities`
+- `wazuh-states-inventory-*`: `browser-extensions`, `groups`, `hardware`, `hotfixes`, `interfaces`, `networks`, `packages`, `ports`, `processes`, `protocols`, `services`, `system`, `users`
+
+The `wazuh-states-agent-config` and `wazuh-states-agent-stats` indices don't accept a case.
+
+The fields are the same as on findings (see [Case fields](#case-fields)). The state indices map `wazuh.case.comments` as a plain object, as the findings indices do.
+
+A case is set with the same [update findings](#updating-findings) endpoint. In `_index`, send the alias (for example `wazuh-states-inventory-packages`) or the index it points to, as returned in the `_index` of a search hit (for example `wazuh-states-inventory-packages-a`):
+
+```bash
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X PUT "https://127.0.0.1:9200/_plugins/_security_analytics/findings/_update" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "findings": [{
+      "_id": "<state-document-id>",
+      "_index": "wazuh-states-inventory-packages-a",
+      "case": {
+        "title": "Outdated curl on a production host",
+        "status": "acknowledged",
+        "severity": "medium"
+      }
+    }]
+  }'
+```
+
+To remove the case from a state document, delete `wazuh.case` with a scripted update. Retry it on conflicts too:
+
+```bash
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST "https://127.0.0.1:9200/wazuh-states-inventory-packages-a/_update/<state-document-id>?retry_on_conflict=3" \
+  -H "Content-Type: application/json" \
+  -d '{"script": {"lang": "painless", "source": "if (ctx._source.wazuh != null) { ctx._source.wazuh.remove(\"case\"); }"}}'
+```
+
+A document has no case until a user adds one, and no default value is written. The case takes no part in the document `_id`.
+
+When the agent reports a change, the manager rewrites the state document and keeps its `wazuh.case`. The case is deleted together with the document, for example when the item no longer exists on the endpoint, or when the agent is removed.
+
+The user who sets or removes a case needs the permissions listed in [Case management permissions](../../security/permissions.md#case-management-permissions).
+
+On a cluster upgraded from an earlier version, the setup plugin adds the `wazuh.case` fields to the existing state indices when the node starts, without copying any data.
 
 ## Example: triage workflow
 
