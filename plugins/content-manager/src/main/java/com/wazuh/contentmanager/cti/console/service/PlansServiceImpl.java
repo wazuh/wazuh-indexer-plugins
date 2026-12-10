@@ -205,68 +205,70 @@ public class PlansServiceImpl extends AbstractService implements PlansService {
         this.client.getCatalogPlans(
                 ActionListener.wrap(
                         response -> {
-                            if (response.getCode() == 200) {
-                                try {
-                                    CatalogPlansResponse parsedResponse =
-                                            this.mapper.readValue(response.getBodyText(), CatalogPlansResponse.class);
-                                    if (parsedResponse.getPlans() != null) {
-                                        Plan publicPlan =
-                                                parsedResponse.getPlans().stream()
-                                                        .filter(Plan::isPublic)
-                                                        .findFirst()
-                                                        .orElse(null);
-                                        if (publicPlan != null) {
-                                            log.debug(Constants.D_LOG_PUBLIC_PLAN_RETRIEVED, publicPlan.getName());
-                                        }
-                                        listener.onResponse(publicPlan);
-                                    } else {
-                                        listener.onResponse(null);
-                                    }
-                                } catch (IOException e) {
-                                    log.error("Failed to parse catalog plans response: {}", e.getMessage());
-                                    listener.onResponse(null);
-                                }
-                            } else {
-                                log.warn(
-                                        "Failed to fetch catalog plans: status={}, body={}",
-                                        response.getCode(),
-                                        response.getBodyText());
-                                listener.onResponse(null);
+                            Plan plan;
+                            try {
+                                plan = this.toPublicPlan(response);
+                            } catch (CtiConsoleUnavailableException e) {
+                                listener.onFailure(e);
+                                return;
                             }
+                            listener.onResponse(plan);
                         },
-                        e -> {
-                            log.error("Couldn't obtain catalog plans from CTI: {}", e.getMessage());
-                            listener.onResponse(null);
-                        }));
+                        e -> listener.onFailure(this.publicPlanRequestFailed(e))));
     }
 
-    private Plan getPublicPlan() {
+    private Plan getPublicPlan() throws CtiConsoleUnavailableException {
+        SimpleHttpResponse response;
         try {
-            SimpleHttpResponse response = this.client.getCatalogPlans();
-
-            if (response.getCode() == 200) {
-                CatalogPlansResponse parsedResponse =
-                        this.mapper.readValue(response.getBodyText(), CatalogPlansResponse.class);
-
-                if (parsedResponse.getPlans() != null) {
-                    Plan publicPlan =
-                            parsedResponse.getPlans().stream().filter(Plan::isPublic).findFirst().orElse(null);
-                    if (publicPlan != null) {
-                        log.debug(Constants.D_LOG_PUBLIC_PLAN_RETRIEVED, publicPlan.getName());
-                    }
-                    return publicPlan;
-                }
-            } else {
-                log.warn(
-                        "Failed to fetch catalog plans: status={}, body={}",
-                        response.getCode(),
-                        response.getBodyText());
-            }
-        } catch (ExecutionException | InterruptedException | TimeoutException e) {
-            log.error("Couldn't obtain catalog plans from CTI: {}", e.getMessage());
-        } catch (IOException e) {
-            log.error("Failed to parse catalog plans response: {}", e.getMessage());
+            response = this.client.getCatalogPlans();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw this.publicPlanRequestFailed(e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw this.publicPlanRequestFailed(e);
         }
-        return null;
+        return this.toPublicPlan(response);
+    }
+
+    /**
+     * Reads the public plan out of a {@code GET /catalog/plans} response.
+     *
+     * @param response the CTI Console response.
+     * @return the public plan, or {@code null} if the catalog lists none.
+     * @throws CtiConsoleUnavailableException if the response is not a {@code 200} or cannot be
+     *     parsed. A page that is not the catalog, such as the answer of a proxy that can't reach the
+     *     CTI Console, is one that cannot be parsed.
+     */
+    private Plan toPublicPlan(SimpleHttpResponse response) throws CtiConsoleUnavailableException {
+        if (response.getCode() != 200) {
+            log.warn(
+                    "Failed to fetch catalog plans: status={}, body={}",
+                    response.getCode(),
+                    response.getBodyText());
+            throw new CtiConsoleUnavailableException(
+                    "The CTI Console answered status " + response.getCode() + " to the public plan lookup.");
+        }
+        CatalogPlansResponse parsedResponse;
+        try {
+            parsedResponse = this.mapper.readValue(response.getBodyText(), CatalogPlansResponse.class);
+        } catch (IOException | IllegalArgumentException e) {
+            log.error("Failed to parse catalog plans response: {}", e.getMessage());
+            throw new CtiConsoleUnavailableException("Failed to parse the catalog plans.", e);
+        }
+        if (parsedResponse.getPlans() == null) {
+            return null;
+        }
+        Plan publicPlan =
+                parsedResponse.getPlans().stream().filter(Plan::isPublic).findFirst().orElse(null);
+        if (publicPlan != null) {
+            log.debug(Constants.D_LOG_PUBLIC_PLAN_RETRIEVED, publicPlan.getName());
+        }
+        return publicPlan;
+    }
+
+    private CtiConsoleUnavailableException publicPlanRequestFailed(Exception e) {
+        log.error("Couldn't obtain catalog plans from CTI: {}", e.getMessage());
+        return new CtiConsoleUnavailableException(
+                "The public plan lookup request to the CTI Console failed.", e);
     }
 }

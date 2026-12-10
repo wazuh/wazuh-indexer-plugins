@@ -75,7 +75,8 @@ public class TransportGetSubscriptionAction
                         e -> {
                             if (e instanceof CtiConsoleUnavailableException) {
                                 // The CTI Console could not be reached or gave an unusable answer. The
-                                // stored token was kept, so report the outage instead of a plan.
+                                // registration is unchanged (a stored token was kept), so report the
+                                // outage instead of a plan.
                                 listener.onResponse(
                                         new GetSubscriptionResponse(
                                                 Constants.E_502_CTI_PLAN_UNAVAILABLE, RestStatus.BAD_GATEWAY));

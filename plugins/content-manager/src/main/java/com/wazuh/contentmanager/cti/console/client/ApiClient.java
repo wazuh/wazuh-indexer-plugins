@@ -51,7 +51,11 @@ public class ApiClient {
 
     protected CloseableHttpAsyncClient client;
 
-    /** Request timeout, in seconds, applied to every Console call. */
+    /**
+     * Timeout, in seconds, of every Console call. A blocking call waits this long for its response.
+     * Every call waits at most this long to open a connection to each address of the host, and
+     * between two packets of the response.
+     */
     private final int timeout;
 
     /** Constructs an CtiApiClient instance. */
@@ -61,9 +65,14 @@ public class ApiClient {
         this.buildClient();
     }
 
-    /** Builds and starts the Http client. */
+    /**
+     * Builds and starts the Http client. The async calls have no deadline of their own, so the client
+     * limits opening a connection too: without that limit, a host whose packets are dropped holds
+     * them for HttpClient's three minutes per address.
+     */
     private void buildClient() {
-        this.client = CtiHttpClients.asyncBuilder(Timeout.ofSeconds(this.timeout)).build();
+        Timeout callTimeout = Timeout.ofSeconds(this.timeout);
+        this.client = CtiHttpClients.asyncBuilder(callTimeout, callTimeout).build();
 
         this.client.start();
     }
