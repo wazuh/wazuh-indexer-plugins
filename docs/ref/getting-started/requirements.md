@@ -34,6 +34,8 @@ The Wazuh indexer can be installed as a single-node or as a multi-node cluster.
 </tbody>
 </table>
 
+The CPU a node needs depends on the events per second (EPS) it receives and on how many of them match a detection rule. See [Performance](../performance.md) to size the nodes for your load.
+
 #### Disk space requirements
 
 The amount of data depends on the generated events per second (EPS). This table details the estimated disk space needed per agent to store 90 days of events on a Wazuh indexer server, depending on the type of monitored endpoints.

@@ -169,6 +169,8 @@ Correlation and enrichment are bounded separately, because enrichment is what wr
 
 The enrichment throughput settings shape the load the pipeline puts on the cluster: `enrich_batch_size` findings are drained per in-flight permit and their source events are fetched in one combined MultiGet; enriched documents are buffered and written in bulks of `bulk_size`, flushed at least every `flush_interval` seconds; `max_in_flight` bounds the concurrent enrichment chains; and `rule_cache_max_size` bounds the in-memory rule-metadata cache.
 
+These limits protect the node; they don't add capacity. A node whose load stays above its capacity loses findings or events whatever their values: see [Performance](../../performance.md) for how an overloaded Wazuh Indexer behaves and how to size it.
+
 ### Updating a setting at runtime
 
 Almost every Ruleset Management setting is dynamic. To change one without restarting the node, use the Cluster Settings API:
