@@ -45,6 +45,9 @@ import com.wazuh.contentmanager.utils.Constants;
  */
 public class PromoteIT extends ContentManagerRestTestCase {
 
+    /** Security Analytics index of the log types, one per integration and space. */
+    private static final String SAP_LOG_TYPES_INDEX = ".opensearch-sap-log-types-config";
+
     /** Indices the promotion preview reads. */
     private static final List<String> CONTENT_INDICES =
             List.of(
@@ -668,6 +671,105 @@ public class PromoteIT extends ContentManagerRestTestCase {
 
         // 6. Verify test-space integration still references the decoder
         this.assertResourceInIntegrationList(integrationId, Constants.KEY_DECODERS, decoderId, "test");
+    }
+
+    /**
+     * Promoting an update of an integration updates its Security Analytics log type in the target
+     * space.
+     *
+     * <p>Each space holds its own log type for an integration. Outside draft its {@code _id} is not
+     * the integration's id, and an update promoted to test or custom used to look up an {@code _id}
+     * no log type had: Security Analytics refused it ({@code Log Type with id ... cannot be
+     * updated}), the promotion still answered 200, and the log type kept its previous version.
+     *
+     * <p>Verifies, for test and custom, that the second promotion updates the log type the first one
+     * created: still one log type for the integration in that space, the same {@code _id}, and the
+     * new description.
+     *
+     * @throws IOException On communication error
+     */
+    public void testPostPromote_integrationUpdateUpdatesItsLogType() throws IOException {
+        String integrationId = this.createIntegration("promote-int-update");
+        this.promote("draft");
+        this.promote("test");
+        String testLogTypeId = this.logTypeOf(integrationId, "test").path("_id").asText();
+        String customLogTypeId = this.logTypeOf(integrationId, "custom").path("_id").asText();
+
+        // spotless:off
+        String payload = """
+                {
+                    "resource": {
+                        "metadata": {
+                            "title": "promote-int-update",
+                            "author": "Wazuh Inc.",
+                            "description": "Second revision.",
+                            "documentation": "test-doc",
+                            "references": ["https://wazuh.com"]
+                        },
+                        "category": "cloud-services",
+                        "enabled": true,
+                        "rules": [],
+                        "decoders": [],
+                        "kvdbs": []
+                    }
+                }
+                """;
+        // spotless:on
+        Response update =
+                this.makeRequest("PUT", PluginSettings.INTEGRATIONS_URI + "/" + integrationId, payload);
+        assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(update));
+        this.promote("draft");
+        this.promote("test");
+
+        JsonNode testLogType = this.logTypeOf(integrationId, "test");
+        assertEquals(testLogTypeId, testLogType.path("_id").asText());
+        assertEquals("Second revision.", testLogType.path("_source").path("description").asText());
+        JsonNode customLogType = this.logTypeOf(integrationId, "custom");
+        assertEquals(customLogTypeId, customLogType.path("_id").asText());
+        assertEquals("Second revision.", customLogType.path("_source").path("description").asText());
+    }
+
+    /** Promotes everything the preview of a space lists, and expects the promotion to succeed. */
+    private void promote(String space) throws IOException {
+        String payload = this.buildPromotionPayload(space);
+        Response response = this.makeRequest("POST", PluginSettings.PROMOTE_URI, payload);
+        assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(response));
+    }
+
+    /**
+     * Returns the only Security Analytics log type of an integration in a space, as a search hit.
+     *
+     * <p>{@code match_phrase} and not {@code term}: if a write reaches the log types index before
+     * Security Analytics creates it with its mappings, its string fields are mapped dynamically, and
+     * a {@code term} on a {@code text} field never matches an id with hyphens in it.
+     */
+    private JsonNode logTypeOf(String integrationId, String space) throws IOException {
+        // spotless:off
+        String query = """
+                {
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"match_phrase": {"document.id": "%s"}},
+                                {"match_phrase": {"space": "%s"}}
+                            ]
+                        }
+                    }
+                }
+                """;
+        // spotless:on
+        this.makeRequest("POST", "/" + SAP_LOG_TYPES_INDEX + "/_refresh", "");
+        JsonNode hits =
+                this.responseAsJson(
+                                this.makeRequest(
+                                        "POST",
+                                        "/" + SAP_LOG_TYPES_INDEX + "/_search",
+                                        String.format(Locale.ROOT, query, integrationId, space)))
+                        .path("hits")
+                        .path("hits");
+        assertEquals(
+                "log types of integration " + integrationId + " in space " + space, 1, hits.size());
+        return hits.get(0);
     }
 
     // ========================
