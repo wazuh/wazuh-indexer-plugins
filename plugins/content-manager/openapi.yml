@@ -156,6 +156,11 @@ paths:
         with `401` (expired or revoked); the response then falls back to the public plan.
         Any other failure to fetch the plan (network error, timeout, `429`, `5xx`, an
         unusable response) keeps the token and returns `502`.
+
+        For unregistered instances, a failure to fetch the public plan also returns `502`.
+        This is the answer of an installation without Internet access. The plan lookup
+        waits at most `plugins.content_manager.cti.console.timeout` seconds to connect to
+        each address of the CTI host.
       operationId: getSubscription
       tags:
         - Subscription Management
@@ -3150,9 +3155,9 @@ components:
 
     SubscriptionPlanUnavailable:
       description: |
-        Bad Gateway - The plan of a registered instance could not be fetched from the
-        CTI Console (network error, timeout, `429`, `5xx`, or an unusable response).
-        The stored token is kept and the instance stays registered; retry later.
+        Bad Gateway - The plan could not be fetched from the CTI Console (network error,
+        timeout, `429`, `5xx`, or an unusable response). A registered instance keeps its
+        stored token and stays registered; retry later.
       content:
         application/json:
           schema:

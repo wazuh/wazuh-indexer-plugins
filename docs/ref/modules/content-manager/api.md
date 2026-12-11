@@ -199,6 +199,8 @@ The response fields are produced by the security plugin and are therefore camelC
 
 Returns the current subscription status and active plan. For registered instances the plan comes from the authenticated CTI endpoint; for unregistered instances, the public plan is returned.
 
+If the public plan of an unregistered instance can't be fetched from the CTI Console, the response is a `502`, as for a registered instance. This is the answer of an installation without Internet access. The plan lookup waits at most `plugins.content_manager.cti.console.timeout` seconds to connect to each address of the CTI host, so a network that drops the packets gets this answer within that time per address.
+
 For registered instances, `message.environment` holds the whole answer of the CTI Console to `GET /api/v1/platform/environments/me`, such as the environment name, its registration date (`registered_at`), its plans and its subscriptions. It is passed through as received: fields are not renamed, filtered or reordered, `null` values are kept, and fields the CTI Console adds later appear without a plugin change. Values are kept as parsed JSON: strings, booleans, integers and `null` are returned exactly as received, while a decimal number is re-emitted from its parsed value, so `1.50` is returned as `1.5`. It comes from the same CTI Console request as the plan, is not stored, and is omitted for unregistered instances.
 
 > If the CTI Console rejects the stored token with `401` (expired or revoked), the credentials document is deleted automatically, the in-memory token is cleared, and the response falls back to the public plan as if the instance were unregistered.
@@ -289,7 +291,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X GET \
 
 - **200** — subscription status returned successfully.
 - **500** — internal error.
-- **502** — the instance is registered but its plan could not be fetched from the CTI Console. The stored token is kept; retry later.
+- **502** — the plan could not be fetched from the CTI Console. A registered instance keeps its stored token; retry later.
 
 ---
 
