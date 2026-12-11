@@ -167,11 +167,11 @@ To ensure system stability, `DetectorFactory` implements a fallback mechanism fo
 
 ## Case management
 
-Case management adds triage capabilities to Security Analytics findings, allowing analysts to track status, classification, a multi-comment discussion thread, tags, and user attribution on individual findings.
+Case management adds triage capabilities to Security Analytics findings, allowing analysts to track status, classification, a multi-comment discussion thread, tags, and user attribution on individual findings. The same case can be set on state documents (`wazuh-states-*`), which the Wazuh manager writes and rewrites.
 
 ### Case fields
 
-WCS fields under `wazuh.case`, all defined in the findings index template:
+WCS fields under `wazuh.case`, defined in the findings index template and in the templates of the state indices that accept a case (every `wazuh-states-*` template except `agent-config` and `agent-stats`):
 
 - **`wazuh.case.title`** (`match_only_text`) — case summary.
 - **`wazuh.case.description`** (`match_only_text`) — case description.
@@ -182,9 +182,9 @@ WCS fields under `wazuh.case`, all defined in the findings index template:
 - **`wazuh.case.priority`** (`keyword`) — `low`, `medium`, `high`, `urgent` (lowercase).
 - **`wazuh.case.tlp`** (`keyword`) — `TLP:RED`, `TLP:AMBER`, `TLP:GREEN`, `TLP:CLEAR` (uppercase, `TLP:` prefix — the one enum field that isn't lowercase).
 - **`wazuh.case.created_at`**, **`wazuh.case.updated_at`** (`date`) — case timestamps.
-- **`wazuh.case.comments`** (array of objects) — replaces the old single `comment` field. Each entry has `author` (`keyword`), `created_at` (`date`), `updated_at` (`date`), and `comment` (`match_only_text`). The WCS source declares the field `nested`, but the generated findings template maps it through dynamic templates, so the shipped indices map it as a plain `object`.
+- **`wazuh.case.comments`** (array of objects) — replaces the old single `comment` field. Each entry has `author` (`keyword`), `created_at` (`date`), `updated_at` (`date`), and `comment` (`match_only_text`). The findings WCS source declares the field `nested`, but the generated findings template maps it through dynamic templates, so the shipped indices map it as a plain `object`. The state modules declare it `object` in WCS, because their templates are plain `strict` mappings where `nested` would be kept, so findings and state documents map it the same way.
 
-These fields are present in the index template but not populated at finding creation time — they are written exclusively through the update endpoint.
+These fields are present in the index template but not populated at finding creation time — they are written exclusively through the update endpoint. On a state document, the manager keeps the stored `wazuh.case` when it rewrites the document (a scripted update that preserves the path), and never writes it otherwise.
 
 ### REST endpoint
 
@@ -200,7 +200,9 @@ These fields are present in the index template but not populated at finding crea
 
 2. **Partial doc update**: uses `UpdateRequest.doc()` which merges the provided fields into the existing document. Only `wazuh.case` is touched, other finding fields are never modified. Arrays (`tags`, `comments`) are replaced, not appended to.
 
-3. **Schema validation**: `CaseValidator.validateAndNormalize()` checks each `case` object against the WCS fields before the bulk request is built. Unknown keys (in `case`, `case.user` or a comment) and enum values outside the allowed sets are rejected; `status`, `severity` and `priority` are lowercased and `tlp` uppercased in place, so stored values are always in the canonical case that keyword queries must use.
+3. **Retry on conflict**: every `UpdateRequest` carries `retryOnConflict(RETRY_ON_CONFLICT)` (3). The manager can rewrite a state document between the read and the write of the update; the update merges only `wazuh.case`, so applying it again over the newer version loses nothing. An item that still conflicts after the retries fails with `409` inside the `207` response.
+
+4. **Schema validation**: `CaseValidator.validateAndNormalize()` checks each `case` object against the WCS fields before the bulk request is built. Unknown keys (in `case`, `case.user` or a comment) and enum values outside the allowed sets are rejected; `status`, `severity` and `priority` are lowercased and `tlp` uppercased in place, so stored values are always in the canonical case that keyword queries must use.
 
 #### Request validation
 
@@ -259,7 +261,10 @@ The test class extends `SecurityAnalyticsRestTestCase` and covers:
 - **Happy path**: single update with all fields, partial updates, bulk updates, overwrite scenarios
 - **Validation**: empty array, missing fields (`_id`, `_index`, `case`), invalid JSON, exceeding max bulk items
 - **Error handling**: non-existent document (expects `207`), response structure verification
+- **State documents**: a case saved on a strict, alias-backed state-like index; a later manager-style write that preserves `wazuh.case`; a strict index without `wazuh.case` (the item fails with `400` inside a `207`); an invalid case refused before any write
 - **Helpers**: creates a temporary index with the `wazuh.case` mapping and indexes minimal finding documents for testing
+
+`RestUpdateFindingsActionTests` (unit, `RestActionTestCase`) captures the bulk request the handler sends and checks that every update retries on conflict and carries only `wazuh.case`.
 
 Tests use the REST test client (`makeRequest`) and don't require a full detector/monitor setup since the endpoint operates directly on documents by `_id` and `_index`.
 

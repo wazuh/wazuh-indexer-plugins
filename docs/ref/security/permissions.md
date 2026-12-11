@@ -53,6 +53,36 @@ The Content Manager runs part of each request as the user who sent it: the Rules
 
 The action groups are reserved, so a running cluster keeps the ones it was set up with until the security configuration is applied again (for example with `securityadmin.sh -t actiongroups`).
 
+## Case management permissions
+
+The [case management](../modules/ruleset-management/case-management.md) endpoint (`PUT /_plugins/_security_analytics/findings/_update`) has no permission of its own. It runs a bulk of partial updates as the user who sent the request, so that user needs the permissions of a bulk update. Removing a case is a scripted update of the document, which the security plugin also authorizes as a bulk write. No default role grants these permissions on the state indices; only `all_access` does.
+
+| Operation | Cluster permissions | Index permissions |
+|---|---|---|
+| Read a case | — | `read` on the index of the document |
+| Set or change a case (`PUT /_plugins/_security_analytics/findings/_update`) | `indices:data/write/bulk` | `indices:data/write/update*`, `indices:data/write/bulk*` on the index of the document |
+| Remove a case (scripted `POST <index>/_update/<id>`) | `indices:data/write/bulk` | `indices:data/write/index`, `indices:data/write/update*`, `indices:data/write/bulk*` on the index of the document |
+
+For example, a role that lets its users manage the cases of state documents:
+
+```yaml
+state_case_management:
+  cluster_permissions:
+    - 'indices:data/write/bulk'
+  index_permissions:
+    - index_patterns:
+        - 'wazuh-states-*'
+      allowed_actions:
+        - 'read'
+        - 'indices:data/write/index'
+        - 'indices:data/write/update*'
+        - 'indices:data/write/bulk*'
+```
+
+These permissions apply to the whole document, not only to `wazuh.case`. A user who holds them can change any field of a state document with the index or update APIs, until the manager rewrites the document on its next update. A user can't delete documents or change the mapping with them.
+
+The `wazuh_manager` role already holds `index` on `wazuh-states-*`, which covers the scripted updates the manager uses to keep `wazuh.case` when it rewrites a document.
+
 ## Ruleset Management plugin permissions
 
 Wazuh custom actions:
