@@ -36,16 +36,16 @@ The Wazuh indexer can be installed as a single-node or as a multi-node cluster.
 
 #### Disk space requirements
 
-The disk a Wazuh indexer needs depends mostly on the findings its agents raise, because the [retention policies](../modules/setup/retention.md) keep findings for 90 days and events only until their index rolls over. The Wazuh indexer stores four kinds of data:
+The disk a Wazuh indexer needs depends on the findings its agents raise and on a fixed share per category, because the [retention policies](../modules/setup/retention.md) keep findings for 90 days and events only for an hour after their index rolls over. The Wazuh indexer stores four kinds of data:
 
 | Data | Disk space | How long it is kept |
 |---|---|---|
 | Findings, in the `wazuh-findings-v5-*` data streams | About 0.5 KB per finding | Until the write index of its category reaches 20 GB, then 90 days after that rollover |
 | Events, in the `wazuh-events-v5-*` data streams | About 0.6 KB per event | Until the write index of its category reaches 20 GB, then 1 hour after that rollover |
 | Agent state and inventory: packages, processes, ports, vulnerabilities, FIM, SCA | A few MB per agent | Updated as the agent reports changes |
-| Wazuh CTI content: vulnerability feed, enrichments, rules and decoders | About 0.6 GB, twice that while a content update rebuilds it | Replaced by each content update |
+| Wazuh CTI content: vulnerability feed, enrichments, rules and decoders | About 0.6 GB, twice that while a content update rebuilds it | Updated by each content update |
 
-Each events and findings category is a data stream of its own, and only its rolled-over indices are deleted. Each busy category therefore takes a share of the disk that does not depend on the number of agents: up to 20 GB of events and a findings write index of up to 20 GB, 40 GB in all. Endpoint logs (Linux, Windows, FIM, authentication) all go to the `system-activity` category. Network devices and cloud services fill categories of their own.
+Each events and findings category is a data stream of its own, and only its rolled-over indices are deleted. Each busy category therefore takes a share of the disk that does not depend on the number of agents: up to 20 GB of events and a findings write index of up to 20 GB, 40 GB in all. Endpoint logs (Linux, Windows, FIM, authentication) all go to the `system-activity` category, and the agents' SCA, rootcheck and vulnerability detection results go to `security`. Network devices and cloud services fill categories of their own.
 
 On a small deployment, nothing is deleted until a write index reaches 20 GB, which can take months, so data is kept longer than the deletion age of its policy. See [Retention](../modules/setup/retention.md#low-volume-deployments-retain-data-indefinitely).
 
@@ -79,7 +79,7 @@ To measure the actual size of each kind of data on a running deployment, compare
 
 ```bash
 curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD \
-  'https://localhost:9200/_cat/indices/wazuh-*,.ds-wazuh-*?v&h=index,docs.count,pri.store.size&s=pri.store.size:desc&expand_wildcards=all'
+  'https://localhost:9200/_cat/indices/wazuh-*,.ds-wazuh-*,.wazuh-*?v&h=index,docs.count,pri.store.size&s=pri.store.size:desc&expand_wildcards=all'
 ```
 
 ### Network ports

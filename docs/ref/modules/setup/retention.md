@@ -76,10 +76,7 @@ deletion age raises it in proportion: see [Keeping data longer](#keeping-data-lo
 change it. **Events have no unbounded-disk failure mode.** What is unbounded on a quiet deployment
 is retention *time*, not disk.
 
-Findings follow the same rule with the 90-day deletion age of `stream-findings-policy`: per active
-category, up to 20 GB in the write index plus the findings of the last 90 days in rolled-over
-indices. See [Disk space requirements](../../getting-started/requirements.md#disk-space-requirements)
-for estimates by number of agents.
+Findings use the 90-day deletion age of `stream-findings-policy`. Per active category, they take at most the findings of the last 90 days plus 20 GB: the write index and the rolled-over indices that have not reached their deletion age. See [Disk space requirements](../../getting-started/requirements.md#disk-space-requirements) for estimates by number of agents.
 
 The table assumes the default of one primary shard. The rollover condition is per primary shard, so a stream configured with more shards rolls over at 20 GB times its number of shards, and its write index and each index kept for the deletion age can be that large.
 
