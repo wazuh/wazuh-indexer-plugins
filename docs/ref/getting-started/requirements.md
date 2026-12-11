@@ -34,6 +34,8 @@ The Wazuh indexer can be installed as a single-node or as a multi-node cluster.
 </tbody>
 </table>
 
+The CPU a node needs depends on the events per second (EPS) it receives and on how many of them match a detection rule. See [Performance](../performance.md) to size the nodes for your load.
+
 #### Disk space requirements
 
 The disk a Wazuh indexer needs depends on the findings its agents raise and on a fixed share per category, because the [retention policies](../modules/setup/retention.md) keep findings for 90 days and events only for an hour after their index rolls over. The Wazuh indexer stores four kinds of data:
