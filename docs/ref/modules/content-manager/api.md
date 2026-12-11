@@ -322,9 +322,11 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 }
 ```
 
+If no credentials are stored, for example because the environment was never registered, the deletion also answers `200`, with the message `No credentials to remove`.
+
 #### Status codes
 
-- **200** — credentials removed successfully.
+- **200** — credentials removed successfully, or there were none to remove.
 - **500** — internal error.
 
 ---
@@ -2286,6 +2288,20 @@ This check comes before the `409`: an `add` of an id the target space already ho
 Two rejections are answered on their own, before this check, so the missing ids are not listed with them: a policy `id` that does not match the source space policy (the policy is not part of this check), and a promotion into `custom` that would leave a detector without enabled rules. If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
 
 A preview requested right after a resource is deleted from the `draft` space can still list it until the index refreshes, and promoting that preview answers this `400`. Requesting the preview again a moment later fixes it.
+
+A promotion that changes the title of an integration while its current title is still in use in the target space is also refused with a `400`, once this check has passed and before anything is written. An integration's title is the name of its Security Analytics log type, and Security Analytics renames a log type only while no rule and no detector of that space use it:
+
+- **Rules:** rules of the target space filed under the current title (their `logsource.product`) block the rename, unless the same promotion removes them. The removals are applied before the rename. Include the removal of those rules in the promotion. Rule additions and updates are applied after the rename, so a rule this promotion moves to the new title still counts.
+- **Detectors:** in `custom`, a detector that runs on the current title blocks the rename, enabled or not. Delete it before promoting the new title.
+
+The message names the integration, both titles and what uses the current one:
+
+```json
+{
+  "message": "Integration [9e7a2f4c-1b3d-4e5f-8a6b-7c8d9e0f1a2b] cannot be promoted with the title [web-access-v2] because detectors [web-access-detector] in the 'custom' space still use its current title [web-access]. Delete those detectors, or keep the title.",
+  "status": 400
+}
+```
 
 #### Example request
 

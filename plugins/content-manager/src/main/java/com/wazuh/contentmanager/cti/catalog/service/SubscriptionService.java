@@ -50,7 +50,8 @@ public interface SubscriptionService {
      * Removes the credentials document from the index, clears the in-memory token, and notifies the
      * listener on completion.
      *
-     * @param listener listener notified on success or failure.
+     * @param listener listener notified with {@code true} when stored credentials were removed,
+     *     {@code false} when there were none to remove, or with the failure.
      */
-    void unregister(ActionListener<Void> listener);
+    void unregister(ActionListener<Boolean> listener);
 }

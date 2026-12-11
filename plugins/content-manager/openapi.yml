@@ -1344,7 +1344,12 @@ paths:
         policy is not part of this check), and a promotion into `custom` that would leave a
         detector without enabled rules. If a lookup fails during the check (for example, a shard
         is unavailable), the promotion answers an error instead of the `400` or `409`, usually
-        `500`, and nothing is promoted.
+        `500`, and nothing is promoted. Once the check passes, a promotion that changes the title
+        of an integration while its current title is still in use in the target space is refused
+        with a `400` before anything is written: the title is the name of the integration's
+        Security Analytics log type, which is renamed only while no rule of the space is filed
+        under it (rules the same promotion removes do not count) and no detector of `custom`,
+        enabled or not, runs on it.
 
         In addition to copying documents across CTI indices, this endpoint synchronizes
         promoted **integrations** and **rules** with the Security Analytics Plugin (SAP).
@@ -1408,8 +1413,9 @@ paths:
             policy `id` that is not the source space policy's `document.id`, changes that do not
             match the spaces (an `add` or `update` of an id missing from the source space, an
             `update` or `remove` of an id missing from the target space), a promotion into
-            `custom` that would leave a detector without enabled rules, or Engine validation
-            failure. Nothing is promoted.
+            `custom` that would leave a detector without enabled rules, a promotion that changes
+            the title of an integration whose current title rules or detectors of the target
+            space still use, or Engine validation failure. Nothing is promoted.
           content:
             application/json:
               schema:
@@ -3171,7 +3177,8 @@ components:
 
     SubscriptionDeleted:
       description: |
-        OK - Credentials removed successfully or, with `perform_permission_check=true`, the
+        OK - Credentials removed successfully, no credentials stored to remove (for example, on an
+        environment that was never registered) or, with `perform_permission_check=true`, the
         authorization decision. In that mode this status is returned for both the permitted
         and the denied case; branch on `accessAllowed`, not on the status code.
       content:
@@ -3185,6 +3192,11 @@ components:
               summary: Credentials removed
               value:
                 message: "Credentials removed"
+                status: 200
+            nothing_to_remove:
+              summary: No credentials stored
+              value:
+                message: "No credentials to remove"
                 status: 200
             allowed:
               summary: Permission check - caller holds the permission (e.g. all_access)
