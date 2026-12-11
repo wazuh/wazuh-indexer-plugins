@@ -48,6 +48,9 @@ public class PromoteIT extends ContentManagerRestTestCase {
     /** Security Analytics index of the log types, one per integration and space. */
     private static final String SAP_LOG_TYPES_INDEX = ".opensearch-sap-log-types-config";
 
+    /** The detector that uses the log type of the integration renamed in the rename test. */
+    private static final String RENAME_DETECTOR = "promote-int-rename-detector";
+
     /** Indices the promotion preview reads. */
     private static final List<String> CONTENT_INDICES =
             List.of(
@@ -524,8 +527,9 @@ public class PromoteIT extends ContentManagerRestTestCase {
      * the guard reads, unless Security Analytics already created it.
      *
      * <p>The shape must match Security Analytics' own: {@code detector} is {@code nested}, so a query
-     * that forgets the nested wrapper matches no detector, and {@code custom_rules.id} is {@code
-     * text}, which is what made each rule id cost several query clauses.
+     * that forgets the nested wrapper matches no detector, {@code custom_rules.id} is {@code text},
+     * which is what made each rule id cost several query clauses, and {@code detector_type} and
+     * {@code source} are {@code keyword}, matched exactly.
      *
      * @return whether this call created the index.
      * @throws IOException on communication error
@@ -542,6 +546,8 @@ public class PromoteIT extends ContentManagerRestTestCase {
                                 "properties": {
                                     "name": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
                                     "enabled": {"type": "boolean"},
+                                    "detector_type": {"type": "keyword"},
+                                    "source": {"type": "keyword"},
                                     "inputs": {
                                         "type": "nested",
                                         "properties": {
@@ -695,14 +701,130 @@ public class PromoteIT extends ContentManagerRestTestCase {
         String testLogTypeId = this.logTypeOf(integrationId, "test").path("_id").asText();
         String customLogTypeId = this.logTypeOf(integrationId, "custom").path("_id").asText();
 
+        this.updateIntegration(integrationId, "promote-int-update", "Second revision.");
+        this.promote("draft");
+        this.promote("test");
+
+        JsonNode testLogType = this.logTypeOf(integrationId, "test");
+        assertEquals(testLogTypeId, testLogType.path("_id").asText());
+        assertEquals("Second revision.", testLogType.path("_source").path("description").asText());
+        JsonNode customLogType = this.logTypeOf(integrationId, "custom");
+        assertEquals(customLogTypeId, customLogType.path("_id").asText());
+        assertEquals("Second revision.", customLogType.path("_source").path("description").asText());
+    }
+
+    /**
+     * An update promoted to a space that lost the integration's log type creates it again, with the
+     * new version: the space had the integration, so the promotion sends an update, and Security
+     * Analytics has nothing to update.
+     *
+     * @throws IOException On communication error
+     */
+    public void testPostPromote_integrationUpdateRecreatesAMissingLogType() throws IOException {
+        String integrationId = this.createIntegration("promote-int-missing-log-type");
+        this.promote("draft");
+        String lostLogTypeId = this.logTypeOf(integrationId, "test").path("_id").asText();
+        this.makeRequest(
+                "DELETE", "/" + SAP_LOG_TYPES_INDEX + "/_doc/" + lostLogTypeId + "?refresh=true", "");
+
+        this.updateIntegration(integrationId, "promote-int-missing-log-type", "Second revision.");
+        this.promote("draft");
+
+        JsonNode testLogType = this.logTypeOf(integrationId, "test");
+        assertNotEquals(lostLogTypeId, testLogType.path("_id").asText());
+        assertEquals("Second revision.", testLogType.path("_source").path("description").asText());
+    }
+
+    /**
+     * A new title is the new name of the integration's log type. Promoted to test, where no detector
+     * runs, the log type is renamed in place. Promoted to custom while a detector there uses the
+     * current title, the promotion is refused with a 400 and custom is left as it was: Security
+     * Analytics would refuse the rename after the content is written. With the detector deleted, the
+     * same promotion renames the log type in custom.
+     *
+     * <p>The integration's rule is deleted in draft first, because draft itself refuses the rename
+     * while a rule carries the current title. The detector is indexed directly, as Security Analytics
+     * only builds detectors over event data streams, and disabled, so that the promotion is not
+     * refused earlier for leaving an enabled detector without rules.
+     *
+     * @throws IOException On communication error
+     */
+    public void testPostPromote_integrationRenameAndTheDetectorsOfItsLogType() throws IOException {
+        String title = "promote-int-rename";
+        String newTitle = "promote-int-renamed";
+        String integrationId = this.createIntegration(title);
+        String ruleId = this.createRule(integrationId, title);
+        this.promote("draft");
+        this.promote("test");
+        String testLogTypeId = this.logTypeOf(integrationId, "test").path("_id").asText();
+        boolean createdDetectorsIndex = this.createDetectorsIndex();
+        this.indexDisabledDetector(RENAME_DETECTOR, title, ruleId);
+        try {
+            assertEquals(
+                    RestStatus.OK.getStatus(),
+                    this.getStatusCode(this.deleteResource(PluginSettings.RULES_URI, ruleId)));
+            this.updateIntegration(integrationId, newTitle, "Integration test resource.");
+
+            this.promote("draft");
+            JsonNode testLogType = this.logTypeOf(integrationId, "test");
+            assertEquals(testLogTypeId, testLogType.path("_id").asText());
+            assertEquals(newTitle, testLogType.path("_source").path("name").asText());
+
+            ResponseException refused =
+                    expectThrows(
+                            ResponseException.class,
+                            () ->
+                                    this.makeRequest(
+                                            "POST", PluginSettings.PROMOTE_URI, this.buildPromotionPayload("test")));
+            assertEquals(
+                    RestStatus.BAD_REQUEST.getStatus(),
+                    refused.getResponse().getStatusLine().getStatusCode());
+            assertEquals(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                            integrationId,
+                            newTitle,
+                            title,
+                            "[" + RENAME_DETECTOR + "]"),
+                    this.responseAsJson(refused.getResponse()).path("message").asText());
+            assertEquals(
+                    title,
+                    this.getResourceByDocumentId(Constants.INDEX_INTEGRATIONS, integrationId, "custom")
+                            .path(Constants.KEY_DOCUMENT)
+                            .path(Constants.KEY_METADATA)
+                            .path(Constants.KEY_TITLE)
+                            .asText());
+            this.assertResourceExistsInSpace(Constants.INDEX_RULES, ruleId, "custom");
+            assertEquals(
+                    title, this.logTypeOf(integrationId, "custom").path("_source").path("name").asText());
+
+            this.deleteDetector(RENAME_DETECTOR);
+            this.promote("test");
+            assertEquals(
+                    newTitle, this.logTypeOf(integrationId, "custom").path("_source").path("name").asText());
+        } finally {
+            if (createdDetectorsIndex) {
+                this.makeRequest("DELETE", "/" + DETECTORS_INDEX);
+            } else {
+                this.deleteDetector(RENAME_DETECTOR);
+            }
+        }
+    }
+
+    /**
+     * Replaces the draft integration with one of the given title and description, and no children.
+     */
+    private void updateIntegration(String integrationId, String title, String description)
+            throws IOException {
         // spotless:off
         String payload = """
                 {
                     "resource": {
                         "metadata": {
-                            "title": "promote-int-update",
+                            "title": "%s",
                             "author": "Wazuh Inc.",
-                            "description": "Second revision.",
+                            "description": "%s",
                             "documentation": "test-doc",
                             "references": ["https://wazuh.com"]
                         },
@@ -716,17 +838,41 @@ public class PromoteIT extends ContentManagerRestTestCase {
                 """;
         // spotless:on
         Response update =
-                this.makeRequest("PUT", PluginSettings.INTEGRATIONS_URI + "/" + integrationId, payload);
+                this.makeRequest(
+                        "PUT",
+                        PluginSettings.INTEGRATIONS_URI + "/" + integrationId,
+                        String.format(Locale.ROOT, payload, title, description));
         assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(update));
-        this.promote("draft");
-        this.promote("test");
+    }
 
-        JsonNode testLogType = this.logTypeOf(integrationId, "test");
-        assertEquals(testLogTypeId, testLogType.path("_id").asText());
-        assertEquals("Second revision.", testLogType.path("_source").path("description").asText());
-        JsonNode customLogType = this.logTypeOf(integrationId, "custom");
-        assertEquals(customLogTypeId, customLogType.path("_id").asText());
-        assertEquals("Second revision.", customLogType.path("_source").path("description").asText());
+    /**
+     * Indexes a disabled detector of the custom space on the log type with the given name, whose only
+     * custom rule is {@code ruleId}.
+     *
+     * @param detectorId the detector document id, also used as its name.
+     * @param logTypeName the name of the log type the detector runs on.
+     * @param ruleId the content-manager rule id the detector references.
+     * @throws IOException on communication error
+     */
+    private void indexDisabledDetector(String detectorId, String logTypeName, String ruleId)
+            throws IOException {
+        // spotless:off
+        String detector = """
+                {
+                    "detector": {
+                        "name": "%s",
+                        "enabled": false,
+                        "detector_type": "%s",
+                        "source": "custom",
+                        "inputs": [{"detector_input": {"custom_rules": [{"id": "%s"}], "pre_packaged_rules": []}}]
+                    }
+                }
+                """;
+        // spotless:on
+        this.makeRequest(
+                "PUT",
+                "/" + DETECTORS_INDEX + "/_doc/" + detectorId + "?refresh=true",
+                String.format(Locale.ROOT, detector, detectorId, logTypeName, ruleId));
     }
 
     /** Promotes everything the preview of a space lists, and expects the promotion to succeed. */
@@ -739,9 +885,8 @@ public class PromoteIT extends ContentManagerRestTestCase {
     /**
      * Returns the only Security Analytics log type of an integration in a space, as a search hit.
      *
-     * <p>{@code match_phrase} and not {@code term}: if a write reaches the log types index before
-     * Security Analytics creates it with its mappings, its string fields are mapped dynamically, and
-     * a {@code term} on a {@code text} field never matches an id with hyphens in it.
+     * <p>{@code match_phrase} rather than {@code term}, so the query does not depend on how the log
+     * types index maps {@code space}: it is a {@code text} field with a {@code keyword} subfield.
      */
     private JsonNode logTypeOf(String integrationId, String space) throws IOException {
         // spotless:off

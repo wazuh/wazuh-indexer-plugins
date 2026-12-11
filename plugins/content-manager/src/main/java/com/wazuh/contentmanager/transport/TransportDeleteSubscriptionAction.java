@@ -63,9 +63,13 @@ public class TransportDeleteSubscriptionAction
 
         this.subscriptionService.unregister(
                 ActionListener.wrap(
-                        v ->
+                        removed ->
                                 listener.onResponse(
-                                        new MessageStatusResponse("Credentials removed", RestStatus.OK)),
+                                        new MessageStatusResponse(
+                                                Boolean.TRUE.equals(removed)
+                                                        ? Constants.S_200_CREDENTIALS_REMOVED
+                                                        : Constants.S_200_NO_CREDENTIALS_TO_REMOVE,
+                                                RestStatus.OK)),
                         e ->
                                 listener.onResponse(
                                         new MessageStatusResponse(

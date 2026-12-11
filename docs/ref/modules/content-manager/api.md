@@ -320,9 +320,11 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 }
 ```
 
+If no credentials are stored, for example because the environment was never registered, the deletion also answers `200`, with the message `No credentials to remove`.
+
 #### Status codes
 
-- **200** — credentials removed successfully.
+- **200** — credentials removed successfully, or there were none to remove.
 - **500** — internal error.
 
 ---
@@ -2284,6 +2286,15 @@ This check comes before the `409`: an `add` of an id the target space already ho
 Two rejections are answered on their own, before this check, so the missing ids are not listed with them: a policy `id` that does not match the source space policy (the policy is not part of this check), and a promotion into `custom` that would leave a detector without enabled rules. If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
 
 A preview requested right after a resource is deleted from the `draft` space can still list it until the index refreshes, and promoting that preview answers this `400`. Requesting the preview again a moment later fixes it.
+
+A promotion into `custom` that changes the title of an integration whose current title a detector in `custom` uses is also refused with a `400`, once this check has passed and before anything is written. An integration's title is the name of its Security Analytics log type, and a detector refers to its log type by name, so the rename would leave the detector, enabled or not, on a log type that no longer exists. The message names the integration, both titles and the detectors. Delete those detectors before promoting the new title, or keep the title:
+
+```json
+{
+  "message": "Integration [9e7a2f4c-1b3d-4e5f-8a6b-7c8d9e0f1a2b] cannot be promoted with the title [web-access-v2] because detectors use its current title [web-access]: [web-access-detector]. Delete those detectors, or keep the title.",
+  "status": 400
+}
+```
 
 #### Example request
 

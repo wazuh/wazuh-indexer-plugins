@@ -70,12 +70,13 @@ public class TransportDeleteSubscriptionActionTests extends OpenSearchTestCase {
         verify(listener, never()).onFailure(any());
     }
 
+    /** Runs a deletion against a subscription service that reports {@code removed}. */
     @SuppressWarnings("unchecked")
-    public void testDoExecute_OK() {
+    private ActionListener<MessageStatusResponse> deleteWith(boolean removed) {
         doAnswer(
                         invocation -> {
-                            ActionListener<Void> asyncListener = invocation.getArgument(0);
-                            asyncListener.onResponse(null);
+                            ActionListener<Boolean> asyncListener = invocation.getArgument(0);
+                            asyncListener.onResponse(removed);
                             return null;
                         })
                 .when(this.subscriptionService)
@@ -86,12 +87,36 @@ public class TransportDeleteSubscriptionActionTests extends OpenSearchTestCase {
         this.action.doExecute(mock(Task.class), request, listener);
 
         verify(this.subscriptionService, times(1)).unregister(any(ActionListener.class));
+        return listener;
+    }
+
+    public void testDoExecute_OK() {
+        ActionListener<MessageStatusResponse> listener = this.deleteWith(true);
+
         verify(listener)
                 .onResponse(
                         argThat(
                                 response -> {
                                     Assert.assertEquals(RestStatus.OK, response.getStatus());
-                                    Assert.assertEquals("Credentials removed", response.getMessage());
+                                    Assert.assertEquals(Constants.S_200_CREDENTIALS_REMOVED, response.getMessage());
+                                    return true;
+                                }));
+    }
+
+    /**
+     * A deletion with no stored credentials still answers 200, so callers that unregister twice do
+     * not fail, but says there was nothing to remove.
+     */
+    public void testDoExecute_NothingToRemove() {
+        ActionListener<MessageStatusResponse> listener = this.deleteWith(false);
+
+        verify(listener)
+                .onResponse(
+                        argThat(
+                                response -> {
+                                    Assert.assertEquals(RestStatus.OK, response.getStatus());
+                                    Assert.assertEquals(
+                                            Constants.S_200_NO_CREDENTIALS_TO_REMOVE, response.getMessage());
                                     return true;
                                 }));
     }
@@ -100,7 +125,7 @@ public class TransportDeleteSubscriptionActionTests extends OpenSearchTestCase {
     public void testDoExecute_Exception() {
         doAnswer(
                         invocation -> {
-                            ActionListener<Void> asyncListener = invocation.getArgument(0);
+                            ActionListener<Boolean> asyncListener = invocation.getArgument(0);
                             asyncListener.onFailure(new RuntimeException("Unexpected failure"));
                             return null;
                         })

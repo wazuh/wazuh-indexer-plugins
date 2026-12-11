@@ -18,6 +18,7 @@ package com.wazuh.contentmanager.cti.catalog.service;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.action.DocWriteResponse;
 import org.opensearch.core.action.ActionListener;
 
 import com.wazuh.contentmanager.cti.catalog.index.CredentialsIndex;
@@ -151,14 +152,27 @@ public class SubscriptionServiceImpl implements SubscriptionService {
                         listener::onFailure));
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Credentials count as removed only when the credentials document existed and was deleted. A
+     * missing credentials index, or an index without the document, means the environment was never
+     * registered, or was already unregistered. The in-memory token is cleared in every case.
+     */
     @Override
-    public void unregister(ActionListener<Void> listener) {
+    public void unregister(ActionListener<Boolean> listener) {
         this.credentialsIndex.deleteDocument(
                 ActionListener.wrap(
                         deleteResponse -> {
                             PluginSettings.getInstance().setAccessToken(null);
-                            log.info(Constants.I_LOG_ACCESS_TOKEN_REMOVED);
-                            listener.onResponse(null);
+                            boolean removed =
+                                    deleteResponse != null
+                                            && deleteResponse.getResult() == DocWriteResponse.Result.DELETED;
+                            log.info(
+                                    removed
+                                            ? Constants.I_LOG_ACCESS_TOKEN_REMOVED
+                                            : Constants.I_LOG_NO_ACCESS_TOKEN_TO_REMOVE);
+                            listener.onResponse(removed);
                         },
                         listener::onFailure));
     }

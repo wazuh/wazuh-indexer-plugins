@@ -237,6 +237,82 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         assertTrue(message, message.contains("detector [critical]"));
     }
 
+    // ── Renaming a log type detectors use (#1879) ────────────────────────────
+
+    private static Map<String, Object> integrationTitled(String title) {
+        return Map.of(
+                Constants.KEY_DOCUMENT, Map.of(Constants.KEY_METADATA, Map.of(Constants.KEY_TITLE, title)));
+    }
+
+    /**
+     * Only integrations the target space already holds under another title are renamed: a new
+     * integration and one whose title stays the same are not.
+     */
+    public void testRenamedIntegrationsLeaveOutNewAndUnchangedOnes() {
+        Map<String, Map<String, Object>> current = new HashMap<>();
+        current.put("renamed", TransportPostPromoteActionTests.integrationTitled("old"));
+        current.put("same", TransportPostPromoteActionTests.integrationTitled("kept"));
+        current.put("new", null);
+
+        List<TransportPostPromoteAction.RenamedIntegration> renamed =
+                TransportPostPromoteAction.renamedIntegrations(
+                        Map.of(
+                                "renamed", TransportPostPromoteActionTests.integrationTitled("new title"),
+                                "same", TransportPostPromoteActionTests.integrationTitled("kept"),
+                                "new", TransportPostPromoteActionTests.integrationTitled("brand new")),
+                        current);
+
+        assertEquals(
+                List.of(new TransportPostPromoteAction.RenamedIntegration("renamed", "old", "new title")),
+                renamed);
+    }
+
+    /** A rename of a log type no detector uses goes through. */
+    public void testRenameOfAnUnusedLogTypeIsNotRejected() {
+        assertNull(
+                TransportPostPromoteAction.renameRejectionMessage(
+                        List.of(new TransportPostPromoteAction.RenamedIntegration("i1", "old", "new")),
+                        Map.of("another", List.of("det-a"))));
+    }
+
+    /** A rename of a log type detectors use names the integration, both titles and the detectors. */
+    public void testRenameOfALogTypeInUseNamesItsDetectors() {
+        assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                        "i1",
+                        "new",
+                        "old",
+                        "[det-a], [det-b]"),
+                TransportPostPromoteAction.renameRejectionMessage(
+                        List.of(new TransportPostPromoteAction.RenamedIntegration("i1", "old", "new")),
+                        Map.of("old", List.of("det-a", "det-b"))));
+    }
+
+    /**
+     * Every rename detectors block is reported in one message, in the order of the integration ids,
+     * and renames nothing blocks are left out.
+     */
+    public void testEveryRenameOfALogTypeInUseIsReported() {
+        String message =
+                TransportPostPromoteAction.renameRejectionMessage(
+                        List.of(
+                                new TransportPostPromoteAction.RenamedIntegration("i1", "one", "uno"),
+                                new TransportPostPromoteAction.RenamedIntegration("i2", "free", "libre"),
+                                new TransportPostPromoteAction.RenamedIntegration("i3", "three", "tres")),
+                        Map.of("one", List.of("det-1"), "three", List.of("det-3a", "det-3b")));
+
+        assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE,
+                        2,
+                        "[i1] from [one] to [uno] (detectors [det-1]), "
+                                + "[i3] from [three] to [tres] (detectors [det-3a], [det-3b])"),
+                message);
+    }
+
     // ── Policy id validation (wazuh-indexer#2006) ────────────────────────────
 
     /** The marker failure the stubbed payload build raises once the gathering phase passed. */
@@ -1013,6 +1089,23 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                     + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"add\",\"id\":\"rt\"},"
                     + "{\"operation\":\"remove\",\"id\":\"rc\"}]}}";
 
+    /** A test to custom promotion updating integration {@code i1}, whose title differs per space. */
+    private static final String TEST_TO_CUSTOM_UPDATE_I1 =
+            "{\"space\":\"test\",\"changes\":{\"policy\":[],\"integrations\":"
+                    + "[{\"operation\":\"update\",\"id\":\"i1\"}],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[]}}";
+
+    /** A draft to test promotion updating integration {@code i1}, whose title differs per space. */
+    private static final String DRAFT_TO_TEST_UPDATE_I1 =
+            "{\"space\":\"draft\",\"changes\":{\"policy\":[],\"integrations\":"
+                    + "[{\"operation\":\"update\",\"id\":\"i1\"}],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[]}}";
+
+    /**
+     * The detectors of the custom space, by the log type name they use, for the promotion harness.
+     */
+    private Map<String, List<String>> logTypeDetectors = Map.of();
+
     /** A refusal of the Wazuh rule write action, as the Security plugin raises it. */
     private static final OpenSearchSecurityException RULE_WRITE_REFUSAL =
             new OpenSearchSecurityException(
@@ -1036,9 +1129,19 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         MessageStatusResponse response;
     }
 
+    /**
+     * A resource of a space, titled after its id and its space, so that each space's title differs.
+     */
     private static Map<String, Object> resource(String id, String space) {
         Map<String, Object> doc = new HashMap<>();
-        doc.put(Constants.KEY_DOCUMENT, new HashMap<>(Map.of(Constants.KEY_ID, id)));
+        doc.put(
+                Constants.KEY_DOCUMENT,
+                new HashMap<>(
+                        Map.of(
+                                Constants.KEY_ID,
+                                id,
+                                Constants.KEY_METADATA,
+                                Map.of(Constants.KEY_TITLE, id + " " + space))));
         doc.put(Constants.KEY_SPACE, new HashMap<>(Map.of(Constants.KEY_NAME, space)));
         return doc;
     }
@@ -1085,7 +1188,13 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
             Exception detectorReadFailure) {
         PromotionRun run = new PromotionRun();
         Map<String, Set<String>> held =
-                Map.of("draft", Set.of("r1"), "test", Set.of("r2", "r3", "rt"), "custom", Set.of("rc"));
+                Map.of(
+                        "draft",
+                        Set.of("r1", "i1"),
+                        "test",
+                        Set.of("r2", "r3", "rt", "i1"),
+                        "custom",
+                        Set.of("rc", "i1"));
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
         SpaceService spaceService =
@@ -1192,6 +1301,23 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 .deleteRule(anyString(), any(), any());
         doAnswer(
                         invocation -> {
+                            String id = ((JsonNode) invocation.getArgument(0)).path(Constants.KEY_ID).asText();
+                            run.sapCalls.add(
+                                    "upsert integration "
+                                            + id
+                                            + " "
+                                            + invocation.getArgument(1)
+                                            + " "
+                                            + invocation.getArgument(2)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            invocation.<ActionListener<Object>>getArgument(3).onResponse(null);
+                            return null;
+                        })
+                .when(sap)
+                .upsertIntegration(any(), any(), any(), any());
+        doAnswer(
+                        invocation -> {
                             run.sapCalls.add(
                                     "add rule "
                                             + invocation.getArgument(0)
@@ -1248,6 +1374,25 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         })
                 .when(detectorLookup)
                 .findAllDetectorsUsingRules(any(), any());
+        doAnswer(
+                        invocation -> {
+                            Set<String> logTypes = invocation.getArgument(0);
+                            run.detectorReads.add(
+                                    "detectors of log types "
+                                            + new TreeSet<>(logTypes)
+                                            + " in "
+                                            + invocation.getArgument(1)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            Map<String, List<String>> found = new TreeMap<>(this.logTypeDetectors);
+                            found.keySet().retainAll(logTypes);
+                            invocation
+                                    .<ActionListener<Map<String, List<String>>>>getArgument(2)
+                                    .onResponse(found);
+                            return null;
+                        })
+                .when(detectorLookup)
+                .findDetectorsOfLogTypes(any(), any(), any());
 
         EngineService engine = mock(EngineService.class);
         doAnswer(
@@ -1602,5 +1747,57 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
         Assert.assertEquals(List.of(), run.detectorReads);
         Assert.assertEquals(List.of("delete rule r2 " + Space.TEST + " as " + CALLER), run.sapCalls);
+    }
+
+    /**
+     * A promotion into custom that changes the title of an integration whose log type a detector uses
+     * is refused with a 400 before anything is written: Security Analytics would refuse the rename
+     * after the content is written, and the promotion would answer 200 with the custom space half
+     * renamed.
+     */
+    public void testRenameOfALogTypeInUseIsRefusedBeforeAnyWrite() {
+        this.logTypeDetectors = Map.of("i1 custom", List.of("det-a"));
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_UPDATE_I1, null, null);
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                        "i1",
+                        "i1 test",
+                        "i1 custom",
+                        "[det-a]"),
+                run.response.getMessage());
+        Assert.assertEquals(
+                List.of("detectors of log types [i1 custom] in " + Space.CUSTOM + " as " + CALLER),
+                run.detectorReads);
+        Assert.assertEquals(List.of(), run.contentCalls);
+        Assert.assertEquals(List.of(), run.sapCalls);
+        Assert.assertEquals(List.of(), run.engineCalls);
+    }
+
+    /** A rename into custom that no detector blocks is promoted, the log type update included. */
+    public void testRenameOfAnUnusedLogTypeIsPromoted() {
+        this.logTypeDetectors = Map.of("another title", List.of("det-a"));
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_UPDATE_I1, null, null);
+
+        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
+        Assert.assertEquals(
+                List.of("upsert integration i1 " + Space.CUSTOM + " PUT as " + CALLER), run.sapCalls);
+    }
+
+    /** Test holds no detectors, so a rename into it is not checked. */
+    public void testRenameIntoTestIsNotChecked() {
+        this.logTypeDetectors = Map.of("i1 test", List.of("det-a"));
+
+        PromotionRun run = this.promote(DRAFT_TO_TEST_UPDATE_I1, null, null);
+
+        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
+        Assert.assertEquals(List.of(), run.detectorReads);
+        Assert.assertEquals(
+                List.of("upsert integration i1 " + Space.TEST + " PUT as " + CALLER), run.sapCalls);
     }
 }
