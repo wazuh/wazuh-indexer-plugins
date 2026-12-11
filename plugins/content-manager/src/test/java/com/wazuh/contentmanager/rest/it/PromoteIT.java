@@ -17,6 +17,7 @@
 package com.wazuh.contentmanager.rest.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
@@ -736,11 +737,18 @@ public class PromoteIT extends ContentManagerRestTestCase {
     }
 
     /**
-     * A new title is the new name of the integration's log type. Promoted to test, where no detector
-     * runs, the log type is renamed in place. Promoted to custom while a detector there uses the
-     * current title, the promotion is refused with a 400 and custom is left as it was: Security
-     * Analytics would refuse the rename after the content is written. With the detector deleted, the
-     * same promotion renames the log type in custom.
+     * A new title is the new name of the integration's log type, which Security Analytics renames
+     * only while no rule or detector of the space uses the current one. The promotion checks this
+     * before writing anything:
+     *
+     * <ul>
+     *   <li>Into test, sent without the removal of the rule that uses the current title, the rename
+     *       is refused with a 400 and test is left as it was. Sent with it, the rule is removed first
+     *       and the log type is renamed in place.
+     *   <li>Into custom, while a detector there uses the current title, it is refused with a 400 and
+     *       custom is left as it was. With the detector deleted, the same promotion renames the log
+     *       type in custom.
+     * </ul>
      *
      * <p>The integration's rule is deleted in draft first, because draft itself refuses the rename
      * while a rule carries the current title. The detector is indexed directly, as Security Analytics
@@ -749,7 +757,7 @@ public class PromoteIT extends ContentManagerRestTestCase {
      *
      * @throws IOException On communication error
      */
-    public void testPostPromote_integrationRenameAndTheDetectorsOfItsLogType() throws IOException {
+    public void testPostPromote_integrationRenameAndWhatUsesItsLogType() throws IOException {
         String title = "promote-int-rename";
         String newTitle = "promote-int-renamed";
         String integrationId = this.createIntegration(title);
@@ -764,6 +772,31 @@ public class PromoteIT extends ContentManagerRestTestCase {
                     RestStatus.OK.getStatus(),
                     this.getStatusCode(this.deleteResource(PluginSettings.RULES_URI, ruleId)));
             this.updateIntegration(integrationId, newTitle, "Integration test resource.");
+
+            ObjectNode renameOnly = (ObjectNode) MAPPER.readTree(this.buildPromotionPayload("draft"));
+            ((ObjectNode) renameOnly.get("changes")).putArray("rules");
+            ResponseException refusedForRules =
+                    expectThrows(
+                            ResponseException.class,
+                            () ->
+                                    this.makeRequest(
+                                            "POST", PluginSettings.PROMOTE_URI, MAPPER.writeValueAsString(renameOnly)));
+            assertEquals(
+                    RestStatus.BAD_REQUEST.getStatus(),
+                    refusedForRules.getResponse().getStatusLine().getStatusCode());
+            assertEquals(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                            integrationId,
+                            newTitle,
+                            "rules [" + ruleId + "]",
+                            "test",
+                            title,
+                            Constants.PROMOTION_RENAME_ADVICE_RULES),
+                    this.responseAsJson(refusedForRules.getResponse()).path("message").asText());
+            assertEquals(
+                    title, this.logTypeOf(integrationId, "test").path("_source").path("name").asText());
 
             this.promote("draft");
             JsonNode testLogType = this.logTypeOf(integrationId, "test");
@@ -785,8 +818,10 @@ public class PromoteIT extends ContentManagerRestTestCase {
                             Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
                             integrationId,
                             newTitle,
+                            "detectors [" + RENAME_DETECTOR + "]",
+                            "custom",
                             title,
-                            "[" + RENAME_DETECTOR + "]"),
+                            Constants.PROMOTION_RENAME_ADVICE_DETECTORS),
                     this.responseAsJson(refused.getResponse()).path("message").asText());
             assertEquals(
                     title,

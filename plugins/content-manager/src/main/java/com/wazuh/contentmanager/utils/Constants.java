@@ -110,12 +110,20 @@ public class Constants {
                     + "Disable or delete them, or keep one of their rules enabled.";
 
     public static final String E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE =
-            "Integration [%s] cannot be promoted with the title [%s] because detectors use its current "
-                    + "title [%s]: %s. Delete those detectors, or keep the title.";
+            "Integration [%s] cannot be promoted with the title [%s] because %s in the '%s' space still "
+                    + "use its current title [%s]. %s, or keep the title.";
 
     public static final String E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE =
-            "This promotion would change the title of %d integrations whose current title detectors use: "
-                    + "%s. Delete those detectors, or keep the titles.";
+            "This promotion would change the title of %d integrations whose current title is still in "
+                    + "use in the '%s' space: %s. %s, or keep the titles.";
+
+    public static final String PROMOTION_RENAME_ADVICE_DETECTORS = "Delete those detectors";
+
+    public static final String PROMOTION_RENAME_ADVICE_RULES =
+            "Include the removal of those rules in the promotion";
+
+    public static final String PROMOTION_RENAME_ADVICE_BOTH =
+            "Delete those detectors, include the removal of those rules in the promotion";
     public static final String E_PROMOTION_SAP_REFUSED =
             "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
 
@@ -159,6 +167,8 @@ public class Constants {
                     + "with enabled rules (cause: %s).";
     public static final String E_DETECTOR_LOOKUP_TRUNCATED =
             "Found %d detectors, more than the %d that can be checked in one search.";
+    public static final String E_RULE_LOOKUP_TRUNCATED =
+            "Found %d rules, more than the %d that can be checked in one search.";
     public static final String E_502_CTI_PLAN_UNAVAILABLE =
             "Unable to retrieve the subscription plan from the CTI Console. "
                     + "The registration is unchanged; try again later.";
@@ -196,6 +206,8 @@ public class Constants {
             "Resource {} [{}] not found in external service, continuing deletion.";
     public static final String W_LOG_DETECTOR_LOOKUP_FAILED =
             "Could not read detectors while validating promotion: {}";
+    public static final String W_LOG_RULE_LOOKUP_FAILED =
+            "Could not read Security Analytics rules while validating promotion: {}";
     public static final String E_LOG_DETECTOR_GUARD_FAILED =
             "Detector guard failed while validating promotion ({}): {}";
     public static final String D_LOG_SAP_SEND = "Sending {} [{}] with ID [{}] to Security Analytics.";

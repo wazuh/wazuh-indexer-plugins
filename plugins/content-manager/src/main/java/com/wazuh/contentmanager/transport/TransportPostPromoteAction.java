@@ -1962,24 +1962,29 @@ public class TransportPostPromoteAction
     private record EmptiedDetector(String detectorName, String culpritRule) {}
 
     /**
-     * Rejects a promotion into {@code custom} that changes the title of an integration whose log type
-     * detectors use.
+     * Rejects a promotion that changes the title of an integration while its log type is still in use
+     * in the target space.
      *
-     * <p>An integration's title is the name of its Security Analytics log type, and a detector refers
-     * to its log type by name. Security Analytics refuses to rename a log type while a detector of
-     * the same space uses it, enabled or not. That refusal would come after the content is written,
-     * so the promotion would answer {@code 200} with the content renamed and the log type and its
-     * detectors left under the old name. Checking first refuses the promotion before anything
-     * changes. Only {@code custom} holds detectors among the spaces a promotion writes to.
+     * <p>An integration's title is the name of its Security Analytics log type. Security Analytics
+     * refuses to rename a log type while a rule of the same space is filed under it, or a detector of
+     * the same space, enabled or not, runs on it. That refusal comes after the content is written, so
+     * the promotion would answer {@code 200} with the space half renamed. Checking first refuses the
+     * promotion before anything changes.
      *
-     * @param context the gathered promotion, with the integrations to write and their current version
-     *     in the target space.
+     * <p>The check follows the order in which the promotion writes to Security Analytics: rule
+     * removals first, then integrations, then the other rule changes. A rule this promotion removes
+     * is therefore gone when the log type is renamed, and does not count. A rule it adds or updates
+     * is written after the rename, so one still filed under the current title counts. Only {@code
+     * custom} holds detectors.
+     *
+     * @param context the gathered promotion, with the integrations to write, their current version in
+     *     the target space and the rules to remove.
      * @param targetSpace the space the promotion writes to.
      * @param listener receives the rejection message, or {@code null} when the promotion may proceed.
      */
     private void validateNoLogTypeInUseRenamedAsync(
             PromotionContext context, Space targetSpace, ActionListener<String> listener) {
-        if (targetSpace != Space.CUSTOM) {
+        if (targetSpace != Space.TEST && targetSpace != Space.CUSTOM) {
             listener.onResponse(null);
             return;
         }
@@ -1993,13 +1998,27 @@ public class TransportPostPromoteAction
         }
         Set<String> currentTitles =
                 renamed.stream().map(RenamedIntegration::from).collect(Collectors.toSet());
-        this.detectorLookupService.findDetectorsOfLogTypes(
+        this.detectorLookupService.findRulesOfLogTypes(
                 currentTitles,
-                Space.CUSTOM,
+                targetSpace,
                 ActionListener.wrap(
-                        detectors ->
+                        rules -> {
+                            if (targetSpace != Space.CUSTOM) {
                                 listener.onResponse(
-                                        TransportPostPromoteAction.renameRejectionMessage(renamed, detectors)),
+                                        TransportPostPromoteAction.renameRejectionMessage(
+                                                renamed, targetSpace, Map.of(), rules, context.rulesToDelete));
+                                return;
+                            }
+                            this.detectorLookupService.findDetectorsOfLogTypes(
+                                    currentTitles,
+                                    targetSpace,
+                                    ActionListener.wrap(
+                                            detectors ->
+                                                    listener.onResponse(
+                                                            TransportPostPromoteAction.renameRejectionMessage(
+                                                                    renamed, targetSpace, detectors, rules, context.rulesToDelete)),
+                                            listener::onFailure));
+                        },
                         listener::onFailure));
     }
 
@@ -2049,52 +2068,100 @@ public class TransportPostPromoteAction
     }
 
     /**
-     * Returns the rejection message naming every renamed integration whose current title detectors
-     * use, with those detectors, or {@code null} when there is none. All of them are reported
-     * together, ordered by integration id, so one attempt shows everything to fix.
+     * Returns the rejection message naming every renamed integration whose current title is still in
+     * use in the target space, with what uses it, or {@code null} when there is none. All of them are
+     * reported together, ordered by integration id, so one attempt shows everything to fix.
      *
      * @param renamed the integrations the promotion renames.
-     * @param detectorsByLogType the detectors of the target space, by the log type name they use.
+     * @param targetSpace the space the promotion writes to.
+     * @param detectorsByLogType the detectors of the target space, by the log type name they run on.
+     * @param rulesByLogType the rules of the target space, by the log type name they are filed under.
+     * @param removedRuleIds the rules the promotion removes, which are gone before the rename.
      * @return the message to return as {@code 400}, or {@code null} to let the promotion through.
      */
     static String renameRejectionMessage(
-            List<RenamedIntegration> renamed, Map<String, List<String>> detectorsByLogType) {
-        List<RenamedIntegration> blocked =
-                renamed.stream()
-                        .filter(item -> !detectorsByLogType.getOrDefault(item.from(), List.of()).isEmpty())
-                        .collect(Collectors.toList());
-        if (blocked.isEmpty()) {
+            List<RenamedIntegration> renamed,
+            Space targetSpace,
+            Map<String, List<String>> detectorsByLogType,
+            Map<String, List<String>> rulesByLogType,
+            Set<String> removedRuleIds) {
+        List<String> descriptions = new ArrayList<>();
+        RenamedIntegration onlyBlocked = null;
+        String onlyUsers = null;
+        boolean anyDetectors = false;
+        boolean anyRules = false;
+        for (RenamedIntegration item : renamed) {
+            List<String> detectors = detectorsByLogType.getOrDefault(item.from(), List.of());
+            List<String> rules =
+                    rulesByLogType.getOrDefault(item.from(), List.of()).stream()
+                            .filter(id -> !removedRuleIds.contains(id))
+                            .collect(Collectors.toList());
+            if (detectors.isEmpty() && rules.isEmpty()) {
+                continue;
+            }
+            anyDetectors |= !detectors.isEmpty();
+            anyRules |= !rules.isEmpty();
+            String users = TransportPostPromoteAction.users(detectors, rules);
+            descriptions.add(
+                    String.format(
+                            Locale.ROOT,
+                            "[%s] from [%s] to [%s] (%s)",
+                            item.id(),
+                            item.from(),
+                            item.to(),
+                            users));
+            onlyBlocked = item;
+            onlyUsers = users;
+        }
+        if (descriptions.isEmpty()) {
             return null;
         }
-        if (blocked.size() == 1) {
-            RenamedIntegration only = blocked.get(0);
+        String advice = TransportPostPromoteAction.renameAdvice(anyDetectors, anyRules);
+        if (descriptions.size() == 1) {
             return String.format(
                     Locale.ROOT,
                     Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
-                    only.id(),
-                    only.to(),
-                    only.from(),
-                    TransportPostPromoteAction.bracketed(detectorsByLogType.get(only.from())));
+                    onlyBlocked.id(),
+                    onlyBlocked.to(),
+                    onlyUsers,
+                    targetSpace,
+                    onlyBlocked.from(),
+                    advice);
         }
-        String listing =
-                blocked.stream()
-                        .map(
-                                item ->
-                                        String.format(
-                                                Locale.ROOT,
-                                                "[%s] from [%s] to [%s] (detectors %s)",
-                                                item.id(),
-                                                item.from(),
-                                                item.to(),
-                                                TransportPostPromoteAction.bracketed(detectorsByLogType.get(item.from()))))
-                        .collect(Collectors.joining(", "));
         return String.format(
-                Locale.ROOT, Constants.E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE, blocked.size(), listing);
+                Locale.ROOT,
+                Constants.E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE,
+                descriptions.size(),
+                targetSpace,
+                String.join(", ", descriptions),
+                advice);
+    }
+
+    /** Names what uses a log type, as {@code detectors [a] and rules [b], [c]}. */
+    private static String users(List<String> detectors, List<String> rules) {
+        List<String> parts = new ArrayList<>();
+        if (!detectors.isEmpty()) {
+            parts.add("detectors " + TransportPostPromoteAction.bracketed(detectors));
+        }
+        if (!rules.isEmpty()) {
+            parts.add("rules " + TransportPostPromoteAction.bracketed(rules));
+        }
+        return String.join(" and ", parts);
     }
 
     /** Lists names as {@code [a], [b]}. */
     private static String bracketed(List<String> names) {
         return names.stream().map(name -> "[" + name + "]").collect(Collectors.joining(", "));
+    }
+
+    /** Tells the user what to do about the detectors and rules that block a rename. */
+    private static String renameAdvice(boolean detectors, boolean rules) {
+        if (detectors && rules) {
+            return Constants.PROMOTION_RENAME_ADVICE_BOTH;
+        }
+        return detectors
+                ? Constants.PROMOTION_RENAME_ADVICE_DETECTORS
+                : Constants.PROMOTION_RENAME_ADVICE_RULES;
     }
 
     /**

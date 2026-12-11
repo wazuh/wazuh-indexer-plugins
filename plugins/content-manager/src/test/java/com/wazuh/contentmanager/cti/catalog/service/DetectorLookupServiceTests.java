@@ -470,4 +470,68 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
 
         assertTrue(failure.get() instanceof IllegalStateException);
     }
+
+    /**
+     * The rules of a space are read from Security Analytics' copy by log type name and space,
+     * exactly, and grouped by log type with their content-manager ids in order. A hit for another log
+     * type is left out.
+     */
+    @SuppressWarnings("unchecked")
+    public void testFindRulesOfLogTypesGroupsRuleIdsByLogType() {
+        AtomicReference<SearchRequest> sent = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            sent.set(invocation.getArgument(0));
+                            ((ActionListener<SearchResponse>) invocation.getArguments()[1])
+                                    .onResponse(
+                                            searchResponseOf(
+                                                    "{\"rule\":{\"category\":\"Old title\",\"space\":\"test\","
+                                                            + "\"document\":{\"id\":\"rule-b\"}}}",
+                                                    "{\"rule\":{\"category\":\"Old title\",\"space\":\"test\","
+                                                            + "\"document\":{\"id\":\"rule-a\"}}}",
+                                                    "{\"rule\":{\"category\":\"Unrelated\",\"space\":\"test\","
+                                                            + "\"document\":{\"id\":\"rule-c\"}}}"));
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+
+        AtomicReference<Map<String, List<String>>> result = new AtomicReference<>();
+        this.service.findRulesOfLogTypes(
+                Set.of("Old title"),
+                Space.TEST,
+                ActionListener.wrap(result::set, e -> fail(e.getMessage())));
+
+        assertEquals(Map.of("Old title", List.of("rule-a", "rule-b")), result.get());
+        assertArrayEquals(
+                new String[] {DetectorLookupService.CUSTOM_RULES_INDEX}, sent.get().indices());
+        String query = sent.get().source().query().toString();
+        assertTrue(query, query.contains("\"rule.category\" : [") && query.contains("\"Old title\""));
+        assertTrue(query, query.contains("\"rule.space\"") && query.contains("\"test\""));
+    }
+
+    /** No log type names, no search. */
+    public void testFindRulesOfLogTypesWithNoNames() {
+        AtomicReference<Map<String, List<String>>> result = new AtomicReference<>();
+        this.service.findRulesOfLogTypes(
+                Set.of(), Space.TEST, ActionListener.wrap(result::set, e -> fail(e.getMessage())));
+
+        assertTrue(result.get().isEmpty());
+    }
+
+    /** More rules than one search returns fails the lookup instead of letting a rename through. */
+    public void testFindRulesOfLogTypesFailsWhenResultIsTruncated() {
+        stubSearch(
+                searchResponseWithTotal(
+                        Constants.MAX_RESULT_WINDOW + 1,
+                        "{\"rule\":{\"category\":\"Old title\",\"document\":{\"id\":\"r1\"}}}"));
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        this.service.findRulesOfLogTypes(
+                Set.of("Old title"),
+                Space.TEST,
+                ActionListener.wrap(r -> fail("a truncated result must not be trusted"), failure::set));
+
+        assertTrue(failure.get() instanceof IllegalStateException);
+    }
 }

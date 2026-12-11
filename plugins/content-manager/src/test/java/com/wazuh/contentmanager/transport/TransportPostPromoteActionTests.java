@@ -267,12 +267,29 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 renamed);
     }
 
-    /** A rename of a log type no detector uses goes through. */
+    private static List<TransportPostPromoteAction.RenamedIntegration> renamedI1() {
+        return List.of(new TransportPostPromoteAction.RenamedIntegration("i1", "old", "new"));
+    }
+
+    /**
+     * A rename of a log type nothing in the target space uses goes through, and so does one whose
+     * rules the promotion removes: removals reach Security Analytics before the rename.
+     */
     public void testRenameOfAnUnusedLogTypeIsNotRejected() {
         assertNull(
                 TransportPostPromoteAction.renameRejectionMessage(
-                        List.of(new TransportPostPromoteAction.RenamedIntegration("i1", "old", "new")),
-                        Map.of("another", List.of("det-a"))));
+                        TransportPostPromoteActionTests.renamedI1(),
+                        Space.CUSTOM,
+                        Map.of("another", List.of("det-a")),
+                        Map.of("another", List.of("r1")),
+                        Set.of()));
+        assertNull(
+                TransportPostPromoteAction.renameRejectionMessage(
+                        TransportPostPromoteActionTests.renamedI1(),
+                        Space.TEST,
+                        Map.of(),
+                        Map.of("old", List.of("r1", "r2")),
+                        Set.of("r1", "r2")));
     }
 
     /** A rename of a log type detectors use names the integration, both titles and the detectors. */
@@ -283,16 +300,64 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
                         "i1",
                         "new",
+                        "detectors [det-a], [det-b]",
+                        Space.CUSTOM,
                         "old",
-                        "[det-a], [det-b]"),
+                        Constants.PROMOTION_RENAME_ADVICE_DETECTORS),
                 TransportPostPromoteAction.renameRejectionMessage(
-                        List.of(new TransportPostPromoteAction.RenamedIntegration("i1", "old", "new")),
-                        Map.of("old", List.of("det-a", "det-b"))));
+                        TransportPostPromoteActionTests.renamedI1(),
+                        Space.CUSTOM,
+                        Map.of("old", List.of("det-a", "det-b")),
+                        Map.of(),
+                        Set.of()));
     }
 
     /**
-     * Every rename detectors block is reported in one message, in the order of the integration ids,
-     * and renames nothing blocks are left out.
+     * Rules filed under the current title block the rename unless the promotion removes them, and
+     * only those it does not remove are named.
+     */
+    public void testRenameOfALogTypeRulesStillUseNamesThoseRules() {
+        assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                        "i1",
+                        "new",
+                        "rules [r2]",
+                        Space.TEST,
+                        "old",
+                        Constants.PROMOTION_RENAME_ADVICE_RULES),
+                TransportPostPromoteAction.renameRejectionMessage(
+                        TransportPostPromoteActionTests.renamedI1(),
+                        Space.TEST,
+                        Map.of(),
+                        Map.of("old", List.of("r1", "r2")),
+                        Set.of("r1")));
+    }
+
+    /** Detectors and rules that both use the current title are named together. */
+    public void testRenameOfALogTypeDetectorsAndRulesUseNamesBoth() {
+        assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                        "i1",
+                        "new",
+                        "detectors [det-a] and rules [r1]",
+                        Space.CUSTOM,
+                        "old",
+                        Constants.PROMOTION_RENAME_ADVICE_BOTH),
+                TransportPostPromoteAction.renameRejectionMessage(
+                        TransportPostPromoteActionTests.renamedI1(),
+                        Space.CUSTOM,
+                        Map.of("old", List.of("det-a")),
+                        Map.of("old", List.of("r1")),
+                        Set.of()));
+    }
+
+    /**
+     * Every blocked rename is reported in one message, in the order of the integration ids, and
+     * renames nothing blocks are left out.
      */
     public void testEveryRenameOfALogTypeInUseIsReported() {
         String message =
@@ -301,15 +366,20 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                                 new TransportPostPromoteAction.RenamedIntegration("i1", "one", "uno"),
                                 new TransportPostPromoteAction.RenamedIntegration("i2", "free", "libre"),
                                 new TransportPostPromoteAction.RenamedIntegration("i3", "three", "tres")),
-                        Map.of("one", List.of("det-1"), "three", List.of("det-3a", "det-3b")));
+                        Space.CUSTOM,
+                        Map.of("one", List.of("det-1")),
+                        Map.of("three", List.of("r3a", "r3b")),
+                        Set.of());
 
         assertEquals(
                 String.format(
                         Locale.ROOT,
                         Constants.E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE,
                         2,
+                        Space.CUSTOM,
                         "[i1] from [one] to [uno] (detectors [det-1]), "
-                                + "[i3] from [three] to [tres] (detectors [det-3a], [det-3b])"),
+                                + "[i3] from [three] to [tres] (rules [r3a], [r3b])",
+                        Constants.PROMOTION_RENAME_ADVICE_BOTH),
                 message);
     }
 
@@ -1106,6 +1176,18 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
      */
     private Map<String, List<String>> logTypeDetectors = Map.of();
 
+    /** The rules of the target space, by the log type name they are filed under, for the harness. */
+    private Map<String, List<String>> logTypeRules = Map.of();
+
+    /**
+     * A draft to test promotion updating integration {@code i1} and removing rule {@code r2}, which
+     * only the test space holds.
+     */
+    private static final String DRAFT_TO_TEST_UPDATE_I1_REMOVE_R2 =
+            "{\"space\":\"draft\",\"changes\":{\"policy\":[],\"integrations\":"
+                    + "[{\"operation\":\"update\",\"id\":\"i1\"}],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[{\"operation\":\"remove\",\"id\":\"r2\"}]}}";
+
     /** A refusal of the Wazuh rule write action, as the Security plugin raises it. */
     private static final OpenSearchSecurityException RULE_WRITE_REFUSAL =
             new OpenSearchSecurityException(
@@ -1393,6 +1475,25 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         })
                 .when(detectorLookup)
                 .findDetectorsOfLogTypes(any(), any(), any());
+        doAnswer(
+                        invocation -> {
+                            Set<String> logTypes = invocation.getArgument(0);
+                            run.detectorReads.add(
+                                    "rules of log types "
+                                            + new TreeSet<>(logTypes)
+                                            + " in "
+                                            + invocation.getArgument(1)
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            Map<String, List<String>> found = new TreeMap<>(this.logTypeRules);
+                            found.keySet().retainAll(logTypes);
+                            invocation
+                                    .<ActionListener<Map<String, List<String>>>>getArgument(2)
+                                    .onResponse(found);
+                            return null;
+                        })
+                .when(detectorLookup)
+                .findRulesOfLogTypes(any(), any(), any());
 
         EngineService engine = mock(EngineService.class);
         doAnswer(
@@ -1767,20 +1868,25 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
                         "i1",
                         "i1 test",
+                        "detectors [det-a]",
+                        Space.CUSTOM,
                         "i1 custom",
-                        "[det-a]"),
+                        Constants.PROMOTION_RENAME_ADVICE_DETECTORS),
                 run.response.getMessage());
         Assert.assertEquals(
-                List.of("detectors of log types [i1 custom] in " + Space.CUSTOM + " as " + CALLER),
+                List.of(
+                        "rules of log types [i1 custom] in " + Space.CUSTOM + " as " + CALLER,
+                        "detectors of log types [i1 custom] in " + Space.CUSTOM + " as " + CALLER),
                 run.detectorReads);
         Assert.assertEquals(List.of(), run.contentCalls);
         Assert.assertEquals(List.of(), run.sapCalls);
         Assert.assertEquals(List.of(), run.engineCalls);
     }
 
-    /** A rename into custom that no detector blocks is promoted, the log type update included. */
+    /** A rename into custom that nothing blocks is promoted, the log type update included. */
     public void testRenameOfAnUnusedLogTypeIsPromoted() {
         this.logTypeDetectors = Map.of("another title", List.of("det-a"));
+        this.logTypeRules = Map.of("another title", List.of("rc"));
 
         PromotionRun run = this.promote(TEST_TO_CUSTOM_UPDATE_I1, null, null);
 
@@ -1789,15 +1895,48 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                 List.of("upsert integration i1 " + Space.CUSTOM + " PUT as " + CALLER), run.sapCalls);
     }
 
-    /** Test holds no detectors, so a rename into it is not checked. */
-    public void testRenameIntoTestIsNotChecked() {
-        this.logTypeDetectors = Map.of("i1 test", List.of("det-a"));
+    /**
+     * A rename into test while a rule of test is still filed under the current title is refused
+     * before anything is written. Test holds no detectors, so they are not read.
+     */
+    public void testRenameIntoTestWhileRulesUseTheTitleIsRefused() {
+        this.logTypeRules = Map.of("i1 test", List.of("r3"));
 
         PromotionRun run = this.promote(DRAFT_TO_TEST_UPDATE_I1, null, null);
 
-        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
-        Assert.assertEquals(List.of(), run.detectorReads);
+        Assert.assertEquals(RestStatus.BAD_REQUEST, run.response.getStatus());
         Assert.assertEquals(
-                List.of("upsert integration i1 " + Space.TEST + " PUT as " + CALLER), run.sapCalls);
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE,
+                        "i1",
+                        "i1 draft",
+                        "rules [r3]",
+                        Space.TEST,
+                        "i1 test",
+                        Constants.PROMOTION_RENAME_ADVICE_RULES),
+                run.response.getMessage());
+        Assert.assertEquals(
+                List.of("rules of log types [i1 test] in " + Space.TEST + " as " + CALLER),
+                run.detectorReads);
+        Assert.assertEquals(List.of(), run.contentCalls);
+        Assert.assertEquals(List.of(), run.sapCalls);
+    }
+
+    /**
+     * A rename into test whose rules the same promotion removes is promoted: the removal reaches
+     * Security Analytics before the rename.
+     */
+    public void testRenameWhoseRulesAreRemovedInTheSamePromotionIsPromoted() {
+        this.logTypeRules = Map.of("i1 test", List.of("r2"));
+
+        PromotionRun run = this.promote(DRAFT_TO_TEST_UPDATE_I1_REMOVE_R2, null, null);
+
+        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "delete rule r2 " + Space.TEST + " as " + CALLER,
+                        "upsert integration i1 " + Space.TEST + " PUT as " + CALLER),
+                run.sapCalls);
     }
 }
