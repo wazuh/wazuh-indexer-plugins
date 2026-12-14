@@ -53,7 +53,7 @@ def generate_random_user():
                 "expiration_date": (now + datetime.timedelta(seconds=random.randint(3600, 3600 * 24 * 90))).strftime(DATE_FORMAT),
                 "hash_algorithm": random.choice(["sha512", "bcrypt", "md5"]),
                 "inactive_days": random.randint(0, 30),
-                "last_change": int(now.timestamp()) - random.randint(0, 3600 * 24 * 90),
+                "last_change": (now - datetime.timedelta(seconds=random.randint(0, 3600 * 24 * 90))).strftime(DATE_FORMAT),
                 "last_set_time": (now + datetime.timedelta(seconds=random.randint(3600, 3600 * 24 * 90))).strftime(DATE_FORMAT),
                 "max_days_between_changes": random.randint(30, 180),
                 "min_days_between_changes": random.randint(0, 7),
