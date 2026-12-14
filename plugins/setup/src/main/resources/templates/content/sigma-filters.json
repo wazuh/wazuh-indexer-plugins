@@ -117,7 +117,12 @@
             }
           }
         }
+      },
+      "_meta": {
+        "schema_version": 50100,
+        "compat_version": 50100
       }
     }
-  }
+  },
+  "version": 50100
 }
