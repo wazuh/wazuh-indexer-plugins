@@ -82,6 +82,5 @@
 | Issue | Comment |
 |-------|---------|
 | [#40207](https://github.com/wazuh/wazuh/issues/40207) | Fix `host.os.kernel` being an object in the system inventory, against WCS, and replace `host.os.distribution.release` with `host.os.display_version` |
-| [#2214](https://github.com/wazuh/wazuh-indexer/issues/2214) | Shard the findings streams along with the events streams in the `setup.yml` examples, and document that a cluster with several nodes needs both |
 
 ## Prior versions
