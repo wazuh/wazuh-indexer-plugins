@@ -15,6 +15,10 @@
       "mapping.total_fields.limit": 1000
     },
     "mappings": {
+      "_meta": {
+        "compat_version": 50100,
+        "schema_version": 50100
+      },
       "dynamic": "false",
       "properties": {
         "document": {
@@ -117,10 +121,6 @@
             }
           }
         }
-      },
-      "_meta": {
-        "schema_version": 50100,
-        "compat_version": 50100
       }
     }
   },
