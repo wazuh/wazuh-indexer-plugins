@@ -3949,6 +3949,22 @@ event.index:
   normalize: []
   short: In a finding, the backing index of the event that matched the rule.
   type: keyword
+event.ingested:
+  dashed_name: event-ingested
+  description: 'Date and time at which the event arrived in a central data store,
+    when the original log reports it, for example an event forwarded from another
+    platform. Wazuh does not set this field when it indexes the event, and the rules
+    of the Wazuh ruleset do not use it: only a few decoders copy it from the source.
+
+    The time the Wazuh Engine received the event is `@timestamp`.'
+  example: '2026-10-16T15:53:01.000Z'
+  flat_name: event.ingested
+  level: core
+  name: ingested
+  normalize: []
+  short: Time the source says the event reached a data store. Not set by Wazuh and
+    not used by the ruleset.
+  type: date
 event.kind:
   allowed_values:
   - description: 'This value indicates an event such as an alert or notable event,
