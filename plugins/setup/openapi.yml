@@ -118,6 +118,7 @@ paths:
             - Malformed JSON
             - Missing required field (`engine` or `engine.index_raw_events`)
             - Field `engine.index_raw_events` is not a boolean
+            - Unknown field, at the top level or inside `engine`
           content:
             application/json:
               schema:
@@ -142,6 +143,11 @@ paths:
                   summary: Wrong type for index_raw_events
                   value:
                     message: "Field 'engine.index_raw_events' must be of type boolean."
+                    status: 400
+                unknown_field:
+                  summary: Unknown field
+                  value:
+                    message: "Unknown field: 'engine.extra'."
                     status: 400
         "403":
           description: |
