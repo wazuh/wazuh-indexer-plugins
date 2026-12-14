@@ -155,6 +155,9 @@ public class Constants {
             "Rule [%s] not found in the standard or the %s space.";
     public static final String E_400_SIGMA_FILTER_RULE_INVALID =
             "With the filter applied, rule [%s] is not valid: %s";
+    public static final String E_400_SIGMA_FILTER_RULE_INVALID_COMBINED =
+            "With the filter applied together with the Sigma filters %s that already target it, rule"
+                    + " [%s] is not valid: %s";
     public static final String E_400_SIGMA_FILTER_RULE_INVALID_ALONE =
             "Rule [%s] is not valid even without the filter, so no filter can be applied to it: %s";
     public static final String E_400_INVALID_SIGMA_FILTERS =

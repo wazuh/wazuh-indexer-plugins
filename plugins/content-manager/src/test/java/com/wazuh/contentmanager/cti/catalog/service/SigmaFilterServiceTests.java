@@ -355,6 +355,126 @@ public class SigmaFilterServiceTests extends OpenSearchTestCase {
         return "{\"space\":{\"name\":\"draft\"},\"document\":" + filter(product) + "}";
     }
 
+    private static final String OTHER_FILTER_ID = "b1776000-0000-4000-8000-000000000002";
+
+    /** A stored filter of the Draft space on the test rule, with the given id and user. */
+    private static String storedFilter(String id, String user, boolean enabled) {
+        return ("{'space':{'name':'draft'},'document':{'id':'"
+                        + id
+                        + "','enabled':"
+                        + enabled
+                        + ",'logsource':{'product':'apache-http'},'filter':{'rules':['"
+                        + RULE_ID
+                        + "'],'selection':{'user.name':'"
+                        + user
+                        + "'},'condition':'not selection'}}}")
+                .replace('\'', '"');
+    }
+
+    /**
+     * Stubs client.search to answer the rules index with one set of sources and any other index with
+     * another.
+     */
+    @SuppressWarnings("unchecked")
+    private void stubSearchByIndex(String[] ruleSources, String[] filterSources) {
+        doAnswer(
+                        invocation -> {
+                            SearchRequest request = invocation.getArgument(0);
+                            String[] sources =
+                                    Constants.INDEX_RULES.equals(request.indices()[0]) ? ruleSources : filterSources;
+                            SearchHit[] hits = new SearchHit[sources.length];
+                            for (int i = 0; i < sources.length; i++) {
+                                hits[i] = new SearchHit(i, String.valueOf(i), null, null);
+                                hits[i].sourceRef(new BytesArray(sources[i]));
+                            }
+                            SearchHits searchHits =
+                                    new SearchHits(
+                                            hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 1.0f);
+                            ((ActionListener<SearchResponse>) invocation.getArgument(1))
+                                    .onResponse(
+                                            new SearchResponse(
+                                                    new SearchResponseSections(searchHits, null, null, false, null, null, 1),
+                                                    null,
+                                                    1,
+                                                    1,
+                                                    0,
+                                                    100,
+                                                    null,
+                                                    null));
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+    }
+
+    public void testCheckTargetsValidatesTheRuleWithEveryFilterOfTheSpace() throws Exception {
+        stubSearchByIndex(
+                new String[] {rule("standard", "apache-http", "standard")},
+                new String[] {storedFilter(OTHER_FILTER_ID, "svc", true)});
+        List<JsonNode> validated = new java.util.ArrayList<>();
+        AtomicReference<String> error = new AtomicReference<>("not called");
+
+        validatingService(null, validated)
+                .checkTargets(
+                        filter("apache-http"),
+                        Space.DRAFT,
+                        ActionListener.wrap(error::set, e -> fail(e.getMessage())));
+
+        assertNull(error.get());
+        assertEquals(1, validated.size());
+        assertEquals(
+                "(selection) and (not _filt_a177600000_selection) and (not _filt_b177600000_selection)",
+                validated.get(0).at("/detection/condition").asText());
+    }
+
+    public void testCheckTargetsNamesTheOtherFiltersWhenTheCombinedRuleIsRefused() throws Exception {
+        stubSearchByIndex(
+                new String[] {rule("standard", "apache-http", "standard")},
+                new String[] {storedFilter(OTHER_FILTER_ID, "svc", true)});
+        AtomicReference<String> error = new AtomicReference<>();
+
+        validatingService(
+                        new OpenSearchStatusException(
+                                "{\"error\":\"The rule compiles to a query that is too long\"}",
+                                RestStatus.BAD_REQUEST),
+                        new java.util.ArrayList<>())
+                .checkTargets(
+                        filter("apache-http"),
+                        Space.DRAFT,
+                        ActionListener.wrap(error::set, e -> fail(e.getMessage())));
+
+        assertEquals(
+                "With the filter applied together with the Sigma filters ["
+                        + OTHER_FILTER_ID
+                        + "] that already target it, rule ["
+                        + RULE_ID
+                        + "] is not valid: The rule compiles to a query that is too long",
+                error.get());
+    }
+
+    public void testCheckTargetsLeavesOutItsOwnStoredCopyAndDisabledFilters() throws Exception {
+        stubSearchByIndex(
+                new String[] {rule("standard", "apache-http", "standard")},
+                new String[] {
+                    storedFilter(FILTER_ID, "old", true), storedFilter(OTHER_FILTER_ID, "svc", false)
+                });
+        List<JsonNode> validated = new java.util.ArrayList<>();
+        AtomicReference<String> error = new AtomicReference<>("not called");
+
+        validatingService(null, validated)
+                .checkTargets(
+                        filter("apache-http"),
+                        Space.DRAFT,
+                        ActionListener.wrap(error::set, e -> fail(e.getMessage())));
+
+        assertNull(error.get());
+        assertEquals(
+                "(selection) and (not _filt_a177600000_selection)",
+                validated.get(0).at("/detection/condition").asText());
+        assertEquals(
+                "adm", validated.get(0).at("/detection/_filt_a177600000_selection/user.name").asText());
+    }
+
     public void testCheckRuleDeleteNamesTheFiltersThatTargetTheRule() throws Exception {
         stubSearch(storedFilter("apache-http"));
         AtomicReference<String> error = new AtomicReference<>();

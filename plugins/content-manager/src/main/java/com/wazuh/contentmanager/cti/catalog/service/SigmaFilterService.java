@@ -285,7 +285,9 @@ public class SigmaFilterService {
     /**
      * Checks that a filter of {@code space} applies to every rule it targets: each rule exists, the
      * filter composes with it and, when the service validates, Security Analytics accepts the
-     * composed rule (its fields belong to WCS and it compiles to a query that parses).
+     * composed rule (its fields belong to WCS and it compiles to a query that parses). The rule is
+     * composed with the filter and with the other enabled filters of the space that target it, as the
+     * detector gets it once the space is promoted, so their combined query is what is checked.
      *
      * @param filter the filter document.
      * @param space the filter's space.
@@ -303,34 +305,77 @@ public class SigmaFilterService {
                 space,
                 ActionListener.wrap(
                         rules -> {
-                            List<Target> targets = new ArrayList<>();
                             for (String ruleId : ruleIds) {
-                                JsonNode stored = rules.get(ruleId);
-                                if (stored == null) {
+                                if (rules.get(ruleId) == null) {
                                     listener.onResponse(
                                             String.format(
                                                     Locale.ROOT, Constants.E_400_SIGMA_FILTER_RULE_NOT_FOUND, ruleId, space));
                                     return;
                                 }
-                                JsonNode rule = stored.path(Constants.KEY_DOCUMENT);
-                                try {
-                                    targets.add(
-                                            new Target(
-                                                    Space.fromValue(stored.at("/space/name").asText()),
-                                                    rule,
-                                                    SigmaFilterComposer.compose(rule, List.of(filter))));
-                                } catch (SigmaFilterComposer.ComposeException e) {
-                                    listener.onResponse(e.getMessage());
-                                    return;
-                                }
                             }
-                            this.validateComposed(targets, 0, listener);
+                            this.filtersByRule(
+                                    space,
+                                    ruleIds,
+                                    ActionListener.wrap(
+                                            byRule -> this.checkComposed(filter, ruleIds, rules, byRule, listener),
+                                            listener::onFailure));
                         },
                         listener::onFailure));
     }
 
-    /** A rule a filter targets: the space it is stored in, the rule, and the rule with the filter. */
-    private record Target(Space space, JsonNode rule, JsonNode composed) {}
+    /**
+     * Composes each target rule with the filter and the other filters of the space that apply to it,
+     * then has Security Analytics validate the results.
+     */
+    private void checkComposed(
+            JsonNode filter,
+            List<String> ruleIds,
+            Map<String, JsonNode> rules,
+            Map<String, List<JsonNode>> byRule,
+            ActionListener<String> listener) {
+        String filterId = filter.path(Constants.KEY_ID).asText();
+        List<Target> targets = new ArrayList<>();
+        for (String ruleId : ruleIds) {
+            JsonNode stored = rules.get(ruleId);
+            JsonNode rule = stored.path(Constants.KEY_DOCUMENT);
+            try {
+                SigmaFilterComposer.compose(rule, List.of(filter));
+                // The filters already stored that the detector would apply along with this one: an
+                // update replaces its own stored copy, and a filter that does not apply is skipped.
+                List<JsonNode> others = new ArrayList<>();
+                for (JsonNode other : byRule.getOrDefault(ruleId, List.of())) {
+                    if (filterId.equals(other.path(Constants.KEY_ID).asText())
+                            || !other.path(Constants.KEY_ENABLED).asBoolean(true)) {
+                        continue;
+                    }
+                    try {
+                        SigmaFilterComposer.compose(rule, List.of(other));
+                        others.add(other);
+                    } catch (SigmaFilterComposer.ComposeException e) {
+                        // Left out of the detector's query too, with a warning when it is composed.
+                    }
+                }
+                List<JsonNode> applied = new ArrayList<>(others);
+                applied.add(filter);
+                targets.add(
+                        new Target(
+                                Space.fromValue(stored.at("/space/name").asText()),
+                                rule,
+                                SigmaFilterComposer.compose(rule, applied),
+                                filterIds(others)));
+            } catch (SigmaFilterComposer.ComposeException e) {
+                listener.onResponse(e.getMessage());
+                return;
+            }
+        }
+        this.validateComposed(targets, 0, listener);
+    }
+
+    /**
+     * A rule a filter targets: the space it is stored in, the rule, the rule with the filter and the
+     * other filters of the space applied, and the ids of those other filters.
+     */
+    private record Target(Space space, JsonNode rule, JsonNode composed, List<String> others) {}
 
     /**
      * Has Security Analytics validate each composed rule in turn, as it would compile it, without
@@ -360,11 +405,18 @@ public class SigmaFilterService {
                                             alone ->
                                                     listener.onResponse(
                                                             alone == null
-                                                                    ? String.format(
-                                                                            Locale.ROOT,
-                                                                            Constants.E_400_SIGMA_FILTER_RULE_INVALID,
-                                                                            ruleId,
-                                                                            rejection)
+                                                                    ? target.others().isEmpty()
+                                                                            ? String.format(
+                                                                                    Locale.ROOT,
+                                                                                    Constants.E_400_SIGMA_FILTER_RULE_INVALID,
+                                                                                    ruleId,
+                                                                                    rejection)
+                                                                            : String.format(
+                                                                                    Locale.ROOT,
+                                                                                    Constants.E_400_SIGMA_FILTER_RULE_INVALID_COMBINED,
+                                                                                    target.others(),
+                                                                                    ruleId,
+                                                                                    rejection)
                                                                     : String.format(
                                                                             Locale.ROOT,
                                                                             Constants.E_400_SIGMA_FILTER_RULE_INVALID_ALONE,
