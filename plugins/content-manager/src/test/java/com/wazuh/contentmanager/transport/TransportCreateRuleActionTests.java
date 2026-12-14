@@ -17,6 +17,8 @@
 package com.wazuh.contentmanager.transport;
 
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.OpenSearchSecurityException;
+import org.opensearch.action.ActionType;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.delete.DeleteResponse;
@@ -49,14 +51,19 @@ import org.junit.Before;
 
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.wazuh.contentmanager.action.ContentCreateRequest;
 import com.wazuh.contentmanager.action.ContentResponse;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WDeleteCustomRuleAction;
+import com.wazuh.securityanalytics.action.WIndexCustomRuleAction;
 
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -71,6 +78,7 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
                     + "\"logsource\":{\"product\":\"test-product\"}}}";
 
     private Client client;
+    private ThreadContext threadContext;
     private TransportCreateRuleAction action;
 
     @Before
@@ -85,7 +93,9 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
         TransportService transportService = mock(TransportService.class);
         ThreadPool threadPool = mock(ThreadPool.class);
         // ResourceLockService stashes the caller's context around every lock operation.
-        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        when(threadPool.getThreadContext()).thenReturn(this.threadContext);
+        when(this.client.threadPool()).thenReturn(threadPool);
         doAnswer(
                         invocation -> {
                             ((Runnable) invocation.getArgument(0)).run();
@@ -241,5 +251,114 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
         } finally {
             PluginSettings.getInstance().setMaxRules(PluginSettings.DEFAULT_MAX_RULES);
         }
+    }
+
+    /**
+     * Stubs what a rule create reads before it writes: the draft policy, no duplicate title, no
+     * existing rules, and the integration in draft whose title is the rule's product.
+     */
+    @SuppressWarnings("unchecked")
+    private void stubRuleCreateReads() {
+        doAnswer(
+                        invocation -> {
+                            SearchRequest req = invocation.getArgument(0);
+                            long total =
+                                    req.indices().length > 0 && Constants.INDEX_POLICIES.equals(req.indices()[0])
+                                            ? 1
+                                            : 0;
+                            SearchResponse resp = mock(SearchResponse.class);
+                            when(resp.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    new SearchHit[0],
+                                                    new TotalHits(total, TotalHits.Relation.EQUAL_TO),
+                                                    0.0f));
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onResponse(resp);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(), any(ActionListener.class));
+        SearchResponse noRules = mock(SearchResponse.class);
+        when(noRules.getHits())
+                .thenReturn(
+                        new SearchHits(new SearchHit[0], new TotalHits(0, TotalHits.Relation.EQUAL_TO), 0.0f));
+        ActionFuture<SearchResponse> noRulesFuture = mock(ActionFuture.class);
+        when(noRulesFuture.actionGet()).thenReturn(noRules);
+        when(this.client.search(
+                        argThat(
+                                r ->
+                                        r != null
+                                                && r.indices().length > 0
+                                                && Constants.INDEX_RULES.equals(r.indices()[0]))))
+                .thenReturn(noRulesFuture);
+        GetResponse integration = mock(GetResponse.class);
+        when(integration.isExists()).thenReturn(true);
+        Map<String, Object> source = new HashMap<>();
+        source.put(Constants.KEY_SPACE, Map.of(Constants.KEY_NAME, "draft"));
+        source.put(
+                Constants.KEY_DOCUMENT,
+                Map.of(Constants.KEY_METADATA, Map.of(Constants.KEY_TITLE, "test-product")));
+        when(integration.getSourceAsMap()).thenReturn(source);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onResponse(integration);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(), any(ActionListener.class));
+    }
+
+    /**
+     * A user who may write the rule to Security Analytics but not to {@code wazuh-threatintel-rules}
+     * is refused, and the rule Security Analytics already took is deleted again. The delete is sent
+     * as the plugin, since such a user may not hold the delete; the write itself was the caller's.
+     */
+    @SuppressWarnings("unchecked")
+    public void testRefusedContentWriteDeletesTheRuleFromSecurityAnalyticsAsThePlugin()
+            throws Exception {
+        clearPluginSettingsInstance();
+        PluginSettings.getInstance(
+                Settings.builder().put("plugins.content_manager.engine.mock", false).build());
+        this.stubRuleCreateReads();
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onFailure(
+                                            new OpenSearchSecurityException(
+                                                    "no permissions for [indices:data/write/index]", RestStatus.FORBIDDEN));
+                            return null;
+                        })
+                .when(this.client)
+                .index(
+                        argThat(r -> r != null && Constants.INDEX_RULES.equals(r.index())),
+                        any(ActionListener.class));
+        List<String> sentToSecurityAnalytics = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            ActionType<?> sent = invocation.getArgument(0);
+                            sentToSecurityAnalytics.add(
+                                    sent.name() + " as " + this.threadContext.getTransient("caller"));
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any(ActionListener.class));
+        this.threadContext.putTransient("caller", "the-caller");
+
+        AtomicReference<ContentResponse> response = new AtomicReference<>();
+        this.action.doExecute(
+                mock(Task.class),
+                new ContentCreateRequest(
+                        RestRequest.Method.POST, RULE_PAYLOAD.getBytes(StandardCharsets.UTF_8), "json"),
+                ActionListener.wrap(response::set, e -> Assert.fail(e.getMessage())));
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, response.get().getStatus());
+        Assert.assertEquals(
+                List.of(
+                        WIndexCustomRuleAction.NAME + " as the-caller",
+                        WDeleteCustomRuleAction.NAME + " as null"),
+                sentToSecurityAnalytics);
+        Assert.assertEquals("the-caller", this.threadContext.getTransient("caller"));
     }
 }

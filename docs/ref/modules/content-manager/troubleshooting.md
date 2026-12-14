@@ -58,6 +58,23 @@ Every sync checks that each integration with enabled rules has its detector. Whe
 
 Wait for the next scheduled sync, or trigger one on demand as shown in [Sync not running](#sync-not-running). If the warning repeats with the same integrations, look in the log for the error that keeps their detectors from being created, for example missing `wazuh-events-v5-*` source indices. The check is skipped while `plugins.content_manager.catalog.create_detectors` is `false`.
 
+### The ruleset consumer lists `engine_load`
+
+The ruleset consumer is `ready` with equal offsets, but `pending_sync_phases` lists `engine_load`: the content is synced, and the engine of at least one node is not running it. The dashboard shows the ruleset feed as **Retry pending**. `engine_load_error` tells which node failed and why:
+
+```bash
+curl -sk -u admin:<password> "https://localhost:9200/.wazuh-cti-consumers/_doc/cti:catalog:consumer:ruleset?filter_path=_source.pending_sync_phases,_source.engine_load_error"
+```
+
+The node keeps retrying the load on its own, after 5 seconds and then with a delay that doubles up to 5 minutes, and the entry is removed as soon as its engine accepts the space. On that node, the log shows each failed attempt as `Engine load for standard space returned status [...]`.
+
+#### Resolution
+
+- `reason` `refused`: the engine rejected the policy built from the content, and `message` names the asset it could not build. An engine older or newer than the content is a usual cause, for example `Operation builder 'kvdb_get' not found` when the content still uses a helper the engine renamed. Update the content, with a scheduled sync or one triggered as shown in [Sync not running](#sync-not-running), or align the engine and Indexer versions on that node.
+- `reason` `unreachable`: the engine of that node is not running or its socket cannot be used. See ["Cannot reach the Wazuh Engine: its API socket is not available"](#cannot-reach-the-wazuh-engine-its-api-socket-is-not-available) and [Socket file not found](#socket-file-not-found).
+
+A node that leaves the cluster is no longer listed. If it rejoins and its engine still fails, it is listed again.
+
 ### Sync not running
 
 Content is not being updated despite having a valid subscription.
@@ -156,6 +173,31 @@ This means every attempt at the request failed: the response took longer than `p
 2. If the failure persists across passes, the CTI API stays slow or rate-limited, or keeps dropping the connection, for longer than the retry budget. Increase `plugins.content_manager.client.max_retries` and/or `plugins.content_manager.client.retry_backoff_base_seconds`, or `plugins.content_manager.client.timeout` for a slow link.
 3. Look for the warnings `CTI API request [...] failed (...); retrying in {}s` and `CTI API rate-limited request [...] (HTTP 429); retrying in {}s` in the logs to confirm the retry path is engaging.
 
+### Sync fails behind an HTTP proxy
+
+The node reaches the internet only through an HTTP proxy, and every synchronization pass fails with `did not fully synchronize this pass (unreachable feed, ...)` warnings. The line logged before them tells the cause:
+
+- `Couldn't obtain consumer from CTI: Timeout deadline: 10000 MILLISECONDS, ...`, after `retrying in 30s` warnings, while the proxy logs no request from the node: the node connects directly instead of through the proxy.
+- `Couldn't obtain consumer from CTI: ... Connect to http://<PROXY_HOST>:<PROXY_PORT> ... failed: Connection refused`: nothing listens on the proxy address that the node has. The node never falls back to a direct connection.
+- `Couldn't obtain consumer from CTI: HTTP 407`: the proxy asks for credentials, or rejects the ones in `https.proxyUser` and `https.proxyPassword`.
+- `Couldn't obtain consumer from CTI: HTTP 403`: the proxy refuses the connection to the CTI host. A `502` or `503` usually means that the proxy could not reach it.
+- `PKIX path building failed`: the proxy intercepts TLS, and its CA is not trusted.
+
+Behind a proxy, these statuses are the proxy's answer to the `CONNECT` request, not CTI's.
+
+#### Resolution
+
+1. Check that the running Wazuh Indexer has the proxy properties. If the command prints nothing, add them as described in [Outbound HTTP proxy](configuration.md#outbound-http-proxy) and restart the node. `-Dhttp.proxyHost` and `-Dhttp.proxyPort` alone are not enough, because CTI uses HTTPS:
+
+   ```bash
+   ps -o args= -u wazuh-indexer | tr ' ' '\n' | grep -E '^-Dhttps\.proxy(Host|Port|User)='
+   ```
+
+2. For a `407`, set `https.proxyUser` and `https.proxyPassword`. For a `403`, allow `CONNECT` to port 443 of the CTI hosts on the proxy. For `PKIX path building failed`, add the CA of the proxy to a truststore.
+3. Trigger a sync on demand, as shown in [Sync not running](#sync-not-running), and check that the proxy logs a `CONNECT` to the CTI host with the `Wazuh Indexer <version tag>` User-Agent.
+
+If `/var/log/wazuh-indexer/wazuh-engine.log` shows `Cannot download manifest from '.../maxmind_geoip/manifest.json'`, the Wazuh Engine is not using the proxy for its GeoIP databases: set `https_proxy` and `no_proxy` in the environment file of the service. If the warning ends in `SSL peer certificate or SSH remote key was not OK`, the proxy intercepts TLS: add its CA to the trust store of the operating system.
+
 ### Resource creation fails with a missing `indices:admin/create` permission
 
 A `POST` to `/rules`, `/decoders`, `/integrations`, `/kvdbs` or `/filters` returns HTTP 429 with
@@ -226,21 +268,21 @@ Example output:
         "_id": "cti:catalog:consumer:ruleset",
         "_source": {
           "name": "public-ruleset-5",
-          "context": "beta-2-ruleset-5",
+          "context": "t1-ruleset-5",
           "type": "cti:catalog:consumer:ruleset",
-          "resource": "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/beta-2-ruleset-5/consumers/public-ruleset-5",
+          "resource": "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5",
           "is_public": true,
           "status": "ready",
-          "local_offset": 3932,
-          "remote_offset": 3932,
+          "local_offset": 2238,
+          "remote_offset": 2238,
           "pending_sync_phases": [],
-          "updated_at": "2026-10-21T12:26:16.581Z"
+          "updated_at": "2026-11-30T14:36:24.380Z"
         }
       },
       {
         "_id": "cti:catalog:global",
         "_source": {
-          "last_checked_at": "2026-10-21T15:30:02.114Z"
+          "last_checked_at": "2026-11-30T14:40:30.748Z"
         }
       }
     ]
@@ -256,7 +298,8 @@ Example output:
 - `updated_at`: when a sync last changed the consumer's content. A sync that finds nothing new leaves it as it is.
 - `last_checked_at` (on the `cti:catalog:global` document): when Wazuh CTI last answered a request for changes. If it is much older than the sync interval (`plugins.content_manager.catalog.sync_interval`), either the sync job is not running (see [Sync not running](#sync-not-running)) or the Indexer cannot reach Wazuh CTI: look for the CTI API entries in the [logs](#log-monitoring).
 - `local_offset == 0`: Content has never been synced (snapshot required). With status `running` during a plan change, none of the new plan's content is live yet: it is being prepared (see [Every consumer shows `running` after a plan change](#every-consumer-shows-running-after-a-plan-change)).
-- `pending_sync_phases`: for the ruleset consumer, lists which of `integrations`, `rules`, and `detectors` still have to be synced to Ruleset Management and are retried on the next scheduled sync. They are recorded before the content changes and the ones that succeeded are removed when the sync ends, so a sync cut by a restart leaves them all listed. Empty means nothing is owed; a sync with nothing pending still recreates the detectors if any are missing (see [No detectors while the ruleset consumer is in sync](#no-detectors-while-the-ruleset-consumer-is-in-sync)). For the IoC consumer, it lists `ioc_load` while the IoC type hashes and the load of the IoCs into the engine are still owed: a sync cut by a restart or a failure leaves it listed, and the next sync runs it even without new CTI content.
+- `pending_sync_phases`: for the ruleset consumer, lists which of `integrations`, `rules`, and `detectors` still have to be synced to Ruleset Management and are retried on the next scheduled sync. They are recorded before the content changes and the ones that succeeded are removed when the sync ends, so a sync cut by a restart leaves them all listed. Empty means nothing is owed; a sync with nothing pending still recreates the detectors if any are missing (see [No detectors while the ruleset consumer is in sync](#no-detectors-while-the-ruleset-consumer-is-in-sync)). For the IoC consumer, it lists `ioc_load` while the IoC type hashes and the load of the IoCs into the engine are still owed: a sync cut by a restart or a failure leaves it listed, and the next sync runs it even without new CTI content. For the ruleset consumer, it also lists `engine_load` while the engine of some node refuses the `standard` space or cannot be reached (see [The ruleset consumer lists `engine_load`](#the-ruleset-consumer-lists-engine_load)).
+- `engine_load_error`: present only while `engine_load` is listed. It tells why the last load failed: `reason` (`refused` or `unreachable`), the engine's `message`, the `node` that failed and `failed_at`; `nodes` holds the failure of each failing node.
 
 ### Check sync job
 

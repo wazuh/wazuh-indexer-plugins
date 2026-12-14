@@ -55,6 +55,12 @@ git clone git@github.com:wazuh/wazuh-indexer-alerting.git
 cd wazuh-indexer-alerting
 git remote add upstream git@github.com:opensearch-project/alerting.git
 cd ..
+
+# Security plugin (forked from OpenSearch)
+git clone git@github.com:wazuh/wazuh-indexer-security.git
+cd wazuh-indexer-security
+git remote add upstream git@github.com:opensearch-project/security.git
+cd ..
 ```
 
 ## 3. Vagrant
@@ -163,6 +169,13 @@ For the Security Analytics plugin:
 cd wazuh-indexer-security-analytics/commons
 ../gradlew clean publishToMavenLocal
 cd ..
+./gradlew clean publishToMavenLocal
+```
+
+For the Security plugin:
+
+```bash
+cd wazuh-indexer-security
 ./gradlew clean publishToMavenLocal
 ```
 

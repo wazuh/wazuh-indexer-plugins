@@ -1,0 +1,101 @@
+{
+  "description": "Search requests shaped like the ones the Wazuh Dashboard sends: aggregation panels (date histogram, top-N terms with and without a pinned filter, a histogram split by a terms sub-aggregation) over the events and findings data streams, a Discover request (hits sorted by @timestamp plus its histogram) and a filtered query without aggregations. The time range is resolved once per run to absolute timestamps, the way the Dashboard time picker does. Unfiltered panels over a range that covers whole segments take OpenSearch's counting shortcuts; the filtered and split panels walk every matching document.",
+  "params": {
+    "events": "wazuh-events-v5-*",
+    "findings": "wazuh-findings-v5-*",
+    "events_terms_field": "wazuh.agent.name",
+    "events_split_field": "wazuh.integration.name",
+    "findings_terms_field": "wazuh.rule.title",
+    "filter_field": "wazuh.integration.name",
+    "filter_value": "windows"
+  },
+  "queries": [
+    {
+      "name": "events_date_histogram",
+      "index": "{{events}}",
+      "body": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}}]}},
+        "aggs": {"over_time": {"date_histogram": {"field": "@timestamp", "fixed_interval": "{{interval}}", "min_doc_count": 1}}}
+      }
+    },
+    {
+      "name": "events_terms",
+      "index": "{{events}}",
+      "body": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}}]}},
+        "aggs": {"top": {"terms": {"field": "{{events_terms_field}}", "size": 5, "order": {"_count": "desc"}}}}
+      }
+    },
+    {
+      "name": "events_histogram_split",
+      "index": "{{events}}",
+      "body": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}}]}},
+        "aggs": {"over_time": {"date_histogram": {"field": "@timestamp", "fixed_interval": "{{interval}}", "min_doc_count": 1},
+                               "aggs": {"split": {"terms": {"field": "{{events_split_field}}", "size": 5}}}}}
+      }
+    },
+    {
+      "name": "events_terms_filtered",
+      "index": "{{events}}",
+      "body": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [
+          {"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}},
+          {"term": {"{{filter_field}}": "{{filter_value}}"}}
+        ]}},
+        "aggs": {"top": {"terms": {"field": "{{events_terms_field}}", "size": 5, "order": {"_count": "desc"}}}}
+      }
+    },
+    {
+      "name": "findings_date_histogram",
+      "index": "{{findings}}",
+      "body": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}}]}},
+        "aggs": {"over_time": {"date_histogram": {"field": "@timestamp", "fixed_interval": "{{interval}}", "min_doc_count": 1}}}
+      }
+    },
+    {
+      "name": "findings_terms",
+      "index": "{{findings}}",
+      "body": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}}]}},
+        "aggs": {"top": {"terms": {"field": "{{findings_terms_field}}", "size": 10, "order": {"_count": "desc"}}}}
+      }
+    },
+    {
+      "name": "events_discover",
+      "index": "{{events}}",
+      "body": {
+        "size": 50,
+        "track_total_hits": true,
+        "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}],
+        "query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}}]}},
+        "aggs": {"over_time": {"date_histogram": {"field": "@timestamp", "fixed_interval": "{{interval}}", "min_doc_count": 1}}}
+      }
+    },
+    {
+      "name": "events_filtered",
+      "index": "{{events}}",
+      "body": {
+        "size": 10,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [
+          {"range": {"@timestamp": {"gte": "{{from}}", "lte": "{{to}}", "format": "strict_date_optional_time"}}},
+          {"term": {"{{filter_field}}": "{{filter_value}}"}}
+        ]}}
+      }
+    }
+  ]
+}

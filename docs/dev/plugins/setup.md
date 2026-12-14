@@ -19,17 +19,27 @@ classDiagram
     class IndexStateManagement
     class WazuhIndex
     <<abstract>> WazuhIndex
+    class AliasedIndex
+    <<abstract>> AliasedIndex
     class StateIndex
     class StreamIndex
     class ContentIndex
+    class SetupConfig
+    class SchemaDriftDetector
+    class SchemaUpgrader
 
     %% Relations
+    Index --> SetupConfig : template overrides
+    IndexStateManagement --> SetupConfig : replaced policies
+    SchemaDriftDetector ..> Index : reads
+    SchemaUpgrader ..> Index : upgrades
     IndexInitializer <|-- Index : implements
     Index <|-- IndexStateManagement
     Index <|-- WazuhIndex
-    WazuhIndex <|-- StateIndex
+    WazuhIndex <|-- AliasedIndex
     WazuhIndex <|-- StreamIndex
-    WazuhIndex <|-- ContentIndex
+    AliasedIndex <|-- StateIndex
+    AliasedIndex <|-- ContentIndex
 
     %% Schemas
     class IndexInitializer {
@@ -40,9 +50,12 @@ classDiagram
         Client client
         ClusterService clusterService
         IndexUtils utils
+        SetupConfig config
         String index
         String template
         +Index(String index, String template)
+        +setConfig(SetupConfig config) void
+        templateSettings(String template, String templateName, IndexTemplate indexTemplate) Settings
         +setClient(Client client) IndexInitializer
         +setClusterService(ClusterService clusterService) IndexInitializer
         +setIndexUtils(IndexUtils utils) IndexInitializer
@@ -50,6 +63,19 @@ classDiagram
         +initialize() void
         +createIndex(String index) void
         +createTemplate(String template) void
+        +isVersioned() bool
+        +getInstalledSchemaVersion() long
+        +applyShippedMappings() void
+        +applyShippedSettings() void
+        +stampShippedVersion() void
+    }
+    class SchemaDriftDetector {
+        +SchemaDriftDetector(List~Index~ indices, SetupStatusIndex statusIndex)
+        +detect() List~IndexRecord~
+    }
+    class SchemaUpgrader {
+        +SchemaUpgrader(List~Index~ indices, SetupStatusIndex statusIndex)
+        +upgrade(List~IndexRecord~ records) List~IndexRecord~
     }
     class IndexStateManagement {
         -List~String~ policies
@@ -59,21 +85,34 @@ classDiagram
     }
     class WazuhIndex {
     }
+    class SetupConfig {
+        +load(Path directory, Collection~String~ templates, Collection~String~ policies) SetupConfig$
+        +templateOverrides(String template) Settings
+        +customPolicy(String policy) Map
+        +log(Logger log) void
+    }
     class StreamIndex {
         -String alias
         +StreamIndex(String index, String template, String alias)
         +createIndex(String index)
+        +rollover() void
     }
-    class StateIndex {
-    }
-    class ContentIndex {
+    class AliasedIndex {
         +String SUFFIX_A
-        +ContentIndex(String index, String template)
         +getPhysicalName() String
         +createIndex(String index)
-        +createTemplate(String template)
-        -deleteSquatterIndex(String alias) void
-        -ensureAlias(String alias, String physicalName) void
+        #customizeTemplate(IndexTemplate template) void
+        #onConcreteIndexAtAliasName(String alias)* void
+        #aliasExists(String alias) bool
+    }
+    class StateIndex {
+        +StateIndex(String index, String template)
+        #onConcreteIndexAtAliasName(String alias) void
+    }
+    class ContentIndex {
+        +ContentIndex(String index, String template)
+        #templateName(String templatePath) String
+        #onConcreteIndexAtAliasName(String alias) void
     }
 ```
 
@@ -87,14 +126,21 @@ The `SetupPlugin` class holds the list of indices to create. The logic for the c
 sequenceDiagram
     actor Node
     participant SetupPlugin
+    participant SetupConfig
     participant Index
     participant Client
     Node->>SetupPlugin: plugin.onNodeStarted()
     activate SetupPlugin
     Note over Node,SetupPlugin: Invoked on Node::start()
 
+    Note over SetupPlugin,Index: The setup status index is initialized first
+    SetupPlugin->>SetupConfig: load(configDirectory)
+    SetupConfig--)SetupPlugin: overrides and replaced policies
+    Note over SetupPlugin,SetupConfig: An invalid file stops here: status failed
+
     activate Index
     loop i..n indices
+        SetupPlugin->>Index: i.setConfig(config)
         SetupPlugin->>Index: i.initialize()
 
 
@@ -110,8 +156,71 @@ sequenceDiagram
     end
 
     deactivate Index
+
+    participant SchemaDriftDetector
+    SetupPlugin->>SchemaDriftDetector: detect()
+    activate SchemaDriftDetector
+    loop i..n versioned indices
+        SchemaDriftDetector->>Index: loadTemplate(), getInstalledSchemaVersion()
+        SchemaDriftDetector-)Client: get / index the record of i in .wazuh-setup-status
+        Client--)SchemaDriftDetector: response
+    end
+    SchemaDriftDetector-->>SetupPlugin: records
+    deactivate SchemaDriftDetector
+
+    participant SchemaUpgrader
+    SetupPlugin->>SchemaUpgrader: upgrade(records)
+    activate SchemaUpgrader
+    loop i..n pending records
+        alt upgrade_in_place
+            SchemaUpgrader->>Index: applyShippedMappings(), applyShippedSettings(), stampShippedVersion()
+            Note over Index,Client: addressed to the public name: the alias of a state or content index, or the data stream
+        else rebuild_required on a data stream
+            SchemaUpgrader->>StreamIndex: rollover()
+        end
+        Index-)Client: put mapping / update settings / rollover
+        Client--)Index: response
+        SchemaUpgrader-)Client: index the record of i in .wazuh-setup-status
+    end
+    SchemaUpgrader-->>SetupPlugin: records
+    deactivate SchemaUpgrader
+    alt every record is up_to_date
+        SetupPlugin-)Client: marker = ready
+    else
+        Note over SetupPlugin: marker stays running
+    end
     deactivate SetupPlugin
 ```
+
+## Schema drift detection
+
+Every template carries its `schema_version` and `compat_version` under `mappings._meta` (see the [schema versions](../../../wcs/generator/README.md#schema-versions) of the WCS generator), and every index inherits them when it is created. After the indices are initialized, `SchemaDriftDetector` reads the version the live index of each managed `Index` carries (`Index::getInstalledSchemaVersion()`, which resolves a data stream or a content alias to its write index), classifies it against the shipped template with `SchemaStatus::classify()`, and stores an `IndexRecord` per index in `.wazuh-setup-status` through `SetupStatusIndex`. The readiness marker is written as `ready` only when no record is pending.
+
+- An `Index` whose `isVersioned()` returns false is skipped. `IndexStateManagement` does, because the ISM plugin versions the mapping of `.opendistro-ism-config` itself through its own `_meta.schema_version`.
+- The `step` of a pending record survives the detection, so an upgrade interrupted by a restart resumes from the last step it recorded. The upgrade itself follows: see [Schema upgrade](#schema-upgrade).
+- `SetupStatusIndex` pushes the shipped mappings to its own index on every boot, before any record is written: its mapping is strict, and the index outlives upgrades, so a record field added by a newer version would otherwise be rejected.
+
+See [Architecture](../../ref/modules/setup/architecture.md#schema-versions) for the record layout and the statuses.
+
+## Schema upgrade
+
+`SchemaUpgrader` takes the records the detection wrote and upgrades every pending index it can without copying data, writing the records as it goes. `SetupPlugin` runs it right after the detection and computes the readiness marker from the records it returns, counting only the indices whose `gatesReadiness()` is true: `StateIndex` answers false, since the Content Manager, which waits for the marker, does not read the state indices, so a state rebuild still pending is logged and retried on the next boot without holding the marker.
+
+An `upgrade_in_place` record drives three `Index` methods, in this order, each addressed to the index's public name so OpenSearch resolves the alias of a state or content index to the concrete index behind it, whichever slot is live, and a data stream to every backing index:
+
+1. `applyShippedSettings()` sends the dynamic settings of the template in an `UpdateSettingsRequest`. The settings are the stored ones, the bundled settings with `SetupConfig.templateOverrides()` on top, as `createTemplate()` stores them. `Index.dynamicSettings()` normalizes their `index.` prefix and drops every key that `IndexScopedSettings.DEFAULT_SCOPED_SETTINGS` knows as static; a key the node does not know, such as the ISM `policy_id`, is kept and validated by OpenSearch. They go first because a mapping update can depend on them (`index.mapping.total_fields.limit`), and they are compatible by definition.
+2. `applyShippedMappings()` sends the template's mappings without their `_meta` in a `PutMappingRequest`. OpenSearch merges them, and rejects a field whose type changed with an `IllegalArgumentException` (or a `MapperException`): the upgrader records the index as `rebuild_required` and hands it to the rebuild of its family at once, in the same boot (`rebuildRequired()`: rollover for a stream, blue/green rebuild for a state index, pending for anything else). `SchemaDriftDetector` keeps that `rebuild_required` on later boots as long as the index and the shipped template are at the versions the record names (`IndexRecord.needsRebuildOf()`), since the versions alone would classify the index in place again and the same rejection would follow every boot.
+3. `stampShippedVersion()` sends only the template's `_meta`, so the index reads as up to date from then on. The steps 1 and 2 are recorded as `Index.STEP_SETTINGS_UPDATED` and `Index.STEP_MAPPINGS_UPDATED` and skipped on resume.
+
+A `rebuild_required` record on a `StreamIndex` calls `rollover()`: a `RolloverRequest` on the stream and a check that it was performed. ISM attaches the policy to the new write index as it is created, through the policy's template, as after a rollover the policy performs; `registerWithISM()` is only needed for the first backing index, created right after the policy is indexed. The record is then rewritten from the version the new write index carries.
+
+A `rebuild_required` record on an `AliasedIndex` whose `isRebuiltBySetup()` is true (`StateIndex`) drives the blue/green `rebuild()`, built from the primitives of `AliasedIndex`: `prepareSpare()`, `copyDocuments()` (reindex by external version; a `CopyPlan` carries across the passes the paths a Painless script strips, the fields made lenient with `ignore_malformed` on the spare, and the ids excluded, learned from the rejection messages), `setWriteBlock()` (the add-block API, `AddIndexBlockAction`, which waits for the writes in flight on every shard copy; removing the block is a settings update), `refresh()` of the live index so the writes acknowledged in the last refresh interval are visible to the catch-up copy, `copyDocuments()` again from the sequence number `refreshForFirstCopy()` returned right before the first copy (one past the global checkpoint, so a write the first copy cannot see on a replica is above it, read before it refreshes the live index for that copy), so the catch-up reads only what was written since (a copy resumed from a recorded step has no floor and reads everything), `purgeDeletedDocuments()` (a scroll over the ids of the spare, looked up in the live index page by page, the absent ones deleted in one bulk per page), `countDocuments()`, `restoreStrictness()`, `restoreVisibility()`, `flipAlias()` and `deleteIndexIfExists()`. When ids were excluded the previous index is kept instead: the `previous_kept` step is recorded before the flip, and `retirePrevious()`, which both the flip and a cleanup completed by a later boot (`finishRebuild()`) go through, hides it with `hidePrevious()` instead of deleting it, keeping its write block, so it keeps the documents without showing them to wildcard readers or failing wildcard writers. Two guards hold whatever the rebuild believes: `ensureClusterManager()` throws `ClusterManagerChangedException` when the node is no longer the elected cluster manager, which stops the upgrade without marking the setup failed, also from the cleanup of a flipped rebuild (`completeRebuild()` rethrows it), `SchemaDriftDetector` writes no record and `SetupPlugin.writeMarker()` skips the marker on a demoted node (the node elected next runs it from the records: `InitializationTrigger` runs the initialization on the first election of a node, and again on a later one when the marker still says `running`), and `deleteIndexIfExists()` resolves the alias again and refuses to delete the index it points at. The delete, settings and alias requests are forwarded to the current cluster manager and execute there, so a demoted node that went on would otherwise act on what the new one is rebuilding. On any other index class the record is left pending with a warning.
+
+Any other exception from a step is caught per index: it is logged, the record keeps the last step written, and the loop goes on with the next index. The next boot's detection classifies the index again from its live version, so a rollover already performed is never repeated. A record that cannot be written is the one failure that propagates, as in `SchemaDriftDetector`: the initialization ends `failed`, naming the index and how far its upgrade got.
+
+### Testing
+
+`SchemaRebuildTests` covers the rebuild: its sequence and order, the stripped field, the lenient field put back before the flip, the excluded document keeping the previous index, the count verification, the failure points, both resume points, the purge of the documents deleted during the copy, the refresh under the block, a demoted node stopping before it touches the cluster, also under the write block without unhiding the spare, the refusal to delete the index the alias points at, the catch-up floor read before the refresh, and the previous index kept hidden, also when another node completes the rebuild. `InitializationTriggerTests` covers when an election runs the initialization: always the first one, a later one only when the marker shows an unfinished initialization, and an election that arrives while one runs. `SchemaUpgraderTests` covers the sequence and its records, the mapping conflict on a content index and on a stream, the two resume points, a failed settings update, the rollover of a stream and the untouched cases, with a mocked client and a cluster state built from `IndexMetadata`, against the `templates/states/upgradable.json` test resource (50300, compatible from 50200, static and dynamic settings). `SchemaUpgradeIT` exercises on the gradle cluster the OpenSearch operations the upgrade relies on: a mapping update addressed to a data stream reaches every backing index without rolling it over, a dynamic settings update through a state alias lands on its `-a` index while a static one is rejected, a mapping update that needs more fields than the live index allows is rejected until the limit is raised (the reason the settings go first), a mapping update through a content alias reaches the physical index, and a rollover creates a write index at the shipped version that ISM manages like the previous one. The upgrade itself only runs at boot on an index created from an older template, which the gradle cluster cannot produce.
 
 ## JavaDoc
 
@@ -158,7 +267,7 @@ Edit the constructor of the `SetupPlugin` class located at: `/plugins/setup/src/
 Add the template and index entry to the `indices` map. There are three kinds of indices:
 
 - **Stream index**. Stream indices contain time-based events of any kind (alerts, statistics, logs...). These are created as Data Streams.
-- **Stateful index**. Stateful indices represent the most recent information of a subject (active vulnerabilities, installed packages, open ports, ...). These indices are different from Stream indices as they do not contain timestamps. The information is not based on time, as they always represent the most recent state.
+- **Stateful index**. Stateful indices represent the most recent information of a subject (active vulnerabilities, installed packages, open ports, ...). These indices are different from Stream indices as they do not contain timestamps. The information is not based on time, as they always represent the most recent state. They are alias-backed: see [State indices](#state-indices) below.
 - **Content index**. Content indices hold the CTI catalog content the Content Manager downloads. They are not addressed by their own name: see [Threat intel content indices](#threat-intel-content-indices) below.
 
 ```java
@@ -275,27 +384,22 @@ Keep a single condition in each transition.
 
 Edit the `IndexStateManagement` class located at: `/plugins/setup/src/main/java/com/wazuh/setup/index/IndexStateManagement.java`
 
-Register the new policy constant and add it in the constructor:
+Register the new policy constant and add it to `POLICIES`:
 ```java
 // ISM policy name constant (filename without .json extension)
 static final String MY_POLICY = "my-policy-filename";
 
 ...
 
-/**
- * Constructor
- *
- * @param index    Index name
- * @param template Index template name
- */
-public IndexStateManagement(String index, String template) {
-    super(index, template);
-    this.policies = new ArrayList<>();
-
-    // Register the ISM policy to be created
-    this.policies.add(MY_POLICY);
-}
+/** Ids of the default ISM policies, in the order they are created. */
+public static final List<String> POLICIES =
+        List.of(
+                EVENTS_POLICY,
+                ...
+                MY_POLICY);
 ```
+
+End the `description` of the policy with the sentence the other default policies end with, starting at `This is a Wazuh default policy:`. The build replaces it in the editable copy of the policy it generates for the configuration directory (see [Configuration file](#configuration-file-setupyml)), and fails if it is missing.
 
 ## Additional notes
 Always follow existing naming conventions to maintain consistency.
@@ -304,7 +408,7 @@ Use epoch timestamps (in milliseconds) for `last_updated_time` fields. Update th
 
 ISM policies and templates must be properly deployed before the indices are created.
 
-`IndexStateManagement.initialize()` runs when a node that has just started is elected cluster manager, and `indexPolicy()` writes each policy with a plain `IndexRequest` keyed by policy id, so **the seven shipped policies are overwritten on every restart**. This is intended: they are Wazuh's default policies, and the overwrite is how a release delivers a new version of them. Any edit an operator makes to one of them through the ISM API is reverted on the next boot, which is why [Retention](../../ref/modules/setup/retention.md#creating-a-custom-policy) tells operators to create a policy under their own id rather than editing a default one. Each policy's description says the same and links to that page, so keep that sentence when you change a description.
+`IndexStateManagement.initialize()` runs when a node that has just started is elected cluster manager (and again on a later election when the previous cluster manager left the initialization unfinished; each run resets the retry budget of every index, `Index.resetCreationAttempts()`), and `indexPolicy()` writes each policy with a plain `IndexRequest` keyed by policy id, so **the seven shipped policies are overwritten on every restart**. This is intended: they are Wazuh's default policies, and the overwrite is how a release delivers a new version of them. Any edit an operator makes to one of them through the ISM API is reverted on the next boot, which is why [Retention](../../ref/modules/setup/retention.md#changing-a-policy) tells operators to edit the policy file of the configuration directory and turn on its switch instead. With the switch on, `indexPolicy()` writes the content of that file under the same policy id, so the overwrite then restores the operator's version. Each policy's description says the same and links to the customization page, so keep that sentence when you change a description.
 
 A new version of a policy reaches only the backing indices created after it. The existing ones keep the copy they were attached with until someone runs `change_policy` on them (see [Retention](../../ref/modules/setup/retention.md#existing-indices-keep-the-policy-version-they-started-with)).
 
@@ -375,6 +479,49 @@ new StreamIndex("wazuh-ai-assistant-sessions", "templates/streams/ai-assistant-s
 
 ---
 
+## Configuration file (`setup.yml`)
+
+Operators change some index settings of the templates, and replace the ISM policies, through the files of the plugin configuration directory, `<path.conf>/wazuh-indexer-setup`. The reference manual describes them for an operator: see [Customization](../../ref/modules/setup/customization.md). This section describes the code.
+
+### How it works
+
+The `config` package holds three classes:
+
+- **`SetupConfig`:** reads and validates `setup.yml` and the policy files it selects. An instance is the result of one read.
+- **`SupportedSetting`:** the six index settings a key can override, each with the check of its value.
+- **`SetupConfigException`:** thrown for an invalid configuration. The message names the key or the file.
+
+- `SetupPlugin.initialize()` runs the initialization. It initializes the setup status index first, reads the configuration, hands it to every other index with `setConfig()`, and initializes them. An invalid configuration throws before any other index is touched, and the caller marks the status as `failed`.
+- The file is parsed with `Settings.Builder.loadFromStream()`, the loader OpenSearch uses for `opensearch.yml`, so flat and nested keys are both accepted and no YAML dependency is added.
+- A key is valid if its template is one the plugin registers under `templates/streams`, `templates/states` or `templates/content`, and its setting is a `SupportedSetting`. The registered templates come from the indices of `SetupPlugin`, so a new template needs nothing else. The internal templates sit outside those folders and cannot be overridden.
+- A policy file is checked before anything is stored: a `policy` object and nothing else, `policy_id` equal to the default id, a `last_updated_time` that is not in the future (nor in any `ism_template` entry), at least one `ism_template` entry, because ISM attaches the policy to the backing indices a rollover creates through it, and only the fields of `policy` in the mapping of `templates/ism-config.json`. That mapping is strict, so a field it does not list would fail the write. The list is read from the mapping, so a field added there is accepted with no other change.
+- A policy file is then parsed with `Policy.parse()` of the Index Management plugin, the parser ISM reads a stored policy with. `indexPolicy()` stores a policy with a plain `IndexRequest`, so ISM validates nothing at that point, and one stored policy that ISM cannot parse makes it attach no policy to any new index: it reads every policy with an `ism_template` in one go, and the read fails as a whole. The parser gets the `NamedXContentRegistry` of the node, as in ISM.
+- If an index cannot be initialized while the file overrides settings of its template, `SetupPlugin.initialize()` adds the file and those overrides to the error (`SetupConfig.describeOverrides()`). The cluster can refuse a value the file accepts, such as a number of shards over the shard limit, and its error names no key.
+- `Index.templateSettings()` builds the settings of a template: the bundled ones, then `SetupConfig.templateOverrides()` on top. The three `createTemplate()` implementations (`Index`, `StreamIndex`, `ContentIndex`) call it. Precedence is the order the three levels are put in: all templates, then the group, then the template.
+- `IndexStateManagement.indexPolicy()` indexes `SetupConfig.customPolicy()` when there is one, and the bundled policy otherwise, under the same id.
+
+### Generated files
+
+`gradle/setup-config.gradle` adds the task `generateSetupConfig`, which writes the configuration directory to `build/generated/setup-config/wazuh-indexer-setup`:
+
+- `setup.yml`. It has one commented key per template and setting, with the value the bundled template has, or the Wazuh default when the template does not set it, followed by the valid values of the setting. It also has a section of examples and, for each policy switch, the streams of the policy and its deletion age, read from the policy.
+- One `<policy-id>.json` per bundled policy: the policy with another description.
+- `README.md`.
+
+`bundlePlugin` puts them in the `config/` folder of the plugin zip. The plugin installer copies that folder to `<path.conf>/wazuh-indexer-setup` and keeps the files that already exist there. Nothing generated is committed.
+
+The same folder is a test resource folder. `SetupConfigFilesTests` loads the generated files with `SetupConfig` and fails if a commented default differs from its bundled template, if a registered template or a bundled policy has no key, if a key names something the plugin does not register, or if an example stops working once its keys are uncommented. The test finds the examples and the list of keys by their headings, which the task defines.
+
+### Adding a supported setting
+
+1. Add it to `SupportedSetting`, with the definition of the setting when its error message is usable, or with a list of the accepted values. The value goes to the index template as it is written in the file, so the check must not accept a spelling that the indexer reads as something else
+2. Add it to `setupConfigSettings` in `gradle/setup-config.gradle`, with its default and its valid values, and describe it in the header the task writes.
+3. Add it to the table of [Customization](../../ref/modules/setup/customization.md#supported-settings).
+
+`SetupConfigFilesTests` fails until the first two agree, and for a setting checked against a list, until the valid values written in the second are the values of that list, in the same order.
+
+---
+
 ## Translog durability of the stream templates
 
 Three stream templates set `index.translog.durability: async`. The translog of their backing indices is synced every `index.translog.sync_interval` (5 seconds, the OpenSearch default, which no template overrides) instead of before each write is acknowledged. The active responses, metrics, AI assistant sessions, stateful and content templates do not set it, so they keep the default, `request`.
@@ -385,7 +532,7 @@ Three stream templates set `index.translog.durability: async`. The translog of t
 | `wcs/stateless/events/raw` | `templates/streams/raw.json` | `wazuh-events-raw-v5` |
 | `wcs/stateless/events/findings` | `templates/streams/findings.json` | `wazuh-findings-v5-<category>` |
 
-`StreamIndex.createTemplate()` copies the settings of the base template through unchanged, so the 8 category templates of the events and of the findings carry the setting too.
+`StreamIndex.createTemplate()` copies the settings of the base template through, so the 8 category templates of the events and of the findings carry the setting too. Only a key of the [configuration file](#configuration-file-setupyml) changes it.
 
 The reference manual describes what this means for an operator: see [Write durability of the stream indices](../../ref/modules/setup/architecture.md#write-durability-of-the-stream-indices).
 
@@ -417,7 +564,7 @@ The **stream-events-policy** manages all `wazuh-events-v5-*` data streams. It co
 - **Policy Name**: `stream-events-policy`
 - **Location**: `plugins/setup/src/main/resources/policies/stream-events-policy.json`
 - **Index Pattern**: `wazuh-events-v5-*`
-- **Deletion age (floor)**: 1 day after the rollover
+- **Deletion age (floor)**: 1 hour after the rollover
 - **Rollover Conditions**: 20 GB primary shard size or 200,000,000 documents
 - **ISM template priority**: 0
 
@@ -425,7 +572,7 @@ The **stream-events-policy** manages all `wazuh-events-v5-*` data streams. It co
 
 1. **Hot State**
    - Actions: Rollover when primary shard reaches 20 GB or 200M documents
-   - Transition Condition: Transitions to `delete` once 1 day has passed since the index rolled over (`min_rollover_age`)
+   - Transition Condition: Transitions to `delete` once 1 hour has passed since the index rolled over (`min_rollover_age`)
 
 2. **Delete State**
    - Actions: Deletes the index
@@ -603,6 +750,22 @@ The name stays outside `wazuh-*` on purpose: the `dashboard_server` role reads `
 
 ---
 
+## State indices
+
+### Why the alias
+
+A state index is never addressed by its own name either. `StateIndex` extends `AliasedIndex`, the class that holds the alias topology shared with the content indices: the concrete index is `<name>-a`, a write alias `<name>` points at it, and `customizeTemplate()` rewrites the template's `index_patterns` to `<name>*` so the template covers both slots and the alias name. A breaking schema change can then be applied by rebuilding the data into the spare `<name>-b` slot and swapping the alias in one atomic action, instead of deleting the only copy of the data and reindexing it while writes are blocked. `AliasedIndex.createIndex()` does nothing once the alias exists, whichever slot it points at.
+
+The state templates are stored under the default name derived from their path (`states-sca`, `states-inventory-packages`, ...); only the content indices override `templateName()` to `<name>-template`.
+
+### A concrete index at the alias name
+
+The two classes differ in what they do with a concrete index found at the alias name, through `onConcreteIndexAtAliasName()`. `ContentIndex` deletes it, because it can only be a squatter auto-created by an early write of the Content Manager itself and its content is downloaded again. `StateIndex` does not expect one: the alias is created before any writer can reach the name, and the user the Wazuh server writes with has no permission to create indices, so a state write that arrives before the alias exists is rejected rather than auto-creating anything. It counts the documents of the index. An empty one is deleted and `<name>-a` is created with the alias as on a fresh cluster. One that holds documents is the state of every agent, which nothing re-sends, so it is kept and an `AliasedIndex.ConcreteIndexAtAliasName` exception names it; `AliasedIndex.createIndex()` does not retry that one, unlike any other failure, and `SetupPlugin` sets the marker to `failed`. The operator deletes the index, or reindexes it into `<name>-a` by hand, and restarts.
+
+### Testing
+
+`StateIndexTests` covers the fresh creation, the alias on the alternate slot, the template name and patterns, the deletion of an empty concrete index and the refusal of a populated one, with mocked clients. `StateIndicesIT` checks the topology on the gradle cluster: the `-a` indices, the aliases with `is_write_index`, the template patterns, and a write through the alias landing in the concrete index.
+
 ## Threat intel content indices
 
 ### Overview
@@ -633,13 +796,13 @@ The module is `wcs/content/vulnerabilities`. `ignore_malformed` and `dynamic` ar
 
 ### Why the alias
 
-A content index is never addressed by its own name. `ContentIndex` creates the concrete index as
-`<name>-a` and points a write alias named `<name>` at it. The Content Manager needs that
+A content index is never addressed by its own name. `ContentIndex` extends `AliasedIndex`, which
+creates the concrete index as `<name>-a` and points a write alias named `<name>` at it. The Content Manager needs that
 indirection: when the content source changes (a plan upgrade or downgrade), it rebuilds the whole
 catalog into a hidden `<name>-b` shadow index and swaps the alias in a single atomic action, so
 readers never see a partially populated index. The two slots alternate on each swap.
 
-`ContentIndex.createTemplate()` therefore rewrites the template's `index_patterns` to `<name>*`,
+`AliasedIndex.customizeTemplate()` therefore rewrites the template's `index_patterns` to `<name>*`,
 whatever the shipped JSON declares. That covers the live slot, the shadow slot and — as a last line
 of defence — the alias name itself.
 
@@ -681,8 +844,8 @@ means something created the index before the template existed.
 If a write reaches the alias name before anything creates the alias, OpenSearch auto-creates a
 concrete index called `<name>` with dynamic mappings. Every keyword the schema declares becomes a
 `text` field, which has no doc_values and so cannot be aggregated or sorted on, and the index
-occupies the name the alias needs. `ContentIndex.createIndex()` deletes such an index before
-creating `<name>-a`. The Content Manager then finds the index empty with a non-zero local offset and
+occupies the name the alias needs. `ContentIndex.onConcreteIndexAtAliasName()` deletes such an
+index before `<name>-a` is created. The Content Manager then finds the index empty with a non-zero local offset and
 resets the offset, so the content is downloaded again on the same synchronization pass.
 
 ### Where the mappings live

@@ -484,7 +484,7 @@ public class PluginSettingsTests extends OpenSearchTestCase {
         // cti.console.client.ApiClient TIMEOUT. The Console endpoints resolve against
         // CTI_API_URL since #1589, and that setting carries the /api/v1 prefix — the bare paths
         // in ApiClient are appended to it.
-        Assert.assertEquals("https://api.pre.cloud.wazuh.com/api/v1", s.getCtiBaseUrl());
+        Assert.assertEquals("https://api.cloud.wazuh.com/api/v1", s.getCtiBaseUrl());
         Assert.assertEquals(5, s.getCtiConsoleTimeout());
         // EngineContentLoader RELOAD_TIMEOUT / NOT_READY_GRACE, EngineSocketClient socket path
         Assert.assertEquals(10, s.getEngineReloadTimeoutMinutes());

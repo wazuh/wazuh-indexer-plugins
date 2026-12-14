@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+import signal
 import sys
 import time
 
@@ -45,6 +46,16 @@ RATE_FIELDS = {
     # attributed to the measurement window (excludes cold-start/provisioning).
     "write_rejected",
     "search_rejected",
+    # Search side: completed tasks of the search and index_searcher pools, rejections of the
+    # index_searcher pool (where concurrent segment search runs its slices) and the shard queries
+    # that ran concurrently (search.concurrent_segment_search).
+    "search_completed",
+    "index_searcher_rejected",
+    "index_searcher_completed",
+    "concurrent_query_total",
+    "concurrent_query_time_ms",
+    # CPU time of the indexer JVM; its rate / 1000 is the number of cores the indexer used.
+    "process_cpu_total_ms",
 }
 
 # Per-process groups for the AIO host. A process belongs to a group if any of its
@@ -287,8 +298,15 @@ def extract(nodes_stats, cluster_stats):
         "heap_used_bytes": 0, "heap_max_bytes": 0,
         "write_queue": 0, "write_rejected": 0,
         "search_queue": 0, "search_rejected": 0,
-        "cpu_percent": 0, "indexing_pressure_bytes": 0,
+        "search_active": 0, "search_completed": 0,
+        "index_searcher_threads": 0, "index_searcher_active": 0, "index_searcher_queue": 0,
+        "index_searcher_rejected": 0, "index_searcher_completed": 0,
+        "query_current": 0, "concurrent_query_total": 0, "concurrent_query_time_ms": 0,
+        "concurrent_query_current": 0,
+        "cpu_percent": 0, "process_cpu_percent": 0, "process_cpu_total_ms": 0, "os_load1": 0,
+        "indexing_pressure_bytes": 0,
     }
+    slice_counts = []
     node_count = 0
     for node in nodes_stats.get("nodes", {}).values():
         node_count += 1
@@ -297,6 +315,13 @@ def extract(nodes_stats, cluster_stats):
         acc["index_time_ms"] += idx.get("indexing", {}).get("index_time_in_millis", 0)
         acc["query_total"] += idx.get("search", {}).get("query_total", 0)
         acc["query_time_ms"] += idx.get("search", {}).get("query_time_in_millis", 0)
+        search = idx.get("search", {})
+        acc["query_current"] += search.get("query_current", 0)
+        acc["concurrent_query_total"] += search.get("concurrent_query_total", 0)
+        acc["concurrent_query_time_ms"] += search.get("concurrent_query_time_in_millis", 0)
+        acc["concurrent_query_current"] += search.get("concurrent_query_current", 0)
+        if "concurrent_avg_slice_count" in search:
+            slice_counts.append(search["concurrent_avg_slice_count"])
         acc["merge_total"] += idx.get("merges", {}).get("total", 0)
         acc["merge_time_ms"] += idx.get("merges", {}).get("total_time_in_millis", 0)
         acc["refresh_total"] += idx.get("refresh", {}).get("total", 0)
@@ -317,8 +342,22 @@ def extract(nodes_stats, cluster_stats):
         acc["write_rejected"] += pools.get("write", {}).get("rejected", 0)
         acc["search_queue"] += pools.get("search", {}).get("queue", 0)
         acc["search_rejected"] += pools.get("search", {}).get("rejected", 0)
+        acc["search_active"] += pools.get("search", {}).get("active", 0)
+        acc["search_completed"] += pools.get("search", {}).get("completed", 0)
+        searcher = pools.get("index_searcher", {})
+        acc["index_searcher_threads"] += searcher.get("threads", 0)
+        acc["index_searcher_active"] += searcher.get("active", 0)
+        acc["index_searcher_queue"] += searcher.get("queue", 0)
+        acc["index_searcher_rejected"] += searcher.get("rejected", 0)
+        acc["index_searcher_completed"] += searcher.get("completed", 0)
 
         acc["cpu_percent"] += node.get("os", {}).get("cpu", {}).get("percent", 0)
+        # CPU of the indexer JVM itself, as a share of the whole node (0-100). Both percents are
+        # "recent" readings that every _nodes/stats caller resets, so they are noisy at short
+        # intervals; process_cpu_total_ms (cumulative) gives the exact usage between samples.
+        acc["process_cpu_percent"] += node.get("process", {}).get("cpu", {}).get("percent", 0)
+        acc["process_cpu_total_ms"] += node.get("process", {}).get("cpu", {}).get("total_in_millis", 0)
+        acc["os_load1"] += node.get("os", {}).get("cpu", {}).get("load_average", {}).get("1m", 0)
         acc["indexing_pressure_bytes"] += (
             node.get("indexing_pressure", {})
             .get("memory", {})
@@ -328,6 +367,8 @@ def extract(nodes_stats, cluster_stats):
 
     out.update(acc)
     out["node_count"] = node_count
+    # Average slices per concurrent shard query since node start (a gauge, averaged over nodes).
+    out["concurrent_avg_slice_count"] = round(sum(slice_counts) / len(slice_counts), 3) if slice_counts else 0
     out["heap_used_percent"] = round(
         100 * acc["heap_used_bytes"] / acc["heap_max_bytes"], 2
     ) if acc["heap_max_bytes"] else 0
@@ -358,6 +399,7 @@ def derive_rates(curr, prev, elapsed_s):
     for op, count_key, time_key in (
         ("index", "index_total", "index_time_ms"),
         ("query", "query_total", "query_time_ms"),
+        ("concurrent_query", "concurrent_query_total", "concurrent_query_time_ms"),
     ):
         latency = 0
         if prev is not None:
@@ -412,6 +454,10 @@ def main():
     else:
         host = None
     samples = max(1, args.duration // args.interval)
+    # SIGTERM ends the sampling after the current sample (a caller that does not know the run length
+    # in advance starts it with a long --duration and stops it when its window ends).
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     log.info("Sampling %s every %ss for %ss (%s samples) → %s",
              args.endpoint, args.interval, args.duration, samples, args.out)
 
@@ -421,9 +467,11 @@ def main():
     writer = None
     with open(csv_path, "w", newline="") as csv_fd, open(ndjson_path, "w") as nd_fd:
         for i in range(samples):
+            if stop:
+                break
             loop_start = time.monotonic()
             try:
-                nodes = get_json(session, f"{args.endpoint}/_nodes/stats/indices,jvm,thread_pool,os,indexing_pressure")
+                nodes = get_json(session, f"{args.endpoint}/_nodes/stats/indices,jvm,thread_pool,os,process,indexing_pressure")
                 cluster = get_json(session, f"{args.endpoint}/_cluster/stats")
                 curr = extract(nodes, cluster)
                 if host:
@@ -449,8 +497,9 @@ def main():
                 log.error("sample %d failed: %s", i + 1, exc)
 
             sleep_for = args.interval - (time.monotonic() - loop_start)
-            if i < samples - 1 and sleep_for > 0:
-                time.sleep(sleep_for)
+            while i < samples - 1 and sleep_for > 0 and not stop:
+                time.sleep(min(sleep_for, 1.0))
+                sleep_for = args.interval - (time.monotonic() - loop_start)
 
     log.info("Done. Wrote %s and %s", csv_path, ndjson_path)
 

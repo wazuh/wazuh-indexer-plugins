@@ -23,6 +23,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.action.ActionListener;
@@ -124,12 +125,32 @@ public final class TransportActionHelper {
         if (changedSpaces == null || !changedSpaces.contains(Space.STANDARD.toString())) {
             return;
         }
-        client.execute(
-                ReloadEngineContentAction.INSTANCE,
-                new ReloadEngineContentRequest(),
-                ActionListener.wrap(
-                        r -> log.debug(Constants.D_LOG_ENGINE_RELOAD_BROADCAST_SENT),
-                        e -> log.warn(Constants.W_LOG_ENGINE_RELOAD_BROADCAST_FAILED, e.getMessage())));
+        TransportActionHelper.broadcastEngineReload(client);
+    }
+
+    /**
+     * Broadcasts an Engine content reload to every node, as the plugin.
+     *
+     * <p>The reload follows a content change the caller was allowed to make. It carries nothing from
+     * the request: each node loads the spaces whose hash changed. It is sent with the plugin's thread
+     * context, so that no role needs the internal reload action, and the caller's context is back on
+     * this thread once the request is sent.
+     *
+     * <p>Fire-and-forget: failures are only logged. The change that triggered the reload has already
+     * been persisted, so it must not be reported as failed.
+     *
+     * @param client used to send the broadcast.
+     */
+    public static void broadcastEngineReload(Client client) {
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            client.execute(
+                    ReloadEngineContentAction.INSTANCE,
+                    new ReloadEngineContentRequest(),
+                    ActionListener.wrap(
+                            r -> log.debug(Constants.D_LOG_ENGINE_RELOAD_BROADCAST_SENT),
+                            e -> log.warn(Constants.W_LOG_ENGINE_RELOAD_BROADCAST_FAILED, e.getMessage())));
+        }
     }
 
     /** Walks the exception cause chain looking for an OpenSearchSecurityException. */
@@ -273,5 +294,23 @@ public final class TransportActionHelper {
                     engineResponse.getStatus());
         }
         return engineResponse;
+    }
+
+    /**
+     * Runs {@code action} with the plugin's thread context, and restores the caller's context on this
+     * thread once it returns.
+     *
+     * <p>For undoing a change the caller has just made in Security Analytics when the content write
+     * that follows it is refused. The undo needs permissions the caller may not hold, such as a rule
+     * delete after a rule create, and it only puts back what was there before the request.
+     *
+     * @param client the client whose thread context is switched.
+     * @param action the work to run as the plugin.
+     */
+    public static void runAsPlugin(Client client, Runnable action) {
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            action.run();
+        }
     }
 }

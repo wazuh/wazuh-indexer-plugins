@@ -351,7 +351,65 @@ public abstract class AbstractTransportUpdateActionSpaces
                                                                             listener, new RestResponse(id, RestStatus.OK.getStatus())));
                                                 },
                                                 e -> respondWithError(listener, id, e))),
-                        e -> respondWithError(listener, id, e)));
+                        e -> {
+                            this.restoreExternalServicesAsPlugin(id, Space.fromValue(spaceName));
+                            respondWithError(listener, id, e);
+                        }));
+    }
+
+    /**
+     * Sends back to the external services the version of a resource the content still holds, after
+     * its content write failed: {@link #syncExternalServices} had already sent the new one. The
+     * stored document is read, and {@link #restoreExternalServices} called, with the plugin's thread
+     * context (see {@link TransportActionHelper#runAsPlugin}).
+     */
+    private void restoreExternalServicesAsPlugin(String id, Space space) {
+        TransportActionHelper.runAsPlugin(
+                this.client,
+                () ->
+                        this.client.get(
+                                new GetRequest(this.getIndexName(), id),
+                                ActionListener.wrap(
+                                        response -> {
+                                            Object document =
+                                                    response.isExists()
+                                                            ? response.getSourceAsMap().get(Constants.KEY_DOCUMENT)
+                                                            : null;
+                                            if (document != null) {
+                                                this.restoreExternalServices(id, MAPPER.valueToTree(document), space);
+                                            }
+                                        },
+                                        e ->
+                                                log.warn(
+                                                        Constants.W_LOG_SAP_UNDO_FAILED,
+                                                        this.getResourceType(),
+                                                        id,
+                                                        e.getMessage()))));
+    }
+
+    /**
+     * Sends {@code storedResource}, the version the content still holds, back to the external
+     * services after a failed content write. Runs with the plugin's thread context. Does nothing by
+     * default.
+     *
+     * @param id the id of the resource.
+     * @param storedResource the {@code document} of the stored resource.
+     * @param space the space the resource lives in.
+     */
+    protected void restoreExternalServices(String id, JsonNode storedResource, Space space) {}
+
+    /**
+     * Listener for the request {@link #restoreExternalServices} sends: a failure is logged, since the
+     * answer to the caller is already decided.
+     *
+     * @param <T> the response type.
+     * @param id the id of the resource being restored.
+     * @return the listener.
+     */
+    protected <T> ActionListener<T> undoListener(String id) {
+        return ActionListener.wrap(
+                response -> {},
+                e -> log.warn(Constants.W_LOG_SAP_UNDO_FAILED, this.getResourceType(), id, e.getMessage()));
     }
 
     private void respond(ActionListener<ContentResponse> listener, RestResponse result) {

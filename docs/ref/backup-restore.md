@@ -66,7 +66,7 @@ To create a backup of the Wazuh indexer, follow these steps. Repeat them on ever
 1. Back up the existing Wazuh indexer security configuration files.
 
     ```bash
-    /usr/share/wazuh-indexer/bin/indexer-security-init.sh --options "-backup /etc/wazuh-indexer/opensearch-security -icl -nhnv"
+    /usr/share/wazuh-indexer/bin/indexer-security-init.sh --options "-backup /etc/wazuh-indexer/wazuh-indexer-security -icl -nhnv"
     ```
 
 2. Create the destination folder to store the files. For version control, add the date and time of the backup to the name of the folder.
@@ -95,7 +95,7 @@ rsync -aREz \
 /etc/wazuh-indexer/log4j2.properties \
 /etc/wazuh-indexer/opensearch.yml \
 /etc/wazuh-indexer/opensearch.keystore \
-/etc/wazuh-indexer/opensearch-security/ \
+/etc/wazuh-indexer/wazuh-indexer-security/ \
 /etc/wazuh-indexer/wazuh-indexer-reports-scheduler/ \
 /etc/wazuh-indexer/wazuh-indexer-notifications/ \
 /etc/wazuh-indexer/wazuh-indexer-notifications-core/ \
@@ -183,7 +183,7 @@ Perform the following steps to restore the Wazuh indexer files on the new server
     systemctl start wazuh-indexer
     ```
 
-4. Load the restored security configuration into the cluster. Until you do, the restored files under `/etc/wazuh-indexer/opensearch-security/` are not used: the cluster keeps the users, roles and role mappings it already had.
+4. Load the restored security configuration into the cluster. Until you do, the restored files under `/etc/wazuh-indexer/wazuh-indexer-security/` are not used: the cluster keeps the users, roles and role mappings it already had.
 
     ```bash
     /usr/share/wazuh-indexer/bin/indexer-security-init.sh

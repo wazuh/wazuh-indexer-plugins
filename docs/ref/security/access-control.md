@@ -8,7 +8,7 @@ Wazuh Indexer uses the OpenSearch Security plugin to manage access control and s
 
 Wazuh defines internal users and roles for the different Wazuh components to handle index management.
 
-These default users and roles definitions are stored in the `internal_users.yml`, `roles.yml`, and `roles_mapping.yml` files on the `/etc/wazuh-indexer/opensearch-security/` directory. Content Manager permission names are resolved through action groups defined in `action_groups.yml`.
+These default users and roles definitions are stored in the `internal_users.yml`, `roles.yml`, and `roles_mapping.yml` files on the `/etc/wazuh-indexer/wazuh-indexer-security/` directory. Content Manager permission names are resolved through action groups defined in `action_groups.yml`.
 > Find more info about the configurations files in the [Configuration files](./index.md#configuration-files) section.
 
 ### Users

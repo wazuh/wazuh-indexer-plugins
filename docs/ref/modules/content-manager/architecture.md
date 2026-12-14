@@ -193,7 +193,7 @@ The policy hash is an aggregate SHA-256 computed from the individual hashes of t
 - Changes to the enrichment types list
 - Reordering of the filters list
 
-The engine load is best-effort: if the Engine is unreachable or refuses the policy, the error is logged but the operation (sync or REST update) still succeeds. The node retries the load on its own, after 5 seconds and then with a delay that doubles up to 5 minutes, until the Engine accepts it.
+The engine load is best-effort: if the Engine is unreachable or refuses the policy, the error is logged but the operation (sync or REST update) still succeeds. The node retries the load on its own, after 5 seconds and then with a delay that doubles up to 5 minutes, until the Engine accepts it. Until then, the ruleset consumer document in `.wazuh-cti-consumers` lists `engine_load` in `pending_sync_phases`, with the reason in `engine_load_error` (see [Index structure](#index-structure)).
 
 Each node loads a space into its Engine one load at a time. A change to the standard space, whether by CTI sync or a REST update, is broadcast to every node, and each node reloads the spaces whose hash changed. A change that arrives while a reload is running makes that reload check the spaces once more when it ends, so it is never left out. All the policies a node sends to its Engine, including the validations of a promotion, are sent one after the other, because the Engine fails two loads of the same space that overlap.
 
@@ -205,6 +205,9 @@ GET /promote?space=draft
   → Returns changes preview (adds, updates, deletes per content type)
 
 POST /promote
+  → Check every change against the spaces, before anything is written:
+      → 400 naming every id missing from the space it must be in
+      → 409 for an add of an id the target space already holds
   → Capture pre-promotion snapshots of target-space resources
   → Engine validates configuration (both draft → test and test → custom, when
     the changeset includes decoders, kvdbs, or filters, and also when it does
@@ -234,11 +237,11 @@ Before any writes, the system captures:
 
 Each successful index mutation is recorded as a rollback step. On failure, steps are replayed in strict reverse (LIFO) order:
 
-| Forward operation | Old version | Rollback action |
-|---|---|---|
-| Add (apply) | none | Delete the newly created document |
-| Update (apply) | exists | Restore the previous version |
-| Delete | snapshot | Re-index the snapshotted document |
+| Forward operation | Old version | Rollback action                   |
+| ----------------- | ----------- | --------------------------------- |
+| Add (apply)       | none        | Delete the newly created document |
+| Update (apply)    | exists      | Restore the previous version      |
+| Delete            | snapshot    | Re-index the snapshotted document |
 
 Individual rollback step failures are logged and skipped so remaining steps can proceed.
 
@@ -285,12 +288,12 @@ The change is all or nothing: if one changing consumer cannot be prepared, for e
 
 From the moment the shadow download starts, every changing consumer reports `running` in `.wazuh-cti-consumers`, already under its new data source (`name`, `context`, `resource` and `is_public`). All of them change in the same write, so they are never shown on different plans. Their offsets show how much of the new content is live: `local_offset` is `0` until the switch and the snapshot offset after it, and `remote_offset` is the latest offset of the new data source. After the switch, each consumer applies the changes published after its snapshot, runs its post-sync work and reports `ready` with `local_offset` equal to `remote_offset`.
 
-| Moment | Each changing consumer |
-|---|---|
+| Moment            | Each changing consumer                 |
+| ----------------- | -------------------------------------- |
 | Before the change | previous data source · `ready` · `L/L` |
-| Shadow download | new data source · `running` · `0/H` |
-| After the switch | new data source · `running` · `S/H` |
-| Done | new data source · `ready` · `H/H` |
+| Shadow download   | new data source · `running` · `0/H`    |
+| After the switch  | new data source · `running` · `S/H`    |
+| Done              | new data source · `ready` · `H/H`      |
 
 `L` is the previous local offset, `H` the latest offset of the new data source and `S` its snapshot offset. Components that wait for `ready` before reading the content, such as the Engine and the vulnerability detector, keep the content they already loaded while a consumer is `running`; the live content does not change until the switch.
 
@@ -308,9 +311,9 @@ The staging indices of every changing consumer exist next to the live ones until
 
 Each content index (e.g., `wazuh-threatintel-rules`) is backed by an **alias**. The public alias name is the stable identifier used by all queries, dashboards, and REST APIs. The actual data lives in a physical index suffixed with `-a` or `-b`:
 
-| Public alias (stable name) | Physical index (actual storage) |
-|---|---|
-| `wazuh-threatintel-rules` | `wazuh-threatintel-rules-a` or `wazuh-threatintel-rules-b` |
+| Public alias (stable name) | Physical index (actual storage)                            |
+| -------------------------- | ---------------------------------------------------------- |
+| `wazuh-threatintel-rules`  | `wazuh-threatintel-rules-a` or `wazuh-threatintel-rules-b` |
 
 Only one physical index is live at a time. The other is reserved as the staging slot for the next plan-change swap. Administrators and users should always address indices by their alias name — the physical suffix is an internal implementation detail.
 
@@ -352,17 +355,18 @@ The `.wazuh-cti-consumers` index stores one document per consumer type, and one 
 {
   "_index": ".wazuh-cti-consumers",
   "_id": "cti:catalog:consumer:ruleset",
+  "_score": 1,
   "_source": {
     "name": "public-ruleset-5",
-    "context": "beta-2-ruleset-5",
+    "context": "t1-ruleset-5",
     "type": "cti:catalog:consumer:ruleset",
-    "resource": "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/beta-2-ruleset-5/consumers/public-ruleset-5",
+    "resource": "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5",
     "is_public": true,
     "status": "ready",
-    "local_offset": 3932,
-    "remote_offset": 3932,
+    "local_offset": 2238,
+    "remote_offset": 2238,
     "pending_sync_phases": [],
-    "updated_at": "2026-10-21T12:26:16.581Z"
+    "updated_at": "2026-11-30T14:36:24.380Z"
   }
 }
 ```
@@ -372,7 +376,7 @@ The `.wazuh-cti-consumers` index stores one document per consumer type, and one 
   "_index": ".wazuh-cti-consumers",
   "_id": "cti:catalog:global",
   "_source": {
-    "last_checked_at": "2026-10-21T15:30:02.114Z"
+    "last_checked_at": "2026-11-30T14:40:30.748Z"
   }
 }
 ```
@@ -398,11 +402,11 @@ list it with `GET _cat/indices/.wazuh-content-manager-resource-locks?expand_wild
 
 The `status` field reflects the consumer's synchronization lifecycle:
 
-| Value | Meaning |
-| --------- | ----------------------------------------------------------------------- |
-| `ready` | Sync is complete; content indices are up-to-date and safe to read. |
+| Value     | Meaning                                                                |
+| --------- | ---------------------------------------------------------------------- |
+| `ready`   | Sync is complete; content indices are up-to-date and safe to read.     |
 | `running` | Sync is in progress; content may be partially written or inconsistent. |
-| `failed` | The previous sync cycle was interrupted by an unexpected exception. |
+| `failed`  | The previous sync cycle was interrupted by an unexpected exception.    |
 
 The status is set to `running` at the start of a sync cycle, before any content is applied, and transitions to `ready` after all post-sync work finishes — including hash recalculation, Ruleset Management synchronization, and Engine IoC notification — or to `failed` if an unexpected exception interrupts the cycle. The job scheduler logs the failure and retries on the next scheduled run regardless of the consumer's status.
 
@@ -411,6 +415,34 @@ The offsets tell how far the content is synced. `local_offset` is the offset of 
 For the ruleset consumer, `pending_sync_phases` lists which of `integrations`, `rules`, and `detectors` still have to be synced to Ruleset Management. A sync records all of them before it changes the content, by a snapshot, incremental changes or a swap, and removes the ones that succeeded when it ends. A phase that fails stays listed, and a sync cut by a restart or an exception keeps all of them; they are retried on the next scheduled sync, even without new CTI content. A sync that resumes them after a cut also re-applies the user's overrides and reloads the `standard` space into the engines, which the cut sync may not have reached. A sync with nothing pending also checks that each integration with enabled rules has its detector, and syncs all three phases again when any is missing.
 
 For the IoC consumer, `pending_sync_phases` holds `ioc_load`, the storing of the IoC type hashes and the export of the IoCs to the engine. It is recorded before the content changes and removed once both finish, so a sync cut before them, by a restart or a failure, has the next sync run them even without new CTI content. The engine's answer does not keep it listed: the node running the sync may have no engine.
+
+For the ruleset consumer, `pending_sync_phases` also lists `engine_load` while some node failed to load the `standard` space into its engine and has not loaded it since. It is not a sync phase: each node records the answer of its own engine, and the sync keeps the entry as it is. `engine_load_error` then tells why:
+
+```json
+"pending_sync_phases": ["engine_load"],
+"engine_load_error": {
+  "failed_at": "2026-11-24T07:57:05.132Z",
+  "reason": "refused",
+  "message": "Failed to create the testing environment: Error building decoder decoder/syslog/0 from integration 'wazuh-core': In stage 'normalize' builder for block 'map' failed with error: Operation builder 'kvdb_get' not found",
+  "node": "node-1",
+  "nodes": {
+    "Gf3oK2V-TICClAf1Mqpfgg": {
+      "failed_at": "2026-11-24T07:57:05.132Z",
+      "reason": "refused",
+      "message": "Failed to create the testing environment: Error building decoder decoder/syslog/0 from integration 'wazuh-core': In stage 'normalize' builder for block 'map' failed with error: Operation builder 'kvdb_get' not found",
+      "node": "node-1"
+    }
+  }
+}
+```
+
+- `reason`: `refused` when the engine read the policy and rejected it (a 4xx answer), `unreachable` when it could not be reached or failed (a 5xx answer, or a missing or unusable socket).
+- `message`: the engine's error, cut to 1024 characters.
+- `node`: the name of the node that failed. With several failing nodes, the top-level fields show the most recent failure.
+- `failed_at`: when that node started failing this way. Retries that fail the same way leave it as it is.
+- `nodes`: the failure of each failing node, by node ID. It is stored but not indexed.
+
+A node's failure is removed when its engine accepts the space, including a space whose content went back to the version the engine already holds, which the node sends again. It is also removed when the node leaves the cluster: the elected cluster manager drops the failures of departed nodes, and a node that rejoins and fails again is listed again. The document is written only when a node starts failing, fails in another way or loads the space again. The load itself is retried by the node, as described in [Standard policy Engine loading](#standard-policy-engine-loading), not by the next sync.
 
 Two timestamps, in UTC with millisecond precision, tell when the content last changed and when Wazuh CTI was last asked for changes:
 

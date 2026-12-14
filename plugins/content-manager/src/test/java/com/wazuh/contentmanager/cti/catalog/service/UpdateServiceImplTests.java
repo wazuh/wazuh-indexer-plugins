@@ -17,19 +17,27 @@
 package com.wazuh.contentmanager.cti.catalog.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.hc.client5.http.async.methods.SimpleHttpResponse;
 import org.apache.hc.core5.http.ContentType;
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexResponse;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.junit.annotations.TestLogging;
+import org.opensearch.transport.SendRequestTransportException;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -40,6 +48,10 @@ import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
+import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.NodeShutdownTests;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -70,13 +82,14 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
     @Mock private ContentIndex ruleIndex;
     @Mock private ContentIndex decoderIndex;
     @Mock private ContentIndex cveIndex;
+    @Mock private ContentIndex integrationIndex;
     @Mock private GetResponse getResponse;
 
     private static final String CONTEXT = "rules_dev";
     private static final String CONSUMER = "test_consumer";
     private static final String CONSUMER_TYPE = "cti:catalog:consumer:ruleset";
     private static final String CONSUMER_URI =
-            "https://api.pre.cloud.wazuh.com/api/v1/catalog/contexts/rules_dev/consumers/test_consumer";
+            "https://api.cloud.wazuh.com/api/v1/catalog/contexts/rules_dev/consumers/test_consumer";
 
     @Before
     @Override
@@ -85,11 +98,13 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
         this.closeable = MockitoAnnotations.openMocks(this);
 
         PluginSettings.getInstance(Settings.EMPTY);
+        NodeShutdown.watch(NodeShutdownTests.idleComponent());
 
         Map<String, ContentIndex> indices = new HashMap<>();
         indices.put("rule", this.ruleIndex);
         indices.put("decoder", this.decoderIndex);
         indices.put("cves", this.cveIndex);
+        indices.put(Constants.KEY_INTEGRATION, this.integrationIndex);
 
         this.updateService =
                 new UpdateServiceImpl(
@@ -131,6 +146,8 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
         if (this.closeable != null) {
             this.closeable.close();
         }
+        // Reset the JVM-wide NodeShutdown.stopping flag so it does not leak to the next test.
+        NodeShutdown.watch(NodeShutdownTests.idleComponent());
         super.tearDown();
     }
 
@@ -649,4 +666,321 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
         Assert.assertEquals("TID", payloadCaptor.getValue().get("type").asText());
         Assert.assertEquals(70L, payloadCaptor.getValue().get("offset").asLong());
     }
+
+    // --- Integration deletions that still list resources (#1818, piece A) ------------------
+
+    /** The DELETE offset of an integration, as CTI sends it: resource id only, no payload. */
+    private static final String DELETE_INTEGRATION_CHANGES =
+            """
+            {
+              "data": [
+                {
+                  "offset": 70,
+                  "resource": "integration-1",
+                  "type": "DELETE"
+                }
+              ]
+            }""";
+
+    /**
+     * Serves {@code changesJson} as the CTI response and wires a consumer document, so a test only
+     * has to say what the offsets are.
+     */
+    private void mockChanges(String changesJson) throws Exception {
+        when(this.apiClient.getChanges(anyString(), anyLong(), anyLong()))
+                .thenReturn(
+                        SimpleHttpResponse.create(
+                                200, changesJson.getBytes(StandardCharsets.UTF_8), ContentType.APPLICATION_JSON));
+        when(this.consumersIndex.getConsumer(CONSUMER_TYPE)).thenReturn(this.getResponse);
+        when(this.getResponse.isExists()).thenReturn(true);
+        when(this.getResponse.getSourceAsString()).thenReturn("{}");
+    }
+
+    /** Stubs the integrations index so {@code integration-1} exists with the given document body. */
+    private void mockIntegrationDocument(String documentJson) throws Exception {
+        when(this.integrationIndex.getIndexName()).thenReturn(Constants.INDEX_INTEGRATIONS);
+        when(this.integrationIndex.exists("integration-1")).thenReturn(true);
+        when(this.integrationIndex.getDocument("integration-1"))
+                .thenReturn(new ObjectMapper().readTree("{\"document\":" + documentJson + "}"));
+    }
+
+    /**
+     * An integration whose rules CTI has not unlinked must not be deleted: applying the change would
+     * orphan those rules in Security Analytics with nothing left to say who owned them. The offset is
+     * rejected and the sync stops there, so the next pass retries from the same place.
+     */
+    public void testUpdate_DeleteIntegrationStillListingRules_isRejected() throws Exception {
+        mockChanges(DELETE_INTEGRATION_CHANGES);
+        mockIntegrationDocument(
+                "{\"id\":\"integration-1\",\"rules\":[\"rule-a\",\"rule-b\"],"
+                        + "\"decoders\":[],\"kvdbs\":[]}");
+
+        RuntimeException thrown =
+                Assert.assertThrows(RuntimeException.class, () -> this.updateService.update(69, 70));
+
+        String message = rootCauseMessage(thrown);
+        Assert.assertTrue(
+                "the failure must name the integration and the resources it still lists, got: " + message,
+                message.contains("integration-1") && message.contains("rules"));
+        verify(this.integrationIndex, never()).delete(anyString());
+    }
+
+    /** Decoders are guarded too, with the same rule as the REST API. */
+    public void testUpdate_DeleteIntegrationStillListingDecoders_isRejected() throws Exception {
+        mockChanges(DELETE_INTEGRATION_CHANGES);
+        mockIntegrationDocument(
+                "{\"id\":\"integration-1\",\"rules\":[],\"decoders\":[\"decoder-a\"],\"kvdbs\":[]}");
+
+        RuntimeException thrown =
+                Assert.assertThrows(RuntimeException.class, () -> this.updateService.update(69, 70));
+
+        Assert.assertTrue(
+                "the failure must name the decoders, got: " + rootCauseMessage(thrown),
+                rootCauseMessage(thrown).contains("decoders"));
+        verify(this.integrationIndex, never()).delete(anyString());
+    }
+
+    /** And KVDBs. */
+    public void testUpdate_DeleteIntegrationStillListingKvdbs_isRejected() throws Exception {
+        mockChanges(DELETE_INTEGRATION_CHANGES);
+        mockIntegrationDocument(
+                "{\"id\":\"integration-1\",\"rules\":[],\"decoders\":[],\"kvdbs\":[\"kvdb-a\"]}");
+
+        RuntimeException thrown =
+                Assert.assertThrows(RuntimeException.class, () -> this.updateService.update(69, 70));
+
+        Assert.assertTrue(
+                "the failure must name the kvdbs, got: " + rootCauseMessage(thrown),
+                rootCauseMessage(thrown).contains("kvdbs"));
+        verify(this.integrationIndex, never()).delete(anyString());
+    }
+
+    /**
+     * An integration CTI emptied before deleting is the case the guard is meant to let through: it
+     * owns nothing, so nothing is orphaned.
+     */
+    public void testUpdate_DeleteIntegrationWithNoResources_isApplied() throws Exception {
+        mockChanges(DELETE_INTEGRATION_CHANGES);
+        mockIntegrationDocument("{\"id\":\"integration-1\",\"rules\":[],\"decoders\":[],\"kvdbs\":[]}");
+
+        Assert.assertTrue("the offset must be applied", this.updateService.update(69, 70));
+        verify(this.integrationIndex).delete("integration-1");
+    }
+
+    /**
+     * The guard only applies to integrations. A rule deletion carries no ownership, so it is applied
+     * whatever its document looks like, and the guard must not even read it.
+     */
+    public void testUpdate_DeleteRule_isNotGuarded() throws Exception {
+        // spotless:off
+        String changesJson =
+            """
+                {
+                  "data": [
+                    {
+                      "offset": 71,
+                      "resource": "rule-9",
+                      "type": "DELETE"
+                    }
+                  ]
+                }""";
+        // spotless:on
+        mockChanges(changesJson);
+        when(this.ruleIndex.exists("rule-9")).thenReturn(true);
+
+        Assert.assertTrue(this.updateService.update(70, 71));
+        verify(this.ruleIndex).delete("rule-9");
+        verify(this.ruleIndex, never()).getDocument(anyString());
+    }
+
+    /**
+     * A document the guard cannot read is rejected too. The id was resolved to the integrations index
+     * by {@code exists()}, so the document is there and a failed read leaves the guard blind; not
+     * knowing whether the integration owns anything is no reason to delete it, because that is the
+     * orphaning the guard exists to prevent. The pass stops and the next one reads again.
+     */
+    public void testUpdate_DeleteIntegrationWithUnreadableDocument_isRejected() throws Exception {
+        mockChanges(DELETE_INTEGRATION_CHANGES);
+        when(this.integrationIndex.getIndexName()).thenReturn(Constants.INDEX_INTEGRATIONS);
+        when(this.integrationIndex.exists("integration-1")).thenReturn(true);
+        when(this.integrationIndex.getDocument("integration-1")).thenReturn(null);
+
+        RuntimeException thrown =
+                Assert.assertThrows(RuntimeException.class, () -> this.updateService.update(69, 70));
+
+        Assert.assertTrue(
+                "the failure must say the document could not be read, got: " + rootCauseMessage(thrown),
+                rootCauseMessage(thrown).contains("could not be read"));
+        verify(this.integrationIndex, never()).delete(anyString());
+    }
+
+    /**
+     * An integration whose document carries no resource lists at all owns nothing, so it is deleted.
+     * This is the shape the guard must not confuse with a failed read.
+     */
+    public void testUpdate_DeleteIntegrationWithNoResourceLists_isApplied() throws Exception {
+        mockChanges(DELETE_INTEGRATION_CHANGES);
+        mockIntegrationDocument("{\"id\":\"integration-1\"}");
+
+        Assert.assertTrue(this.updateService.update(69, 70));
+        verify(this.integrationIndex).delete("integration-1");
+    }
+
+    private static final String UPDATE_SERVICE_DEBUG =
+            "com.wazuh.contentmanager.cti.catalog.service.UpdateServiceImpl:DEBUG";
+
+    /** Two creates: the first is applied, so a failure of the second writes a checkpoint. */
+    private static final String CREATE_THEN_FAIL_CHANGES =
+            """
+            {
+              "data": [
+                {
+                  "offset": 101,
+                  "resource": "rule-ok",
+                  "type": "CREATE",
+                  "payload": { "type": "rule", "id": "rule-ok" }
+                },
+                {
+                  "offset": 102,
+                  "resource": "rule-cut",
+                  "type": "CREATE",
+                  "payload": { "type": "rule", "id": "rule-cut" }
+                }
+              ]
+            }""";
+
+    /** The ERROR and DEBUG lines {@link UpdateServiceImpl} logged during one update. */
+    private record UpdateLogs(List<String> errors, List<String> debugs) {}
+
+    /**
+     * Runs an update whose second change fails with {@code applyFailure} and whose checkpoint write
+     * after it fails with {@code checkpointFailure}, the three failures a node stopping in the middle
+     * of an update logs.
+     *
+     * @return the ERROR and DEBUG lines the update logged.
+     */
+    private UpdateLogs logsOfFailedUpdate(Exception applyFailure, Exception checkpointFailure)
+            throws Exception {
+        this.mockChanges(CREATE_THEN_FAIL_CHANGES);
+        doAnswer(
+                        invocation -> {
+                            ActionListener<IndexResponse> listener = invocation.getArgument(2);
+                            listener.onResponse(null);
+                            return null;
+                        })
+                .doAnswer(
+                        invocation -> {
+                            ActionListener<IndexResponse> listener = invocation.getArgument(2);
+                            listener.onFailure(applyFailure);
+                            return null;
+                        })
+                .when(this.ruleIndex)
+                .create(anyString(), any(JsonNode.class), any(), any());
+        doThrow(checkpointFailure).when(this.consumersIndex).setConsumer(any(LocalConsumer.class), eq(true));
+
+        try (CapturingAppender logs = CapturingAppender.attach(UpdateServiceImpl.class)) {
+            Assert.assertThrows(RuntimeException.class, () -> this.updateService.update(100, 200));
+            verify(this.consumersIndex).setConsumer(any(LocalConsumer.class), eq(true));
+            return new UpdateLogs(logs.messages(Level.ERROR), logs.messages(Level.DEBUG));
+        }
+    }
+
+    /** A failure as this node stopping produces it: a transport request cut by the closed node. */
+    private static Exception nodeClosed() {
+        return new SendRequestTransportException(
+                null, "indices:data/write/index", new NodeClosedException((DiscoveryNode) null));
+    }
+
+    /** Asserts that exactly one of {@code messages} starts with each of {@code prefixes}. */
+    private static void assertEachLoggedOnce(List<String> messages, String... prefixes) {
+        for (String prefix : prefixes) {
+            Assert.assertEquals(
+                    "[" + prefix + "] in " + messages,
+                    1,
+                    messages.stream().filter(message -> message.startsWith(prefix)).count());
+        }
+    }
+
+    /**
+     * An update cut by this node stopping logs its three failures at debug: the change being
+     * applied, the checkpoint write after it, and the update itself. The update resumes from its last
+     * checkpoint after the restart. Here the failures carry no {@link NodeClosedException}, so the
+     * stop is told by its start.
+     */
+    @TestLogging(
+            value = UPDATE_SERVICE_DEBUG,
+            reason = "Asserts that the failures of an update cut by the node stopping are DEBUG lines")
+    public void testUpdate_FailuresWhileTheNodeStopsAreLoggedAtDebug() throws Exception {
+        AbstractLifecycleComponent clusterService = NodeShutdownTests.idleComponent();
+        NodeShutdown.watch(clusterService);
+        clusterService.start();
+        clusterService.stop();
+
+        UpdateLogs logs =
+                this.logsOfFailedUpdate(
+                        new IOException("request cut by the stop"), new IOException("node closed"));
+
+        Assert.assertEquals(List.of(), logs.errors());
+        UpdateServiceImplTests.assertEachLoggedOnce(
+                logs.debugs(),
+                "Failed to apply offset [102]",
+                "Failed to persist failure checkpoint at offset [101]",
+                "Error during content update");
+    }
+
+    /**
+     * A failure that carries a {@link NodeClosedException} is the node stopping even before the stop
+     * was seen to start, so it is logged at debug too.
+     */
+    @TestLogging(
+            value = UPDATE_SERVICE_DEBUG,
+            reason = "Asserts that failures caused by a closed node are DEBUG lines")
+    public void testUpdate_ClosedNodeFailuresAreLoggedAtDebug() throws Exception {
+        UpdateLogs logs =
+                this.logsOfFailedUpdate(
+                        new IOException("MultiGet failed", UpdateServiceImplTests.nodeClosed()),
+                        UpdateServiceImplTests.nodeClosed());
+
+        Assert.assertEquals(List.of(), logs.errors());
+        UpdateServiceImplTests.assertEachLoggedOnce(
+                logs.debugs(),
+                "Failed to apply offset [102]",
+                "Failed to persist failure checkpoint at offset [101]",
+                "Error during content update");
+    }
+
+    /** On a running node, the same failures are real ones and stay at ERROR. */
+    @TestLogging(
+            value = UPDATE_SERVICE_DEBUG,
+            reason = "Asserts that real failures are ERROR lines and are not repeated at DEBUG")
+    public void testUpdate_FailuresOnARunningNodeAreLoggedAtError() throws Exception {
+        UpdateLogs logs =
+                this.logsOfFailedUpdate(
+                        new RuntimeException("Simulated circuit breaker"),
+                        new RuntimeException("Simulated read-only index"));
+
+        Assert.assertEquals(logs.errors().toString(), 3, logs.errors().size());
+        UpdateServiceImplTests.assertEachLoggedOnce(
+                logs.errors(),
+                "Failed to apply offset [102]",
+                "Failed to persist failure checkpoint at offset [101]",
+                "Error during content update");
+        Assert.assertTrue(
+                logs.debugs().toString(),
+                logs.debugs().stream()
+                        .noneMatch(
+                                message ->
+                                        message.startsWith("Failed to")
+                                                || message.startsWith("Error during")));
+    }
+
+    /** Unwraps the chain update() wraps a failure in, so a test can assert on the original message. */
+    private static String rootCauseMessage(Throwable t) {
+        Throwable cause = t;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return String.valueOf(cause.getMessage());
+    }
+
 }

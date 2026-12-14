@@ -244,6 +244,23 @@ public class TransportUpdateIntegrationAction extends AbstractTransportUpdateAct
         return this.documentValidations.validateListEquality(oldList, newList, key);
     }
 
+    /**
+     * Sends back to Security Analytics the integration the content still holds: its log type in the
+     * draft space, or, for a Standard integration, its detector's enabled state, mapped from {@code
+     * enabled} as {@link #syncExternalServices} does.
+     */
+    @Override
+    protected void restoreExternalServices(String id, JsonNode storedResource, Space space) {
+        SecurityAnalyticsService securityAnalyticsService = this.resolveSecurityAnalyticsService();
+        if (Space.STANDARD.equals(space)) {
+            securityAnalyticsService.setDetectorEnabled(
+                    id, storedResource.path(Constants.KEY_ENABLED).asBoolean(true), this.undoListener(id));
+        } else {
+            securityAnalyticsService.upsertIntegration(
+                    storedResource, Space.DRAFT, PUT, this.undoListener(id));
+        }
+    }
+
     @Override
     protected void syncExternalServices(
             String id, JsonNode resource, Space space, ActionListener<RestResponse> listener) {

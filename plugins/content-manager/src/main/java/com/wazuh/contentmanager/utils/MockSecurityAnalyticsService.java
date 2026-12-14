@@ -108,6 +108,16 @@ public class MockSecurityAnalyticsService implements SecurityAnalyticsService {
     }
 
     @Override
+    public void addRuleToDetectors(
+            String ruleId, List<String> detectorIds, ActionListener<? extends ActionResponse> listener) {
+        log.debug(
+                "MockSecurityAnalyticsService.addRuleToDetectors called for rule: {}, detectors: {}",
+                ruleId,
+                detectorIds);
+        listener.onResponse(null);
+    }
+
+    @Override
     public void upsertDetectorAsync(
             JsonNode doc,
             boolean rawCategory,

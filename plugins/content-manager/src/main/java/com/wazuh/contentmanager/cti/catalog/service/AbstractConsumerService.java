@@ -87,11 +87,6 @@ public abstract class AbstractConsumerService {
     private SnapshotServiceImpl snapshotServiceOverride;
 
     /**
-     * Set to {@code true} after a successful shadow swap so subclasses can clean up stale resources.
-     */
-    protected boolean shadowSwapPerformed;
-
-    /**
      * Set by {@link #requestImmediateRetry()} when a pass completed but did not leave the consumer in
      * the state it was meant to reach, so {@link #synchronize()} can ask the caller for one immediate
      * retry
@@ -218,13 +213,6 @@ public abstract class AbstractConsumerService {
             return false;
         }
     }
-
-    /**
-     * Hook called by {@link ShadowSwapService} just before the atomic alias swap. Subclasses can
-     * override this to capture pre-swap state (e.g., collect resource IDs that may become stale after
-     * the swap). The default implementation is a no-op.
-     */
-    protected void onBeforeAliasSwap() {}
 
     /**
      * Returns the post-synchronization phases that a change to this consumer's content leaves owed
@@ -517,6 +505,10 @@ public abstract class AbstractConsumerService {
      * document, so a caller can re-attempt them on a pass that otherwise has nothing new to sync.
      * Read failures and an absent document are treated as "nothing pending" rather than propagated,
      * so a transient read error never permanently wedges a retry.
+     *
+     * <p>{@link LocalConsumer#PHASE_ENGINE_LOAD} is never among them: it records the Engine load
+     * failures of the ruleset, which the Engine content loader owns, and every write of the document
+     * keeps it as stored (see {@link ConsumersIndex#setConsumer(LocalConsumer, boolean)}).
      *
      * @return The pending phase names, or an empty list if none are pending or the document is
      *     absent/unreadable.
@@ -1739,10 +1731,5 @@ public abstract class AbstractConsumerService {
                         : SnapshotServiceImpl.forStaging(
                                 this.getConsumerType(), stagingIndices, this.environment, new RegularUrlResolver());
         return snapshotService.initialize(snapshot, null) ? snapshotService.getMaxOffsetSeen() : -1;
-    }
-
-    /** Records that a swap replaced this consumer's content, see {@link #shadowSwapPerformed}. */
-    void markShadowSwapPerformed() {
-        this.shadowSwapPerformed = true;
     }
 }

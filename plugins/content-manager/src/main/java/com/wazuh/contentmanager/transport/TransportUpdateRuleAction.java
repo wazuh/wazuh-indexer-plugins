@@ -88,6 +88,14 @@ public class TransportUpdateRuleAction extends AbstractTransportUpdateAction {
         return reason == null ? null : new RestResponse(reason, RestStatus.BAD_REQUEST.getStatus());
     }
 
+    /** Sends back to Security Analytics the rule the content still holds. */
+    @Override
+    protected void restoreExternalServices(
+            String id, JsonNode storedResource, SecurityAnalyticsService securityAnalyticsService) {
+        securityAnalyticsService.upsertRule(
+                storedResource, Space.DRAFT, Method.PUT, this.undoListener(id));
+    }
+
     @Override
     protected void syncExternalServices(
             String id,
