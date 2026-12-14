@@ -54,7 +54,7 @@ public class SchemaVersionsIT extends OpenSearchRestTestCase {
     private static final int MAX_WAIT_SECONDS = 120;
     private static final int POLL_INTERVAL_MS = 500;
 
-    /** Release number of 5.0.0, the schema version every template ships with. */
+    /** Release number of 5.0.0, the compatibility version every template ships with. */
     private static final int RELEASE = 50000;
 
     @Override
@@ -106,8 +106,9 @@ public class SchemaVersionsIT extends OpenSearchRestTestCase {
             Map<String, Object> record = this.getDocument(index);
             assertNotNull("No record for " + index, record);
             assertEquals(index, record.get(IndexRecord.KEY_INDEX));
-            assertEquals(index, RELEASE, ((Number) record.get(IndexRecord.KEY_INSTALLED)).intValue());
-            assertEquals(index, RELEASE, ((Number) record.get(IndexRecord.KEY_SHIPPED)).intValue());
+            int shipped = ((Number) record.get(IndexRecord.KEY_SHIPPED)).intValue();
+            assertTrue(index + " ships " + shipped, shipped >= RELEASE);
+            assertEquals(index, shipped, ((Number) record.get(IndexRecord.KEY_INSTALLED)).intValue());
             assertEquals(index, RELEASE, ((Number) record.get(IndexRecord.KEY_COMPAT)).intValue());
             assertEquals(index, SchemaStatus.UP_TO_DATE.getValue(), record.get(IndexRecord.KEY_STATUS));
             assertFalse(index + " has a step", record.containsKey(IndexRecord.KEY_STEP));

@@ -55,7 +55,7 @@ The action groups are reserved, so a running cluster keeps the ones it was set u
 
 ## Case management permissions
 
-The [case management](../modules/ruleset-management/case-management.md) endpoint (`PUT /_plugins/_security_analytics/findings/_update`) has no permission of its own. It runs a bulk of partial updates as the user who sent the request, so that user needs the permissions of a bulk update. Removing a case is a scripted update of the document, which the security plugin also authorizes as a bulk write. No default role grants these permissions on the state indices; only `all_access` does.
+The [case management](../modules/ruleset-management/case-management.md) endpoint (`PUT /_plugins/_security_analytics/findings/_update`) has no permission of its own. It runs a bulk of partial updates as the user who sent the request, so that user needs the permissions of a bulk update. Removing a case is a scripted update of the document, which the security plugin also authorizes as a bulk write. Apart from `all_access`, only the `wazuh_manager` service role holds these permissions on the state indices; no default role grants them to dashboard users.
 
 | Operation | Cluster permissions | Index permissions |
 |---|---|---|

@@ -171,7 +171,7 @@ Case management adds triage capabilities to Security Analytics findings, allowin
 
 ### Case fields
 
-WCS fields under `wazuh.case`, defined in the findings index template and in the templates of the state indices that accept a case (every `wazuh-states-*` template except `agent-config` and `agent-stats`):
+WCS fields under `wazuh.case`, defined in the findings index template and in the templates of every `wazuh-states-*` index (not in `wazuh-agent-config` and `wazuh-agent-stats`):
 
 - **`wazuh.case.title`** (`match_only_text`) — case summary.
 - **`wazuh.case.description`** (`match_only_text`) — case description.

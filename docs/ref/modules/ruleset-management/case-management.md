@@ -124,7 +124,7 @@ State documents describe the current state of an agent, and the Wazuh manager wr
 - `wazuh-states-vulnerabilities`
 - `wazuh-states-inventory-*`: `browser-extensions`, `groups`, `hardware`, `hotfixes`, `interfaces`, `networks`, `packages`, `ports`, `processes`, `protocols`, `services`, `system`, `users`
 
-The `wazuh-states-agent-config` and `wazuh-states-agent-stats` indices don't accept a case.
+The `wazuh-agent-config` and `wazuh-agent-stats` indices don't accept a case.
 
 The fields are the same as on findings (see [Case fields](#case-fields)). The state indices map `wazuh.case.comments` as a plain object, as the findings indices do.
 
