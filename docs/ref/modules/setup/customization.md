@@ -86,7 +86,7 @@ templates.states.inventory-services.settings.index.refresh_interval: 30s
 
 One template can serve several indices. The `events` template serves every `wazuh-events-v5-<category>` data stream and the `findings` template every `wazuh-findings-v5-<category>` data stream, so their keys apply to all the categories. A setting cannot be changed for a single category.
 
-Give the `events` and `findings` templates the same number of shards. Each finding is written for an event that matched a rule, so the findings streams carry a write and search load of the same order as the events streams, and most of it goes to one or two categories. With the default of one primary shard, every write and every search of a findings category runs on the one node that holds its shard, whatever the number of shards of the events streams. A deployment with several nodes that shards the events streams has to shard the findings streams too.
+Giving the `events` and `findings` templates the same number of shards is recommended.
 
 ### Groups and precedence
 
