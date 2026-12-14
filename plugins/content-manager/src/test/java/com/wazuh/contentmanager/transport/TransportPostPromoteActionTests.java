@@ -1031,6 +1031,110 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                     "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/delete]",
                     RestStatus.FORBIDDEN);
 
+    /**
+     * The Sigma filter service of the next promotion run, or {@code null} for one with no filters.
+     */
+    private SigmaFilterService sigmaFilters;
+
+    /**
+     * What Security Analytics answers a detector refresh with in the next run, {@code null} for
+     * success.
+     */
+    private Exception refreshFailure;
+
+    /**
+     * A test to custom promotion adding the Sigma filter {@code f1}, which targets the Custom rule
+     * {@code rc}.
+     */
+    private static final String TEST_TO_CUSTOM_ADD_F1 =
+            "{\"space\":\"test\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[],"
+                    + "\"sigma_filters\":[{\"operation\":\"add\",\"id\":\"f1\"}]}}";
+
+    /**
+     * A Sigma filter service that finds no stored filter and the Custom rule {@code rc}, so a
+     * promotion of a filter on {@code rc} re-sends that rule.
+     */
+    @SuppressWarnings("unchecked")
+    private static SigmaFilterService sigmaFiltersOnRc() {
+        SigmaFilterService service = noSigmaFilters();
+        doAnswer(
+                        invocation -> {
+                            ((ActionListener<Map<String, JsonNode>>) invocation.getArgument(2))
+                                    .onResponse(
+                                            invocation.getArgument(1) == Space.CUSTOM
+                                                    ? Map.of("rc", MAPPER.createObjectNode().put(Constants.KEY_ID, "rc"))
+                                                    : Map.of());
+                            return null;
+                        })
+                .when(service)
+                .findRulesInSpace(any(), any(), any());
+        return service;
+    }
+
+    /** A filter-only promotion re-sends the rule it targets, then rebuilds that rule's detectors. */
+    public void testSigmaFilterPromotionResendsItsRuleAndRefreshesTheDetectors() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, null, null);
+
+        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "upsert rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "refresh detectors of [rc] as " + CALLER),
+                run.sapCalls);
+    }
+
+    /**
+     * A filter-only promotion whose rule Security Analytics refuses rolls back and answers with the
+     * refusal, as a promotion of the rule itself does, instead of answering 200 with the rule in
+     * Security Analytics unchanged.
+     */
+    public void testRefusedSigmaFilterRuleRollsBackAndAnswersTheRefusal() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, RULE_WRITE_REFUSAL, null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        "rule rc",
+                        RULE_WRITE_REFUSAL.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                "the filter written to the custom space must be removed again, and no hash updated",
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
+    }
+
+    /**
+     * A detector rebuild Security Analytics refuses after a filter-only promotion rolls it back too.
+     */
+    public void testRefusedDetectorRefreshRollsBackASigmaFilterPromotion() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+        this.refreshFailure =
+                new OpenSearchSecurityException(
+                        "no permissions for [cluster:admin/wazuh/securityanalytics/detectors/refresh]",
+                        RestStatus.FORBIDDEN);
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, null, null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertTrue(
+                run.response.getMessage(),
+                run.response.getMessage().contains("the rebuild of the detectors that use them"));
+        Assert.assertEquals(
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
+    }
+
     /** What a promotion run against mocked services answered and called. */
     private static final class PromotionRun {
         final List<String> contentCalls = new ArrayList<>();
@@ -1091,7 +1195,8 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
             Exception detectorReadFailure) {
         PromotionRun run = new PromotionRun();
         Map<String, Set<String>> held =
-                Map.of("draft", Set.of("r1"), "test", Set.of("r2", "r3", "rt"), "custom", Set.of("rc"));
+                Map.of(
+                        "draft", Set.of("r1"), "test", Set.of("r2", "r3", "rt", "f1"), "custom", Set.of("rc"));
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
         SpaceService spaceService =
@@ -1111,9 +1216,14 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                                     String space = (String) args[1];
                                     String id = (String) args[2];
                                     boolean exists = held.getOrDefault(space, Set.of()).contains(id);
-                                    ((ActionListener<Object>) last)
-                                            .onResponse(
-                                                    exists ? TransportPostPromoteActionTests.resource(id, space) : null);
+                                    Map<String, Object> found =
+                                            exists ? TransportPostPromoteActionTests.resource(id, space) : null;
+                                    if (found != null && id.startsWith("f")) {
+                                        // A Sigma filter, on the Custom rule rc.
+                                        ((Map<String, Object>) found.get(Constants.KEY_DOCUMENT))
+                                                .put(Constants.KEY_FILTER, Map.of(Constants.KEY_RULES, List.of("rc")));
+                                    }
+                                    ((ActionListener<Object>) last).onResponse(found);
                                     return null;
                                 case "buildEnginePayload":
                                     // The whole-space payload (space name only) is what a rollback loads back.
@@ -1213,6 +1323,23 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         })
                 .when(sap)
                 .addRuleToDetectors(anyString(), any(), any());
+        doAnswer(
+                        invocation -> {
+                            run.sapCalls.add(
+                                    "refresh detectors of "
+                                            + new TreeSet<>((List<String>) invocation.getArgument(0))
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            ActionListener<Object> listener = invocation.getArgument(1);
+                            if (this.refreshFailure != null) {
+                                listener.onFailure(this.refreshFailure);
+                            } else {
+                                listener.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(sap)
+                .refreshDetectors(any(), any());
 
         DetectorLookupService detectorLookup = mock(DetectorLookupService.class);
         doAnswer(
@@ -1291,7 +1418,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         sap,
                         client,
                         detectorLookup);
-        action.setSigmaFilterService(noSigmaFilters());
+        action.setSigmaFilterService(this.sigmaFilters != null ? this.sigmaFilters : noSigmaFilters());
         threadContext.putTransient(CALLER_TRANSIENT, CALLER);
         AtomicReference<MessageStatusResponse> response = new AtomicReference<>();
         action.doExecute(
