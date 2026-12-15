@@ -381,7 +381,7 @@ The `executeRequest()` workflow:
 3. **Pre-delete validation** — delegates to `validateDelete()` (optional override). Can prevent deletion if dependent resources exist.
 4. **External sync** — delegates to `deleteExternalServices()` (abstract). Removes from Security Analytics. Handles 404 gracefully.
 5. **Unlink from parent** — delegates to `unlinkFromParent()` (abstract). Removes the resource ID from the parent integration's list.
-6. **Delete from index** — removes the document.
+6. **Delete from index** — removes the document, waits until searches no longer find it, and answers with an error if the delete fails.
 7. **Update hash** — recalculates the Draft space hash.
 
 Returns `200 OK` with the resource UUID on success.

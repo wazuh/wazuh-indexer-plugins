@@ -624,6 +624,34 @@ public class IntegrationCUDIT extends ContentManagerRestTestCase {
     }
 
     /**
+     * Delete an integration and create one with the same title right away
+     * (https://github.com/wazuh/wazuh-indexer-plugins/issues/1877).
+     *
+     * <p>The periodic refresh of the integrations index is off during the test, so only the delete
+     * itself can make the integration invisible to the duplicate-title check of the create. Nothing
+     * runs between the two requests (the assertion helpers refresh the index).
+     *
+     * <p>Verifies: the DELETE answers 200 and the POST with the same title answers 201, not 409.
+     *
+     * @throws IOException On request or response parsing failure.
+     */
+    public void testDeleteIntegration_thenCreateSameTitle() throws IOException {
+        String title = "test-integration-recreate";
+        String integrationId = this.createIntegration(title);
+
+        this.withIndexSetting(
+                Constants.INDEX_INTEGRATIONS,
+                Constants.KEY_INDEX_REFRESH_INTERVAL,
+                Constants.REFRESH_INTERVAL_DISABLED,
+                () -> {
+                    Response deleted = this.deleteResource(PluginSettings.INTEGRATIONS_URI, integrationId);
+                    assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(deleted));
+                    // Asserts 201.
+                    this.createIntegration(title);
+                });
+    }
+
+    /**
      * Delete an integration that has attached resources (decoders).
      *
      * <p>Verifies: Response status code is 400 with message about attached resources.
