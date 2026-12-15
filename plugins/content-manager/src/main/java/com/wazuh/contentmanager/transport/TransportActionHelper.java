@@ -21,7 +21,9 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchSecurityException;
+import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -43,6 +45,7 @@ import java.util.Set;
 
 import com.wazuh.contentmanager.action.ReloadEngineContentAction;
 import com.wazuh.contentmanager.action.ReloadEngineContentRequest;
+import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.EngineContentLoader;
 import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
@@ -294,6 +297,41 @@ public final class TransportActionHelper {
                     engineResponse.getStatus());
         }
         return engineResponse;
+    }
+
+    /**
+     * Deletes the document a failed create had already indexed, and runs {@code then} once the delete
+     * has completed or failed.
+     *
+     * <p>The delete is refreshed ({@link WriteRequest.RefreshPolicy#IMMEDIATE}) and awaited, so the
+     * caller answers once a retry of the create with the same title is no longer refused as a
+     * duplicate by the search of the duplicate-title check. A failed delete is logged: the caller
+     * answers with the error of the create either way.
+     *
+     * @param index the content index the document was created in.
+     * @param id the document id.
+     * @param then run once, after the delete.
+     */
+    public static void rollbackIndexedDocument(ContentIndex index, String id, Runnable then) {
+        ActionListener<DeleteResponse> deleted =
+                ActionListener.notifyOnce(
+                        new ActionListener<>() {
+                            @Override
+                            public void onResponse(DeleteResponse response) {
+                                then.run();
+                            }
+
+                            @Override
+                            public void onFailure(Exception e) {
+                                log.error(Constants.E_LOG_DELETE_DOCUMENT_FAILED, id, e.getMessage());
+                                then.run();
+                            }
+                        });
+        try {
+            index.delete(id, deleted, WriteRequest.RefreshPolicy.IMMEDIATE);
+        } catch (Exception e) {
+            deleted.onFailure(e);
+        }
     }
 
     /**

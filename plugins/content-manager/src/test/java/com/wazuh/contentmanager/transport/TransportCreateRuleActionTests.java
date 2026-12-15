@@ -28,6 +28,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
@@ -360,5 +361,95 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
                         WDeleteCustomRuleAction.NAME + " as null"),
                 sentToSecurityAnalytics);
         Assert.assertEquals("the-caller", this.threadContext.getTransient("caller"));
+    }
+
+    /**
+     * A create whose link to the integration fails deletes the rule it had indexed, refreshed, and
+     * answers only once that delete has completed, so a retry with the same title is not refused as a
+     * duplicate. The answer is the link failure, also when the rollback delete fails.
+     */
+    @SuppressWarnings("unchecked")
+    public void testLinkFailureRollbackIsRefreshedAndAwaited() {
+        this.stubRuleCreateReads();
+        // A mutable integration, so the link reaches its write, which fails.
+        GetResponse integration = mock(GetResponse.class);
+        when(integration.isExists()).thenReturn(true);
+        when(integration.getId()).thenReturn("int-1");
+        doAnswer(
+                        invocation -> {
+                            Map<String, Object> source = new HashMap<>();
+                            source.put(Constants.KEY_SPACE, new HashMap<>(Map.of(Constants.KEY_NAME, "draft")));
+                            Map<String, Object> document = new HashMap<>();
+                            document.put(
+                                    Constants.KEY_METADATA,
+                                    new HashMap<>(Map.of(Constants.KEY_TITLE, "test-product")));
+                            source.put(Constants.KEY_DOCUMENT, document);
+                            when(integration.getSourceAsMap()).thenReturn(source);
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onResponse(integration);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(), any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onFailure(
+                                            new org.opensearch.OpenSearchStatusException(
+                                                    "integration changed meanwhile", RestStatus.CONFLICT));
+                            return null;
+                        })
+                .when(this.client)
+                .index(
+                        argThat(r -> r != null && Constants.INDEX_INTEGRATIONS.equals(r.index())),
+                        any(ActionListener.class));
+        List<String> indexedRules = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            indexedRules.add(invocation.<IndexRequest>getArgument(0).id());
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onResponse(mock(IndexResponse.class));
+                            return null;
+                        })
+                .when(this.client)
+                .index(
+                        argThat(r -> r != null && Constants.INDEX_RULES.equals(r.index())),
+                        any(ActionListener.class));
+        List<DeleteRequest> rollbacks = new ArrayList<>();
+        List<ActionListener<DeleteResponse>> held = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            rollbacks.add(invocation.getArgument(0));
+                            held.add(invocation.getArgument(1));
+                            return null;
+                        })
+                .when(this.client)
+                .delete(
+                        argThat(r -> r != null && Constants.INDEX_RULES.equals(r.index())),
+                        any(ActionListener.class));
+
+        for (boolean rollbackFails : new boolean[] {false, true}) {
+            List<ContentResponse> responses = new ArrayList<>();
+            this.action.doExecute(
+                    mock(Task.class),
+                    new ContentCreateRequest(
+                            RestRequest.Method.POST, RULE_PAYLOAD.getBytes(StandardCharsets.UTF_8), "json"),
+                    ActionListener.wrap(responses::add, e -> Assert.fail(e.getMessage())));
+
+            Assert.assertEquals("one rollback per create", indexedRules.size(), rollbacks.size());
+            DeleteRequest rollback = rollbacks.get(rollbacks.size() - 1);
+            Assert.assertEquals(
+                    "the rule just indexed", indexedRules.get(indexedRules.size() - 1), rollback.id());
+            Assert.assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, rollback.getRefreshPolicy());
+            Assert.assertTrue("no answer before the rollback delete completes", responses.isEmpty());
+            if (rollbackFails) {
+                held.get(held.size() - 1).onFailure(new RuntimeException("rollback delete failed"));
+            } else {
+                held.get(held.size() - 1).onResponse(mock(DeleteResponse.class));
+            }
+            Assert.assertEquals(1, responses.size());
+            Assert.assertEquals(RestStatus.CONFLICT, responses.get(0).getStatus());
+        }
     }
 }

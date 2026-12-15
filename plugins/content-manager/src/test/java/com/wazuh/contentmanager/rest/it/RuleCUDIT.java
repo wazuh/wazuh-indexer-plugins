@@ -607,6 +607,81 @@ public class RuleCUDIT extends ContentManagerRestTestCase {
     }
 
     /**
+     * Delete a rule and create one with the same title right away
+     * (https://github.com/wazuh/wazuh-indexer-plugins/issues/1877).
+     *
+     * <p>The periodic refresh of the rules index is off during the test, so only the delete itself
+     * can make the rule invisible to the duplicate-title check of the create. Nothing runs between
+     * the two requests (the assertion helpers refresh the index).
+     *
+     * <p>Verifies: the DELETE answers 200 and the POST with the same title answers 201, not 409.
+     *
+     * @throws IOException On request or response parsing failure.
+     */
+    public void testDeleteRule_thenCreateSameTitle() throws IOException {
+        String integrationTitle = "test-rule-recreate-int";
+        String integrationId = this.createIntegration(integrationTitle);
+        String ruleId = this.createRule(integrationId, integrationTitle);
+
+        this.withIndexSetting(
+                Constants.INDEX_RULES,
+                Constants.KEY_INDEX_REFRESH_INTERVAL,
+                Constants.REFRESH_INTERVAL_DISABLED,
+                () -> {
+                    Response deleted = this.deleteResource(PluginSettings.RULES_URI, ruleId);
+                    assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(deleted));
+                    // Asserts 201: same integration, so same title.
+                    this.createRule(integrationId, integrationTitle);
+                });
+    }
+
+    /**
+     * Delete a rule whose delete from the index fails
+     * (https://github.com/wazuh/wazuh-indexer-plugins/issues/1877).
+     *
+     * <p>A write block on the rules index makes only the index delete fail: the steps before it, the
+     * external delete and the unlink from the integration, do not write to that index.
+     *
+     * <p>Verifies:
+     *
+     * <ul>
+     *   <li>The DELETE answers 500, not 200.
+     *   <li>The rule is left in the index, no longer listed by its integration.
+     *   <li>Once the index can be written again, repeating the DELETE answers 200 and removes it.
+     * </ul>
+     *
+     * @throws IOException On request or response parsing failure.
+     */
+    public void testDeleteRule_indexDeleteFails() throws IOException {
+        String integrationTitle = "test-rule-delete-fail-int";
+        String integrationId = this.createIntegration(integrationTitle);
+        String ruleId = this.createRule(integrationId, integrationTitle);
+
+        this.withIndexSetting(
+                Constants.INDEX_RULES,
+                "index.blocks.write",
+                "true",
+                () -> {
+                    ResponseException e =
+                            expectThrows(
+                                    ResponseException.class,
+                                    () -> this.deleteResource(PluginSettings.RULES_URI, ruleId));
+                    assertEquals(
+                            RestStatus.INTERNAL_SERVER_ERROR.getStatus(), this.getStatusCode(e.getResponse()));
+                });
+
+        this.assertResourceExistsInDraft(Constants.INDEX_RULES, ruleId);
+        assertNotNull(
+                "the integration is kept",
+                this.getResourceByDocumentId(Constants.INDEX_INTEGRATIONS, integrationId, "draft"));
+        this.assertResourceNotInIntegrationList(integrationId, Constants.KEY_RULES, ruleId);
+
+        Response retried = this.deleteResource(PluginSettings.RULES_URI, ruleId);
+        assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(retried));
+        this.assertResourceNotInDraft(Constants.INDEX_RULES, ruleId);
+    }
+
+    /**
      * Delete a rule that does not exist.
      *
      * <p>Verifies: Response status code is 404.
