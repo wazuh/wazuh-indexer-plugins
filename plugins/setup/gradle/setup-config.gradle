@@ -182,10 +182,13 @@ ${rule}
 # keys are listed again further down with their defaults: leave those commented, because a key can
 # be set only once.
 
-# Three data nodes: every events data stream gets three primary shards, and each shard a replica
-# on the two other nodes.
+# Three data nodes: every events and findings data stream gets three primary shards, and each shard
+# a replica on the two other nodes. Give the two streams the same number of shards: the findings
+# carry a write and search load of the same order as the events.
 #templates.streams.events.settings.index.number_of_shards: 3
+#templates.streams.findings.settings.index.number_of_shards: 3
 #templates.streams.events.settings.index.auto_expand_replicas: "0-2"
+#templates.streams.findings.settings.index.auto_expand_replicas: "0-2"
 
 # A fixed number of replicas for every index, instead of a number that follows the nodes of the
 # cluster.

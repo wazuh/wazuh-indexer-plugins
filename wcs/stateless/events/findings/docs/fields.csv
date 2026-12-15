@@ -285,6 +285,7 @@ ECS_Version,Indexed,Field_Set,Field,Type,Level,Normalization,Example,Description
 9.1.0,true,event,event.hash,keyword,extended,,123456789012345678901234567890ABCD,Hash (perhaps logstash fingerprint) of raw field to be able to demonstrate log integrity.
 9.1.0,true,event,event.id,keyword,core,,8a4f500d,"ID the source gave the event, when the log has one. Wazuh's own ID is `wazuh.event.id`."
 9.1.0,true,event,event.index,keyword,custom,,.ds-wazuh-events-v5-security-000001,"In a finding, the backing index of the event that matched the rule."
+9.1.0,true,event,event.ingested,date,core,,2026-10-16T15:53:01.000Z,Time the source says the event reached a data store. Not set by Wazuh and not used by the ruleset.
 9.1.0,true,event,event.kind,keyword,core,,alert,The kind of the event. The highest categorization field in the hierarchy.
 9.1.0,true,event,event.module,keyword,core,,apache,Name of the module this data is coming from.
 9.1.0,false,event,event.original,keyword,core,,Oct 13 13:00:57 wazuh-aio sshd[9538]: pam_unix(sshd:session): session opened for user vagrant(uid=1000) by (uid=0),Raw log as received by the Wazuh Engine. Not searchable; read it from `_source`.
