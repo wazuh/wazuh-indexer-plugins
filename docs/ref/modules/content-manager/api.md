@@ -2285,8 +2285,6 @@ This check comes before the `409`: an `add` of an id the target space already ho
 
 Two rejections are answered on their own, before this check, so the missing ids are not listed with them: a policy `id` that does not match the source space policy (the policy is not part of this check), and a promotion into `custom` that would leave a detector without enabled rules. If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
 
-A preview requested right after a resource is deleted from the `draft` space can still list it until the index refreshes, and promoting that preview answers this `400`. Requesting the preview again a moment later fixes it.
-
 #### Example request
 
 ```bash
