@@ -13,6 +13,12 @@ Generated reports are PDF or PNG for dashboards/visualizations, or CSV/XLSX for 
 
 Reports can be delivered by email through the [Notifications](../notifications/index.md) plugin, or downloaded on demand through the Wazuh Dashboard or the API.
 
+A report is delivered with the permissions of a user: the user who requests an on-demand report, or, for a scheduled report, the user who last saved its definition. That user needs the `cluster:admin/opensearch/notifications/configs/get` permission, for example through the `notifications_read_access` role, which `reports_full_access` does not include. Without it, the report is still generated but not delivered, and the Wazuh Indexer log has a warning that says why.
+
+A scheduled report keeps the roles its definition was saved with. If the roles of that user change, the report is still delivered with the saved roles until the definition is saved again.
+
+Reports are delivered only to channels that carry a message: Slack, Amazon Chime, Microsoft Teams, Mattermost, webhook, email and Amazon SNS. They are never delivered to an active response channel. A report downloaded from the Wazuh Dashboard is not delivered to any channel.
+
 For a walkthrough of configuring an email delivery channel and generating a report, see [How to configure email notifications for reports](how-to-configure-email.md).
 
 ## Configuration
