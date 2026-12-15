@@ -1110,6 +1110,16 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "write wazuh-threatintel-sigma_filters [f1] custom",
                         "delete wazuh-threatintel-sigma_filters [f1] custom"),
                 run.contentCalls);
+        Assert.assertEquals(
+                "the rollback sends the rule again as the plugin, with the restored filters, and rebuilds"
+                        + " its detectors",
+                List.of(
+                        "upsert rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "refresh detectors of [rc] as " + CALLER,
+                        "upsert rule rc " + Space.CUSTOM + " as null",
+                        "refresh detectors of [rc] as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
     }
 
     /**
@@ -1133,6 +1143,16 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "write wazuh-threatintel-sigma_filters [f1] custom",
                         "delete wazuh-threatintel-sigma_filters [f1] custom"),
                 run.contentCalls);
+        Assert.assertEquals(
+                "the rollback sends the rule again as the plugin, with the restored filters, and rebuilds"
+                        + " its detectors",
+                List.of(
+                        "upsert rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "refresh detectors of [rc] as " + CALLER,
+                        "upsert rule rc " + Space.CUSTOM + " as null",
+                        "refresh detectors of [rc] as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
     }
 
     /** What a promotion run against mocked services answered and called. */

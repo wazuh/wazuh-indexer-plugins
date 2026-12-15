@@ -1605,9 +1605,14 @@ public class TransportPostPromoteAction
 
     // ── SAP reconciliation after rollback (best-effort) ──────────────────────
 
-    private void reconcileSapAfterRollbackAsync(
-            PromotionContext context, ActionListener<Void> listener) {
+    private void reconcileSapAfterRollbackAsync(PromotionContext context, ActionListener<Void> done) {
         Space targetSpaceEnum = Space.fromValue(context.targetSpace);
+        // The rules the Sigma filter resync re-sent carry the promoted filters: send them again,
+        // composed with the filters the rollback restored, and rebuild their detectors.
+        ActionListener<Void> listener =
+                ActionListener.wrap(
+                        v -> this.resyncSigmaFilterTargetsAsync(context, done),
+                        e -> this.resyncSigmaFilterTargetsAsync(context, done));
 
         revertSapAppliedAsync(
                 context.rulesToApply,
