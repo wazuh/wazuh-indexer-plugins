@@ -40,11 +40,12 @@ public interface PlansService extends ClosableHttpClient {
      * Retrieves the applicable plan based on the registration state. For unregistered instances,
      * returns the public plan.
      *
-     * @return the applicable {@link Plan}, or {@code null} if the public plan cannot be retrieved.
+     * @return the applicable {@link Plan}, or {@code null} if the instance is unregistered and the
+     *     catalog lists no public plan.
      * @throws TokenRejectedException if the instance is registered and the CTI Console rejects its
      *     token.
-     * @throws CtiConsoleUnavailableException if the instance is registered and its plan cannot be
-     *     obtained for any other reason.
+     * @throws CtiConsoleUnavailableException if the plan cannot be obtained for any other reason:
+     *     network error, timeout, another error status, or an unusable response.
      */
     Plan getPlan() throws TokenRejectedException, CtiConsoleUnavailableException;
 
@@ -76,7 +77,10 @@ public interface PlansService extends ClosableHttpClient {
      * Async variant of {@link #getPlan()}. Retrieves the applicable plan and notifies the listener
      * with the result.
      *
-     * @param listener listener notified with the applicable {@link Plan}, or null on error.
+     * @param listener notified with the applicable {@link Plan} ({@code null} if the instance is
+     *     unregistered and the catalog lists no public plan), or failed with a {@link
+     *     TokenRejectedException} when the CTI Console rejects the token of a registered instance, or
+     *     with a {@link CtiConsoleUnavailableException} for any other failure.
      */
     void getPlan(ActionListener<Plan> listener);
 }

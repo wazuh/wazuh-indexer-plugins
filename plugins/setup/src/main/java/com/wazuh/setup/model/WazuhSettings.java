@@ -25,6 +25,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 import com.wazuh.setup.index.SettingsIndex;
 
@@ -58,6 +60,16 @@ public class WazuhSettings {
 
     /** Default value for index_raw_events when not specified. */
     public static final boolean DEFAULT_INDEX_RAW_EVENTS = false;
+
+    /**
+     * Fields accepted at the top level of the payload. A field added to the model must also be
+     * accepted here or in {@link #KNOWN_ENGINE_FIELDS} (a new nested object needs its own set and
+     * check in {@link #validate(JsonNode)}), and mapped in {@code templates/settings.json}.
+     */
+    private static final Set<String> KNOWN_FIELDS = Set.of(KEY_ENGINE);
+
+    /** Fields accepted inside the engine object. */
+    private static final Set<String> KNOWN_ENGINE_FIELDS = Set.of(KEY_INDEX_RAW_EVENTS);
 
     @JsonProperty(KEY_ENGINE)
     private Engine engine;
@@ -127,7 +139,7 @@ public class WazuhSettings {
 
     /**
      * Validates the JSON payload structure before parsing. Checks that required fields exist and have
-     * correct types.
+     * correct types, and that no field outside the model is present.
      *
      * @param root The JSON root node to validate.
      * @return null if valid, error message string if invalid.
@@ -156,6 +168,32 @@ public class WazuhSettings {
                     "boolean");
         }
 
+        // Validate: no field outside the model, at the top level or under engine
+        String unknownField = findUnknownField(root, KNOWN_FIELDS, null);
+        if (unknownField == null) {
+            unknownField = findUnknownField(engineNode, KNOWN_ENGINE_FIELDS, KEY_ENGINE);
+        }
+        if (unknownField != null) {
+            return String.format(Locale.ROOT, SettingsIndex.E_400_UNKNOWN_FIELD, unknownField);
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns the first field of the given object that is not in the known set.
+     *
+     * @param node The JSON object to check.
+     * @param knownFields The field names the model accepts in this object.
+     * @param prefix The path of the object, or null for the root.
+     * @return The dotted path of the first unknown field, or null if every field is known.
+     */
+    private static String findUnknownField(JsonNode node, Set<String> knownFields, String prefix) {
+        for (Map.Entry<String, JsonNode> field : node.properties()) {
+            if (!knownFields.contains(field.getKey())) {
+                return prefix == null ? field.getKey() : prefix + "." + field.getKey();
+            }
+        }
         return null;
     }
 
