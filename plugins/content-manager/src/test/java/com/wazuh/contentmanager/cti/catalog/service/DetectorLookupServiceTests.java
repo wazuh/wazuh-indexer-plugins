@@ -104,7 +104,7 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
                 Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
 
         assertEquals(1, result.get().size());
-        assertEquals("d1", result.get().get(0).name());
+        assertEquals("0", result.get().get(0).id());
         assertEquals(List.of("r1", "r2"), result.get().get(0).ruleIds());
     }
 
@@ -176,10 +176,8 @@ public class DetectorLookupServiceTests extends OpenSearchTestCase {
                 Set.of("r1"), ActionListener.wrap(result::set, e -> fail(e.getMessage())));
 
         assertEquals(
-                List.of("0 on [r1]", "1 off [r1, r2]"),
-                result.get().stream()
-                        .map(d -> d.id() + " " + d.name() + " " + d.ruleIds())
-                        .collect(Collectors.toList()));
+                List.of("0 [r1]", "1 [r1, r2]"),
+                result.get().stream().map(d -> d.id() + " " + d.ruleIds()).collect(Collectors.toList()));
     }
 
     /** The full lookup reads every detector: its query does not filter on the enabled state. */

@@ -139,7 +139,7 @@ public class Constants {
     public static final String E_500_CTI_UNREACHABLE =
             "Unable to reach the CTI API to check for updates.";
     public static final String E_DETECTOR_LOOKUP_TRUNCATED =
-            "Found %d enabled detectors, more than the %d that can be checked in one search.";
+            "Found %d detectors, more than the %d that can be read in one search.";
     public static final String E_502_CTI_PLAN_UNAVAILABLE =
             "Unable to retrieve the subscription plan from the CTI Console. "
                     + "The registration is unchanged; try again later.";
@@ -176,7 +176,7 @@ public class Constants {
     public static final String W_LOG_EXTERNAL_NOT_FOUND =
             "Resource {} [{}] not found in external service, continuing deletion.";
     public static final String W_LOG_DETECTOR_LOOKUP_FAILED =
-            "Could not read detectors while validating promotion: {}";
+            "Could not read the detectors that use the promoted rules: {}";
     public static final String D_LOG_SAP_SEND = "Sending {} [{}] with ID [{}] to Security Analytics.";
     public static final String D_LOG_SAP_DELETE_ASYNC =
             "Sending delete request for {} to Security Analytics (document.id={}{}).";

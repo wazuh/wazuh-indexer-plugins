@@ -1386,6 +1386,7 @@ paths:
 
         A promotion to `custom` may disable or delete the last enabled rule of a running detector.
         The detector keeps running and produces no findings until one of its rules is enabled again.
+        Meanwhile it can be stopped or deleted.
       operationId: promote
       requestBody:
         required: true

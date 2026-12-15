@@ -1119,9 +1119,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                             List<DetectorLookupService.DetectorRules> found = new ArrayList<>();
                             rulesOfDetector.forEach(
                                     (detector, rules) ->
-                                            found.add(
-                                                    new DetectorLookupService.DetectorRules(
-                                                            detector, detector, true, rules)));
+                                            found.add(new DetectorLookupService.DetectorRules(detector, rules)));
                             listener.onResponse(found);
                             return null;
                         })

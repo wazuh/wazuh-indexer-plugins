@@ -68,11 +68,9 @@ public class DetectorLookupService {
      * A detector and the custom rules it references.
      *
      * @param id the detector document id.
-     * @param name the detector name, used in user-facing messages.
-     * @param enabled whether the detector is running.
      * @param ruleIds the content-manager rule ids referenced through {@code custom_rules}.
      */
-    public record DetectorRules(String id, String name, boolean enabled, List<String> ruleIds) {}
+    public record DetectorRules(String id, List<String> ruleIds) {}
 
     /**
      * Returns every detector, enabled or not, that references any of the given rules, with the custom
@@ -110,11 +108,7 @@ public class DetectorLookupService {
                                 new SearchSourceBuilder()
                                         .query(QueryBuilders.matchAllQuery())
                                         .trackTotalHits(true)
-                                        .fetchSource(
-                                                new String[] {
-                                                    "detector.name", "detector.enabled", CUSTOM_RULES_PATH + ".id"
-                                                },
-                                                null)
+                                        .fetchSource(new String[] {CUSTOM_RULES_PATH + ".id"}, null)
                                         .size(Constants.MAX_RESULT_WINDOW))
                         .indicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN);
 
@@ -189,7 +183,7 @@ public class DetectorLookupService {
                         listener::onFailure));
     }
 
-    /** Extracts the name, enabled flag and referenced custom rule ids from a detector document. */
+    /** Extracts the referenced custom rule ids from a detector document. */
     @SuppressWarnings("unchecked")
     private static DetectorRules parseDetector(SearchHit hit) {
         Map<String, Object> source = hit.getSourceAsMap();
@@ -198,9 +192,6 @@ public class DetectorLookupService {
             return null;
         }
         Map<String, Object> detector = (Map<String, Object>) detectorObj;
-
-        boolean enabled = Boolean.TRUE.equals(detector.get(Constants.KEY_ENABLED));
-        Object name = detector.get(Constants.KEY_NAME);
 
         List<String> ruleIds = new ArrayList<>();
         Object inputsObj = detector.get("inputs");
@@ -228,7 +219,6 @@ public class DetectorLookupService {
             }
         }
 
-        return new DetectorRules(
-                hit.getId(), name == null ? hit.getId() : name.toString(), enabled, ruleIds);
+        return new DetectorRules(hit.getId(), ruleIds);
     }
 }
