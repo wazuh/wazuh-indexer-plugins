@@ -1261,7 +1261,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 
 - **200** — rule deleted.
 - **404** — rule not found.
-- **500** — internal error. The rule can be left in place, without its links: repeat the DELETE.
+- **500** — internal error.
 
 ---
 
@@ -1506,7 +1506,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 - **200** — decoder deleted.
 - **400** — decoder is set as root decoder.
 - **404** — decoder not found.
-- **500** — internal error. The decoder can be left in place, without its links: repeat the DELETE.
+- **500** — internal error.
 
 ---
 
@@ -1696,7 +1696,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 
 - **200** — filter deleted.
 - **404** — filter not found.
-- **500** — internal error. The filter can be left in place, without its links: repeat the DELETE.
+- **500** — internal error.
 
 ---
 
@@ -1899,7 +1899,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 - **200** — integration deleted.
 - **400** — integration has dependent resources (decoders/rules/kvdbs).
 - **404** — integration not found.
-- **500** — internal error. The integration can be left in place, without its links: repeat the DELETE.
+- **500** — internal error.
 
 ---
 
@@ -2144,7 +2144,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 
 - **200** — KVDB deleted.
 - **404** — KVDB not found.
-- **500** — internal error. The KVDB can be left in place, without its links: repeat the DELETE.
+- **500** — internal error.
 
 ---
 
