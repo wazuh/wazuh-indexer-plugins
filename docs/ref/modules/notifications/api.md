@@ -163,7 +163,7 @@ An `active_response` channel is the target of [Active Response](../alerting/inde
 - **`executable`** (required) — the command to run on the agent.
 - **`extra_args`** (String) — additional arguments for the command.
 - **`location`** (required) — `local` (the agent that reported the event), `defined-agent` (the agent in `agent_id`), or `all` (every agent).
-- **`agent_id`** (String) — the agent ID as the manager lists it, zero-padded to three digits (`001`, `512`, `1000`). Required when `location` is `defined-agent`, where any other spelling (`1`, `0512`) and `000` are answered with `400` and a message that names the ID to use. Not used for the other locations.
+- **`agent_id`** (String) — the agent ID as the manager lists it, zero-padded to three digits (`001`, `512`, `1000`). Required when `location` is `defined-agent`, where any other spelling, such as `1` or `0512`, is answered with `400` and a message that names the ID to use, and `000` is answered with `400` because it is not an agent: agent IDs start at `001`. Not used for the other locations.
 
 #### Response
 
