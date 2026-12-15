@@ -28,6 +28,8 @@ import org.opensearch.transport.TransportService;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.concurrent.TimeUnit;
+
 import com.wazuh.setup.action.PutSettingsRequest;
 import com.wazuh.setup.action.PutSettingsResponse;
 import com.wazuh.setup.index.SettingsIndex;
@@ -105,7 +107,8 @@ public class TransportPutSettingsActionTests extends OpenSearchTestCase {
     private PutSettingsResponse execute(String payload) {
         PlainActionFuture<PutSettingsResponse> future = PlainActionFuture.newFuture();
         this.action.doExecute(mock(Task.class), new PutSettingsRequest(payload), future);
-        return future.actionGet();
+        // Bounded: a listener that is never called must fail the test, not hang it.
+        return future.actionGet(10, TimeUnit.SECONDS);
     }
 
     @SuppressWarnings("unchecked")
@@ -164,8 +167,29 @@ public class TransportPutSettingsActionTests extends OpenSearchTestCase {
         PutSettingsResponse response = this.execute("{\"engine\":{\"index_raw_events\":\"yes\"}}");
 
         assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        assertEquals("Field 'engine.index_raw_events' must be of type boolean.", response.getMessage());
         verify(this.settingsIndex, never())
                 .indexDocument(any(WazuhSettings.class), any(ActionListener.class));
+    }
+
+    /**
+     * A field the model does not define, at the top level or under engine, is a 400 naming it, and
+     * nothing is written. It used to reach indexDocument as null and fail as a 500 NPE (#1892).
+     */
+    public void testUnknownField_400() {
+        String[][] cases = {
+            {"{\"engine\":{\"index_raw_events\":false},\"extra\":1}", "extra"},
+            {"{\"engine\":{\"index_raw_events\":false,\"extra\":1}}", "engine.extra"}
+        };
+
+        for (String[] c : cases) {
+            PutSettingsResponse response = this.execute(c[0]);
+
+            assertEquals(c[0], RestStatus.BAD_REQUEST, response.getStatus());
+            assertEquals(c[0], "Unknown field: '" + c[1] + "'.", response.getMessage());
+        }
+        // Untyped any(): any(WazuhSettings.class) would not match the null this bug passed.
+        verify(this.settingsIndex, never()).indexDocument(any(), any());
     }
 
     public void testIndexingFails_500() {

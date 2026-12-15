@@ -719,6 +719,48 @@ public class DataStreamsIT extends OpenSearchRestTestCase {
     }
 
     /**
+     * Verifies that {@code event.ingested} is mapped as a date on the events stream and on the
+     * findings stream.
+     *
+     * <p>A few decoders copy it from the source, and a finding carries every field of the matched
+     * event unchanged, so the findings template must map it too. Without it, {@code
+     * strict_allow_templates} rejects the finding of any event that has it (#1889).
+     *
+     * @throws IOException if there is an issue with the HTTP request
+     * @throws ParseException if there is an issue parsing the response
+     */
+    public void testEventIngestedIsMappedOnEventsAndFindings() throws IOException, ParseException {
+        for (String prefix : List.of(EVENTS_PREFIX, FINDINGS_PREFIX)) {
+            this.index(
+                    prefix,
+                    """
+                    {
+                      "@timestamp": "2026-08-05T10:00:00.000Z",
+                      "event": {"ingested": "2026-08-05T09:59:58.000Z"},
+                      "process": {"name": "wcs-test-event-ingested"}
+                    }
+                    """);
+
+            String body =
+                    this.search(
+                            prefix,
+                            """
+                            {
+                              "size": 0,
+                              "query": {"term": {"process.name": "wcs-test-event-ingested"}},
+                              "aggs": {"ingested": {"max": {"field": "event.ingested"}}}
+                            }
+                            """);
+
+            this.logger.info("event.ingested aggregation response for {}: {}", prefix, body);
+            MatcherAssert.assertThat(
+                    "event.ingested should aggregate as a date on " + prefix,
+                    body,
+                    containsString("\"value_as_string\":\"2026-08-05T09:59:58.000Z\""));
+        }
+    }
+
+    /**
      * Verifies that a message longer than the old {@code keyword} ceiling of 4096 characters is
      * indexed.
      *

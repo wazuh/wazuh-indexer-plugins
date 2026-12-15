@@ -100,6 +100,12 @@ public class WazuhSettingsTests extends OpenSearchTestCase {
         assertNull(settings);
     }
 
+    /** fromJson() keeps refusing a document with an unknown field, as it did before #1892. */
+    public void testFromJson_unknownField_returnsNull() {
+        assertNull(WazuhSettings.fromJson("{\"engine\":{\"index_raw_events\":false},\"extra\":1}"));
+        assertNull(WazuhSettings.fromJson("{\"engine\":{\"index_raw_events\":false,\"extra\":1}}"));
+    }
+
     /** Serialization to JSON produces valid output. */
     public void testToJson_producesValidJson() {
         WazuhSettings settings = WazuhSettings.createDefault();
@@ -176,5 +182,32 @@ public class WazuhSettingsTests extends OpenSearchTestCase {
         String error = WazuhSettings.validate(root);
         assertNotNull(error);
         assertTrue(error.contains("engine"));
+    }
+
+    /** validate() names an unknown field at the top level (#1892). */
+    public void testValidate_unknownTopLevelField_returnsError() throws Exception {
+        JsonNode root = MAPPER.readTree("{\"engine\":{\"index_raw_events\":false},\"extra\":1}");
+        assertEquals("Unknown field: 'extra'.", WazuhSettings.validate(root));
+    }
+
+    /** validate() names an unknown field under engine with its full path (#1892). */
+    public void testValidate_unknownEngineField_returnsError() throws Exception {
+        JsonNode root = MAPPER.readTree("{\"engine\":{\"index_raw_events\":false,\"extra\":1}}");
+        assertEquals("Unknown field: 'engine.extra'.", WazuhSettings.validate(root));
+    }
+
+    /**
+     * An unknown field does not hide an earlier error: the missing-field and type checks keep their
+     * messages (#1892).
+     */
+    public void testValidate_unknownFieldWithOtherError_keepsEarlierError() throws Exception {
+        JsonNode wrongType = MAPPER.readTree("{\"engine\":{\"index_raw_events\":\"yes\",\"extra\":1}}");
+        assertEquals(
+                "Field 'engine.index_raw_events' must be of type boolean.",
+                WazuhSettings.validate(wrongType));
+
+        JsonNode missing = MAPPER.readTree("{\"engine\":{\"extra\":1}}");
+        assertEquals(
+                "Missing required field: 'engine.index_raw_events'.", WazuhSettings.validate(missing));
     }
 }
