@@ -575,8 +575,8 @@ Optional
 
 The `mitre` block maps a rule to MITRE ATT&CK tactics, techniques, and subtechniques. It accepts three category keys, each an object holding an `id` array and a `name` array:
 
-- **`tactic`**<br />_ATT&CK tactics. `id` holds tactic IDs (e.g., `TA0002`, `TA0005`); `name` holds the matching tactic names (e.g., `Execution`, `Defense Evasion`)._
-- **`technique`**<br />_ATT&CK techniques. `id` holds technique IDs (e.g., `T1059`, `T1562`); `name` holds the matching technique names (e.g., `Command and Scripting Interpreter`, `Impair Defenses`)._
+- **`tactic`**<br />_ATT&CK tactics. `id` holds tactic IDs (e.g., `TA0002`, `TA0112`); `name` holds the matching tactic names (e.g., `Execution`, `Defense Impairment`)._
+- **`technique`**<br />_ATT&CK techniques. `id` holds technique IDs (e.g., `T1059`, `T1685`); `name` holds the matching technique names (e.g., `Command and Scripting Interpreter`, `Disable or Modify Tools`)._
 - **`subtechnique`**<br />_ATT&CK subtechniques. `id` holds subtechnique IDs (e.g., `T1059.001`); `name` holds the matching subtechnique names (e.g., `Command and Scripting Interpreter: PowerShell`)._
 
 The `id` and `name` arrays of a category are parallel: the *n*-th name describes the *n*-th ID. Supply `name` for every entry of a category or for none of them. Categories that do not apply to the rule can be omitted entirely.
@@ -592,17 +592,17 @@ mitre:
   tactic:
     id:
       - TA0002
-      - TA0005
+      - TA0112
     name:
       - Execution
-      - Defense Evasion
+      - Defense Impairment
   technique:
     id:
       - T1059
-      - T1562
+      - T1685
     name:
       - Command and Scripting Interpreter
-      - Impair Defenses
+      - Disable or Modify Tools
   subtechnique:
     id:
       - T1059.001
@@ -619,8 +619,8 @@ mitre:
   tactic:
     - id: TA0002
       name: Execution
-    - id: TA0005
-      name: Defense Evasion
+    - id: TA0112
+      name: Defense Impairment
   technique:
     - id: T1059
       name: Command and Scripting Interpreter

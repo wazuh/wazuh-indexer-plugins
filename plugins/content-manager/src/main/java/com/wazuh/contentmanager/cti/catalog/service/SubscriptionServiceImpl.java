@@ -83,19 +83,24 @@ public class SubscriptionServiceImpl implements SubscriptionService {
     /**
      * Deletes the credentials document and clears the in-memory token after the CTI Console rejected
      * the token, then answers with the public plan.
+     *
+     * <p>The registration has just changed, so a failed public plan lookup is answered without a plan
+     * instead of as an outage: the answer must still tell that the instance is unregistered.
      */
     private void clearCredentialsAndGetPublicPlan(ActionListener<Plan> listener) {
         log.info(Constants.I_LOG_ACCESS_TOKEN_EXPIRED_OR_INVALID);
+        ActionListener<Plan> publicPlanListener =
+                ActionListener.wrap(listener::onResponse, e -> listener.onResponse(null));
         this.credentialsIndex.deleteDocument(
                 ActionListener.wrap(
                         deleteResponse -> {
                             PluginSettings.getInstance().setAccessToken(null);
-                            this.plansService.getPlan(listener);
+                            this.plansService.getPlan(publicPlanListener);
                         },
                         e -> {
                             log.warn("Failed to delete invalid credentials document: {}", e.getMessage());
                             PluginSettings.getInstance().setAccessToken(null);
-                            this.plansService.getPlan(listener);
+                            this.plansService.getPlan(publicPlanListener);
                         }));
     }
 
