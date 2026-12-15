@@ -159,11 +159,11 @@ An `active_response` channel is the target of [Active Response](../alerting/inde
 ```
 
 - **`type`** (required) — `stateless` runs the command once; `stateful` also asks the agent to revert it after `stateful_timeout`.
-- **`stateful_timeout`** (Integer) — required, and greater than `0`, when `type` is `stateful`.
+- **`stateful_timeout`** (Integer) — required, and greater than `0`, when `type` is `stateful`. Never negative: a negative value is answered with `400`. Not used by a `stateless` channel.
 - **`executable`** (required) — the command to run on the agent.
 - **`extra_args`** (String) — additional arguments for the command.
 - **`location`** (required) — `local` (the agent that reported the event), `defined-agent` (the agent in `agent_id`), or `all` (every agent).
-- **`agent_id`** (String) — numeric agent ID. Required when `location` is `defined-agent`.
+- **`agent_id`** (String) — the agent ID as the manager lists it, zero-padded to three digits (`001`, `512`, `1000`). Required when `location` is `defined-agent`, where any other spelling, such as `1` or `0512`, is answered with `400` and a message that names the ID to use, and `000` is answered with `400` because it is not an agent: agent IDs start at `001`. Not used for the other locations.
 
 #### Response
 
