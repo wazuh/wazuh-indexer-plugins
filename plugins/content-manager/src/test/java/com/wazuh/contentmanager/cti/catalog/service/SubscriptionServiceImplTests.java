@@ -210,6 +210,83 @@ public class SubscriptionServiceImplTests extends OpenSearchTestCase {
         verify(this.plansService, never()).getMyPlan(any(Token.class), any(ActionListener.class));
     }
 
+    /**
+     * Async getPlan: no token, and the public plan lookup fails → the failure is propagated, so the
+     * caller reports that the CTI Console can't be reached instead of an empty plan.
+     */
+    @SuppressWarnings("unchecked")
+    public void testGetPlanAsync_NoToken_PublicPlanUnavailable() {
+        CtiConsoleUnavailableException failure =
+                new CtiConsoleUnavailableException(
+                        "The public plan lookup request to the CTI Console failed.",
+                        new java.net.SocketTimeoutException("Connect timed out"));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Boolean> asyncListener = invocation.getArgument(0);
+                            asyncListener.onResponse(false);
+                            return null;
+                        })
+                .when(this.credentialsIndex)
+                .exists(any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Plan> asyncListener = invocation.getArgument(0);
+                            asyncListener.onFailure(failure);
+                            return null;
+                        })
+                .when(this.plansService)
+                .getPlan(any(ActionListener.class));
+
+        ActionListener<Plan> listener = mock(ActionListener.class);
+        this.service.getPlan(listener);
+
+        verify(listener).onFailure(failure);
+        verify(listener, never()).onResponse(any());
+    }
+
+    /**
+     * Async getPlan: the token is rejected and the public plan lookup that follows fails → the answer
+     * has no plan but still reports the instance as unregistered, not as an outage with the
+     * registration unchanged.
+     */
+    @SuppressWarnings("unchecked")
+    public void testGetPlanAsync_InvalidToken_PublicPlanUnavailable_AnswersWithoutPlan() {
+        PluginSettings.getInstance().setAccessToken("bad-token");
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Plan> asyncListener = invocation.getArgument(1);
+                            asyncListener.onFailure(new TokenRejectedException("401"));
+                            return null;
+                        })
+                .when(this.plansService)
+                .getMyPlan(any(Token.class), any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<DeleteResponse> asyncListener = invocation.getArgument(0);
+                            asyncListener.onResponse(null);
+                            return null;
+                        })
+                .when(this.credentialsIndex)
+                .deleteDocument(any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Plan> asyncListener = invocation.getArgument(0);
+                            asyncListener.onFailure(
+                                    new CtiConsoleUnavailableException(
+                                            "The CTI Console answered status 503 to the public plan lookup."));
+                            return null;
+                        })
+                .when(this.plansService)
+                .getPlan(any(ActionListener.class));
+
+        ActionListener<Plan> listener = mock(ActionListener.class);
+        this.service.getPlan(listener);
+
+        verify(listener).onResponse(null);
+        verify(listener, never()).onFailure(any());
+        Assert.assertNull(PluginSettings.getInstance().getAccessToken());
+    }
+
     /** Async getPlan: rejected token and deleteDocument fails → still falls back to public plan. */
     @SuppressWarnings("unchecked")
     public void testGetPlanAsync_InvalidToken_DeleteFails_StillFallsBack() {

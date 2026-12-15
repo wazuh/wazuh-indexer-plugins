@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.hc.client5.http.async.methods.SimpleHttpResponse;
 import org.apache.hc.core5.http.ContentType;
 import org.apache.logging.log4j.Level;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
@@ -603,5 +604,92 @@ public class PlansServiceTests extends OpenSearchTestCase {
 
         Assert.assertEquals("Free", plan.get().getName());
         Assert.assertNull(plan.get().getEnvironment());
+    }
+
+    /**
+     * Unregistered, async: a transport failure, such as a connection the network drops, fails the
+     * listener with CtiConsoleUnavailableException instead of answering without a plan.
+     */
+    @SuppressWarnings("unchecked")
+    public void testGetPublicPlanAsyncRequestFailureFailsWithPlanUnavailable() {
+        java.net.SocketTimeoutException cause =
+                new java.net.SocketTimeoutException("Connect timed out");
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SimpleHttpResponse>>getArgument(0).onFailure(cause);
+                            return null;
+                        })
+                .when(this.mockClient)
+                .getCatalogPlans(any(ActionListener.class));
+
+        Exception failure = this.getPublicPlanAsyncFailure();
+        Assert.assertTrue(failure instanceof CtiConsoleUnavailableException);
+        Assert.assertSame(cause, failure.getCause());
+    }
+
+    /**
+     * Unregistered, async: an error status fails the listener with CtiConsoleUnavailableException.
+     */
+    public void testGetPublicPlanAsyncErrorStatusFailsWithPlanUnavailable() {
+        this.stubAsyncCatalogPlans(SimpleHttpResponse.create(503, "{}", ContentType.APPLICATION_JSON));
+
+        Assert.assertTrue(this.getPublicPlanAsyncFailure() instanceof CtiConsoleUnavailableException);
+    }
+
+    /**
+     * Unregistered, async: a 200 that is not the catalog, such as a proxy's own page, fails the
+     * listener with CtiConsoleUnavailableException.
+     */
+    public void testGetPublicPlanAsyncUnusableResponseFailsWithPlanUnavailable() {
+        this.stubAsyncCatalogPlans(
+                SimpleHttpResponse.create(200, "<html>Access denied</html>", ContentType.TEXT_HTML));
+
+        Assert.assertTrue(this.getPublicPlanAsyncFailure() instanceof CtiConsoleUnavailableException);
+    }
+
+    /** Unregistered, async: a catalog that lists no public plan still answers without a plan. */
+    public void testGetPublicPlanAsyncWithoutPublicPlanAnswersNull() {
+        this.stubAsyncCatalogPlans(
+                SimpleHttpResponse.create(
+                        200,
+                        "{\"plans\": [{\"name\": \"Pro\", \"is_public\": false}]}",
+                        ContentType.APPLICATION_JSON));
+        AtomicReference<Plan> plan = new AtomicReference<>(mock(Plan.class));
+
+        this.plansService.getPlan(
+                ActionListener.wrap(plan::set, e -> Assert.fail("unexpected failure: " + e)));
+
+        Assert.assertNull(plan.get());
+    }
+
+    /** Unregistered, blocking: a timed-out lookup throws CtiConsoleUnavailableException. */
+    public void testGetPlanWhenUnregisteredRequestFailureThrowsPlanUnavailable() throws Exception {
+        TimeoutException cause = new TimeoutException("5 SECONDS");
+        when(this.mockClient.getCatalogPlans()).thenThrow(cause);
+
+        CtiConsoleUnavailableException e =
+                LuceneTestCase.expectThrows(
+                        CtiConsoleUnavailableException.class, () -> this.plansService.getPlan());
+
+        Assert.assertSame(cause, e.getCause());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubAsyncCatalogPlans(SimpleHttpResponse response) {
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SimpleHttpResponse>>getArgument(0).onResponse(response);
+                            return null;
+                        })
+                .when(this.mockClient)
+                .getCatalogPlans(any(ActionListener.class));
+    }
+
+    private Exception getPublicPlanAsyncFailure() {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        this.plansService.getPlan(
+                ActionListener.wrap(p -> Assert.fail("expected a failure, got plan " + p), failure::set));
+        Assert.assertNotNull("listener was not failed", failure.get());
+        return failure.get();
     }
 }

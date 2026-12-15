@@ -16,6 +16,8 @@
  */
 package com.wazuh.contentmanager.cti.catalog.client;
 
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClientBuilder;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
 import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
@@ -46,18 +48,49 @@ public final class CtiHttpClients {
     /**
      * Returns a builder for an asynchronous CTI client.
      *
+     * <p>Opening a connection keeps HttpClient's limits, three minutes for the TCP connect and the
+     * TLS handshake, and three minutes for the wait for a pooled connection. Use it for a caller that
+     * waits on every exchange with a deadline of its own and cancels the exchange when the deadline
+     * passes.
+     *
      * @param socketTimeout socket timeout of the client's I/O reactor.
      * @return the builder, to which the caller may add its own strategies before building it.
      */
     public static HttpAsyncClientBuilder asyncBuilder(Timeout socketTimeout) {
-        return HttpAsyncClients.custom()
-                .useSystemProperties()
-                .setUserAgent(PluginSettings.getInstance().getUserAgent())
-                .setIOReactorConfig(IOReactorConfig.custom().setSoTimeout(socketTimeout).build())
-                .setConnectionManager(
-                        PoolingAsyncClientConnectionManagerBuilder.create()
-                                .setTlsStrategy(tlsStrategy().buildAsync())
-                                .build());
+        return CtiHttpClients.asyncBuilder(socketTimeout, null);
+    }
+
+    /**
+     * Returns a builder for an asynchronous CTI client that also limits how long opening a connection
+     * takes.
+     *
+     * <p>{@code connectTimeout} applies to the TCP connect, to each address the host resolves to in
+     * turn, to the TLS handshake, and to the wait for a pooled connection. A caller that does not
+     * wait on its exchanges with a deadline of its own needs it. When the network drops the packets
+     * instead of refusing the connection, as an installation without Internet access may do,
+     * HttpClient would otherwise wait three minutes for each address, and the exchange would hold its
+     * pooled connection all that time.
+     *
+     * @param socketTimeout socket timeout of the client's I/O reactor.
+     * @param connectTimeout limit for opening a connection, or {@code null} to keep HttpClient's.
+     * @return the builder, to which the caller may add its own strategies before building it.
+     */
+    public static HttpAsyncClientBuilder asyncBuilder(Timeout socketTimeout, Timeout connectTimeout) {
+        PoolingAsyncClientConnectionManagerBuilder connectionManager =
+                PoolingAsyncClientConnectionManagerBuilder.create()
+                        .setTlsStrategy(CtiHttpClients.tlsStrategy().buildAsync());
+        HttpAsyncClientBuilder builder =
+                HttpAsyncClients.custom()
+                        .useSystemProperties()
+                        .setUserAgent(PluginSettings.getInstance().getUserAgent())
+                        .setIOReactorConfig(IOReactorConfig.custom().setSoTimeout(socketTimeout).build());
+        if (connectTimeout != null) {
+            connectionManager.setDefaultConnectionConfig(
+                    ConnectionConfig.custom().setConnectTimeout(connectTimeout).build());
+            builder.setDefaultRequestConfig(
+                    RequestConfig.custom().setConnectionRequestTimeout(connectTimeout).build());
+        }
+        return builder.setConnectionManager(connectionManager.build());
     }
 
     /**
