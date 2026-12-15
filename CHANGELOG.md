@@ -5,6 +5,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Document user detectors that combine Standard and Custom rules |
+| [#1861](https://github.com/wazuh/wazuh-indexer-plugins/issues/1861) | Add the `wazuh.case` fields to the FIM, SCA, vulnerabilities and IT Hygiene inventory state indices, added to existing indices on upgrade |
 
 ### Changed
 

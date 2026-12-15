@@ -19,6 +19,7 @@ package com.wazuh.contentmanager.cti.catalog.service;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.search.join.ScoreMode;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.core.action.ActionListener;
@@ -33,14 +34,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
+import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.utils.Constants;
 
 /**
- * Reads Security Analytics detectors for the Content Manager: the detectors that use given custom
- * rules, which a promotion records before it deletes those rules so a rollback can add them back,
- * and the standard detectors the catalog sync finds missing.
+ * Reads Security Analytics detectors and rules for the Content Manager: the detectors that use
+ * given custom rules, which a promotion records before it deletes those rules so a rollback can add
+ * them back; the detectors and rules that use a log type a promotion renames; and the standard
+ * detectors the catalog sync finds missing.
  */
 public class DetectorLookupService {
 
@@ -54,6 +58,30 @@ public class DetectorLookupService {
     static final String DETECTORS_INDEX = ".opensearch-sap-detectors-config";
 
     private static final String CUSTOM_RULES_PATH = "detector.inputs.detector_input.custom_rules";
+
+    /**
+     * Security Analytics maps the whole {@code detector} object as {@code nested}, so its fields are
+     * only reachable through a nested query on this path; a plain query on them matches nothing.
+     */
+    private static final String DETECTOR_PATH = "detector";
+
+    /** The log type a detector runs on, by name; mapped as {@code keyword}. */
+    private static final String DETECTOR_TYPE_FIELD = DETECTOR_PATH + ".detector_type";
+
+    /** The space a detector belongs to; mapped as {@code keyword}. */
+    private static final String DETECTOR_SOURCE_FIELD = DETECTOR_PATH + ".source";
+
+    /**
+     * Security Analytics custom rules index, one copy of each rule per space. Read-only, for the same
+     * reason as {@link #DETECTORS_INDEX}.
+     */
+    static final String CUSTOM_RULES_INDEX = ".opensearch-sap-custom-rules-config";
+
+    /** The log type a Security Analytics rule is filed under, by name; mapped as {@code keyword}. */
+    private static final String RULE_CATEGORY_FIELD = "rule.category";
+
+    /** The space a Security Analytics rule copy belongs to; mapped as {@code keyword}. */
+    private static final String RULE_SPACE_FIELD = "rule.space";
 
     private final Client client;
 
@@ -139,6 +167,170 @@ public class DetectorLookupService {
                         },
                         e -> {
                             log.warn(Constants.W_LOG_DETECTOR_LOOKUP_FAILED, e.getMessage());
+                            listener.onFailure(e);
+                        }));
+    }
+
+    /**
+     * Returns the detectors of a space that run on each of the given log types, enabled or not.
+     *
+     * <p>A detector refers to its log type by name, so Security Analytics refuses to rename a log
+     * type while a detector of the same space uses it, whether that detector runs or not. A promotion
+     * that changes an integration's title renames its log type, and reads this first to refuse the
+     * rename before writing anything. The query matches the names exactly, as Security Analytics
+     * does.
+     *
+     * <p>A failed search is propagated to the caller, and so is a result with more detectors than one
+     * search returns. A cluster with no detectors index yet has no detectors: the search uses {@code
+     * LENIENT_EXPAND_OPEN}.
+     *
+     * @param logTypeNames the log type names, that is, the integrations' current titles.
+     * @param space the space whose detectors are read.
+     * @param listener receives, for each log type name used by a detector, the names of its detectors
+     *     in alphabetical order, or the failure that prevented reading them.
+     */
+    public void findDetectorsOfLogTypes(
+            Set<String> logTypeNames, Space space, ActionListener<Map<String, List<String>>> listener) {
+        if (logTypeNames.isEmpty()) {
+            listener.onResponse(Collections.emptyMap());
+            return;
+        }
+
+        SearchRequest request =
+                new SearchRequest(DETECTORS_INDEX)
+                        .source(
+                                new SearchSourceBuilder()
+                                        .query(
+                                                QueryBuilders.nestedQuery(
+                                                        DETECTOR_PATH,
+                                                        QueryBuilders.boolQuery()
+                                                                .filter(QueryBuilders.termsQuery(DETECTOR_TYPE_FIELD, logTypeNames))
+                                                                .filter(
+                                                                        QueryBuilders.termQuery(
+                                                                                DETECTOR_SOURCE_FIELD, space.toString())),
+                                                        ScoreMode.None))
+                                        .trackTotalHits(true)
+                                        .fetchSource(new String[] {"detector.name", DETECTOR_TYPE_FIELD}, null)
+                                        .size(Constants.MAX_RESULT_WINDOW))
+                        .indicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN);
+
+        this.client.search(
+                request,
+                ActionListener.wrap(
+                        response -> {
+                            TotalHits total = response.getHits().getTotalHits();
+                            if (total != null && total.value() > response.getHits().getHits().length) {
+                                String message =
+                                        String.format(
+                                                Locale.ROOT,
+                                                Constants.E_DETECTOR_LOOKUP_TRUNCATED,
+                                                total.value(),
+                                                Constants.MAX_RESULT_WINDOW);
+                                log.warn(Constants.W_LOG_DETECTOR_LOOKUP_FAILED, message);
+                                listener.onFailure(new IllegalStateException(message));
+                                return;
+                            }
+                            Map<String, List<String>> detectorsByLogType = new TreeMap<>();
+                            for (SearchHit hit : response.getHits()) {
+                                Map<String, Object> source = hit.getSourceAsMap();
+                                Object detectorObj = source == null ? null : source.get(Constants.KEY_DETECTOR);
+                                if (!(detectorObj instanceof Map<?, ?> detector)) {
+                                    continue;
+                                }
+                                Object logType = detector.get("detector_type");
+                                if (logType == null || !logTypeNames.contains(logType.toString())) {
+                                    continue;
+                                }
+                                Object name = detector.get(Constants.KEY_NAME);
+                                detectorsByLogType
+                                        .computeIfAbsent(logType.toString(), k -> new ArrayList<>())
+                                        .add(name == null ? hit.getId() : name.toString());
+                            }
+                            detectorsByLogType.values().forEach(Collections::sort);
+                            listener.onResponse(detectorsByLogType);
+                        },
+                        e -> {
+                            log.warn(Constants.W_LOG_DETECTOR_LOOKUP_FAILED, e.getMessage());
+                            listener.onFailure(e);
+                        }));
+    }
+
+    /**
+     * Returns the rules of a space that Security Analytics files under each of the given log types.
+     *
+     * <p>A rule is filed under the log type its {@code logsource.product} names, and Security
+     * Analytics refuses to rename a log type while a rule of the same space is filed under it. A
+     * promotion that changes an integration's title renames its log type, and reads this first to
+     * refuse the rename before writing anything. The rules are read from Security Analytics' own
+     * copy, matched exactly as its check does.
+     *
+     * <p>A failed search is propagated to the caller, and so is a result with more rules than one
+     * search returns. A cluster with no custom rules index yet has no rules: the search uses {@code
+     * LENIENT_EXPAND_OPEN}.
+     *
+     * @param logTypeNames the log type names, that is, the integrations' current titles.
+     * @param space the space whose rules are read.
+     * @param listener receives, for each log type name with rules, the content-manager ids of those
+     *     rules in order, or the failure that prevented reading them.
+     */
+    public void findRulesOfLogTypes(
+            Set<String> logTypeNames, Space space, ActionListener<Map<String, List<String>>> listener) {
+        if (logTypeNames.isEmpty()) {
+            listener.onResponse(Collections.emptyMap());
+            return;
+        }
+
+        SearchRequest request =
+                new SearchRequest(CUSTOM_RULES_INDEX)
+                        .source(
+                                new SearchSourceBuilder()
+                                        .query(
+                                                QueryBuilders.boolQuery()
+                                                        .filter(QueryBuilders.termsQuery(RULE_CATEGORY_FIELD, logTypeNames))
+                                                        .filter(QueryBuilders.termQuery(RULE_SPACE_FIELD, space.toString())))
+                                        .trackTotalHits(true)
+                                        .fetchSource(new String[] {"rule.category", "rule.document"}, null)
+                                        .size(Constants.MAX_RESULT_WINDOW))
+                        .indicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN);
+
+        this.client.search(
+                request,
+                ActionListener.wrap(
+                        response -> {
+                            TotalHits total = response.getHits().getTotalHits();
+                            if (total != null && total.value() > response.getHits().getHits().length) {
+                                String message =
+                                        String.format(
+                                                Locale.ROOT,
+                                                Constants.E_RULE_LOOKUP_TRUNCATED,
+                                                total.value(),
+                                                Constants.MAX_RESULT_WINDOW);
+                                log.warn(Constants.W_LOG_RULE_LOOKUP_FAILED, message);
+                                listener.onFailure(new IllegalStateException(message));
+                                return;
+                            }
+                            Map<String, List<String>> rulesByLogType = new TreeMap<>();
+                            for (SearchHit hit : response.getHits()) {
+                                Map<String, Object> source = hit.getSourceAsMap();
+                                Object ruleObj = source == null ? null : source.get("rule");
+                                if (!(ruleObj instanceof Map<?, ?> rule)) {
+                                    continue;
+                                }
+                                Object category = rule.get("category");
+                                if (category == null || !logTypeNames.contains(category.toString())) {
+                                    continue;
+                                }
+                                Object document = rule.get("document");
+                                Object id = document instanceof Map<?, ?> doc ? doc.get(Constants.KEY_ID) : null;
+                                rulesByLogType
+                                        .computeIfAbsent(category.toString(), k -> new ArrayList<>())
+                                        .add(id == null ? hit.getId() : id.toString());
+                            }
+                            rulesByLogType.values().forEach(Collections::sort);
+                            listener.onResponse(rulesByLogType);
+                        },
+                        e -> {
+                            log.warn(Constants.W_LOG_RULE_LOOKUP_FAILED, e.getMessage());
                             listener.onFailure(e);
                         }));
     }

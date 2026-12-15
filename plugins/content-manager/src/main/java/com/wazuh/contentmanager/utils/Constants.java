@@ -49,6 +49,8 @@ public class Constants {
     public static final String S_201_ACCESS_TOKEN_RECEIVED = "Access token received successfully.";
     public static final String S_200_PERMISSION_CHECK_ALLOWED =
             "Permission check passed: security plugin disabled.";
+    public static final String S_200_CREDENTIALS_REMOVED = "Credentials removed";
+    public static final String S_200_NO_CREDENTIALS_TO_REMOVE = "No credentials to remove";
     public static final String E_400_INVALID_REQUEST_BODY = "Invalid request body.";
     public static final String E_400_MISSING_FIELD = "Missing [%s] field.";
     public static final String E_400_INVALID_FIELD_FORMAT = "Invalid '%s' format.";
@@ -100,6 +102,25 @@ public class Constants {
     public static final String E_400_INTEGRATION_NOT_FOUND =
             "Integration [%s] not found in the '%s' space.";
 
+    public static final String E_500_PROMOTION_CHECK_FAILED =
+            "The promotion was not applied: could not read the detectors and rules it depends on "
+                    + "(cause: %s).";
+
+    public static final String E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE =
+            "Integration [%s] cannot be promoted with the title [%s] because %s in the '%s' space still "
+                    + "use its current title [%s]. %s, or keep the title.";
+
+    public static final String E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE =
+            "This promotion would change the title of %d integrations whose current title is still in "
+                    + "use in the '%s' space: %s. %s, or keep the titles.";
+
+    public static final String PROMOTION_RENAME_ADVICE_DETECTORS = "Delete those detectors";
+
+    public static final String PROMOTION_RENAME_ADVICE_RULES =
+            "Include the removal of those rules in the promotion";
+
+    public static final String PROMOTION_RENAME_ADVICE_BOTH =
+            "Delete those detectors, include the removal of those rules in the promotion";
     public static final String E_PROMOTION_SAP_REFUSED =
             "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
 
@@ -140,6 +161,8 @@ public class Constants {
             "Unable to reach the CTI API to check for updates.";
     public static final String E_DETECTOR_LOOKUP_TRUNCATED =
             "Found %d detectors, more than the %d that can be read in one search.";
+    public static final String E_RULE_LOOKUP_TRUNCATED =
+            "Found %d rules, more than the %d that can be checked in one search.";
     public static final String E_502_CTI_PLAN_UNAVAILABLE =
             "Unable to retrieve the subscription plan from the CTI Console. "
                     + "The registration is unchanged; try again later.";
@@ -176,7 +199,11 @@ public class Constants {
     public static final String W_LOG_EXTERNAL_NOT_FOUND =
             "Resource {} [{}] not found in external service, continuing deletion.";
     public static final String W_LOG_DETECTOR_LOOKUP_FAILED =
-            "Could not read the detectors that use the promoted rules: {}";
+            "Could not read the detectors a promotion depends on: {}";
+    public static final String W_LOG_RULE_LOOKUP_FAILED =
+            "Could not read Security Analytics rules while validating promotion: {}";
+    public static final String E_LOG_PROMOTION_CHECK_FAILED =
+            "Could not check the promotion against Security Analytics ({}): {}";
     public static final String D_LOG_SAP_SEND = "Sending {} [{}] with ID [{}] to Security Analytics.";
     public static final String D_LOG_SAP_DELETE_ASYNC =
             "Sending delete request for {} to Security Analytics (document.id={}{}).";
@@ -186,6 +213,8 @@ public class Constants {
             "{} {} could not be sent to Security Analytics for space [{}]: {}";
     public static final String I_LOG_ACCESS_TOKEN_REMOVED =
             "Access token removed successfully. Environment is now unregistered.";
+    public static final String I_LOG_NO_ACCESS_TOKEN_TO_REMOVE =
+            "No access token was stored, so there was nothing to remove.";
     public static final String I_LOG_ACCESS_TOKEN_SET =
             "Access token stored successfully. Registration will be confirmed on next plan retrieval.";
     public static final String I_LOG_ACCESS_TOKEN_EXPIRED_OR_INVALID =

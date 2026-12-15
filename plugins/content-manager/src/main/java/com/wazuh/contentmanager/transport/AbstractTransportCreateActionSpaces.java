@@ -444,8 +444,8 @@ public abstract class AbstractTransportCreateActionSpaces
                                                             this.getResourceType(),
                                                             id,
                                                             "to parent resource. Rolling back. Reason: " + e.getMessage());
-                                                    index.delete(id);
-                                                    respondWithError(listener, e);
+                                                    TransportActionHelper.rollbackIndexedDocument(
+                                                            index, id, () -> respondWithError(listener, e));
                                                 })),
                         e -> respondWithError(listener, e)));
     }

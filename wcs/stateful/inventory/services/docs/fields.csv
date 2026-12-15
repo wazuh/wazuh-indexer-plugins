@@ -46,6 +46,21 @@ ECS_Version,Indexed,Field_Set,Field,Type,Level,Normalization,Example,Description
 9.1.0,true,wazuh,wazuh.agent.id,keyword,core,,8a4f500d,Unique identifier of this agent.
 9.1.0,true,wazuh,wazuh.agent.name,keyword,core,,foo,Custom name of the agent.
 9.1.0,true,wazuh,wazuh.agent.version,keyword,core,,6.0.0-rc2,Version of the agent.
+9.1.0,true,wazuh,wazuh.case.comments,object,custom,array,,"Array of comments attached to the case, each authored and timestamped independently."
+9.1.0,true,wazuh,wazuh.case.comments.author,keyword,custom,,admin,Name of the user that authored the comment.
+9.1.0,true,wazuh,wazuh.case.comments.comment,match_only_text,custom,,This is a comment for the case.,Text content of the comment.
+9.1.0,true,wazuh,wazuh.case.comments.created_at,date,custom,,1623456789000,Timestamp when the comment was created.
+9.1.0,true,wazuh,wazuh.case.comments.updated_at,date,custom,,1623456789000,Timestamp when the comment was last updated.
+9.1.0,true,wazuh,wazuh.case.created_at,date,custom,,1623456789000,Timestamp when the case was created.
+9.1.0,true,wazuh,wazuh.case.description,match_only_text,custom,,This is a sample description for the case.,Detailed description of the case.
+9.1.0,true,wazuh,wazuh.case.priority,keyword,custom,,medium,"Priority of the case. One of low, medium, high, urgent."
+9.1.0,true,wazuh,wazuh.case.severity,keyword,custom,,medium,"Severity of the case. One of informational, low, medium, high, critical."
+9.1.0,true,wazuh,wazuh.case.status,keyword,custom,,active,"Current status of the case. One of active, acknowledged, completed, error, deleted, audit."
+9.1.0,true,wazuh,wazuh.case.tags,keyword,custom,array,"[""tag1"", ""tag2"", ""tag3""]",Tags attached to the case for organization.
+9.1.0,true,wazuh,wazuh.case.title,match_only_text,custom,,Sample Case Title,Title summarizing the case.
+9.1.0,true,wazuh,wazuh.case.tlp,keyword,custom,,TLP:CLEAR,"Traffic Light Protocol classification of the case. One of TLP:RED, TLP:AMBER, TLP:GREEN, TLP:CLEAR."
+9.1.0,true,wazuh,wazuh.case.updated_at,date,custom,,1623456789000,Timestamp when the case was last updated.
+9.1.0,true,wazuh,wazuh.case.user.name,keyword,custom,,admin,Name of the user that owns the case. Not editable by the user.
 9.1.0,true,wazuh,wazuh.cluster.name,keyword,custom,,,Wazuh cluster name.
 9.1.0,true,wazuh,wazuh.cluster.node,keyword,custom,,,Wazuh cluster node name.
 9.1.0,true,wazuh,wazuh.schema.version,keyword,custom,,,Wazuh schema version.

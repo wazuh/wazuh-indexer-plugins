@@ -76,14 +76,17 @@ templates.<group>.<name>.settings.<setting>
 - `<name>` is the name of a template of that group, as listed in [Default values](#default-values).
 - `<setting>` is one of the [supported settings](#supported-settings).
 
-For example, this gives three primary shards to every events data stream and makes one stateful index refresh every 30 seconds:
+For example, this gives three primary shards to every events and findings data stream and makes one stateful index refresh every 30 seconds:
 
 ```yaml
 templates.streams.events.settings.index.number_of_shards: 3
+templates.streams.findings.settings.index.number_of_shards: 3
 templates.states.inventory-services.settings.index.refresh_interval: 30s
 ```
 
 One template can serve several indices. The `events` template serves every `wazuh-events-v5-<category>` data stream and the `findings` template every `wazuh-findings-v5-<category>` data stream, so their keys apply to all the categories. A setting cannot be changed for a single category.
+
+Giving the `events` and `findings` templates the same number of shards is recommended.
 
 ### Groups and precedence
 
@@ -340,24 +343,26 @@ Then restart the node.
 
 ### Three-node cluster
 
-With three data nodes, this `setup.yml` spreads each events data stream over the three nodes and keeps two replicas of every shard:
+With three data nodes, this `setup.yml` spreads each events and findings data stream over the three nodes and keeps two replicas of every shard:
 
 ```yaml
 templates.streams.events.settings.index.number_of_shards: 3
+templates.streams.findings.settings.index.number_of_shards: 3
 templates.streams.events.settings.index.auto_expand_replicas: "0-2"
+templates.streams.findings.settings.index.auto_expand_replicas: "0-2"
 ```
 
-Copy it to the three nodes before their first start. Each backing index of `wazuh-events-v5-<category>` then has three primary shards and, once the three nodes have joined, two replicas of each. Every node holds a copy of every shard, so losing a node loses no events.
+Copy it to the three nodes before their first start. Each backing index of `wazuh-events-v5-<category>` and `wazuh-findings-v5-<category>` then has three primary shards and, once the three nodes have joined, two replicas of each. Every node holds a copy of every shard, so losing a node loses no events and no findings.
 
 - Applied before the first start, nothing else is needed.
 - Applied to a running cluster, restart the nodes as described in [When changes take effect](#when-changes-take-effect). Then change the replicas of the existing backing indices with the settings API and roll the streams over to get the three shards, as shown in [Applying a change to the indices that exist](#applying-a-change-to-the-indices-that-exist).
 - The default policies roll an index over at 20 GB per primary shard, so a backing index with three shards rolls over at about 60 GB. See [Disk sizing](retention.md#disk-sizing).
-- More shards cost memory on every node. The eight events categories with three shards and two replicas are 72 shards for each generation of backing indices.
+- More shards cost memory on every node. The eight events categories and the eight findings categories with three shards and two replicas are 144 shards for each generation of backing indices. The two keys apply to every category of their stream, so the categories that stay nearly empty get the same shards as the busy ones.
 
 To check the result:
 
 ```bash
-curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD "https://127.0.0.1:9200/_cat/shards/wazuh-events-v5-*?v&h=index,shard,prirep,state,node"
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD "https://127.0.0.1:9200/_cat/shards/wazuh-events-v5-*,wazuh-findings-v5-*?v&h=index,shard,prirep,state,node"
 ```
 
 ### Docker
@@ -386,7 +391,9 @@ metadata:
 data:
   setup.yml: |
     templates.streams.events.settings.index.number_of_shards: 3
+    templates.streams.findings.settings.index.number_of_shards: 3
     templates.streams.events.settings.index.auto_expand_replicas: "0-2"
+    templates.streams.findings.settings.index.auto_expand_replicas: "0-2"
 ```
 
 In the indexer StatefulSet:
