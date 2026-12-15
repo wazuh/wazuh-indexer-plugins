@@ -32,6 +32,7 @@ import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteRequest;
+import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.get.MultiGetItemResponse;
@@ -40,6 +41,7 @@ import org.opensearch.action.get.MultiGetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
@@ -357,6 +359,47 @@ public class ContentIndexTests extends OpenSearchTestCase {
 
         Assert.assertEquals(INDEX_NAME, captor.getValue().index());
         Assert.assertEquals(id, captor.getValue().id());
+        // The catalog sync's delete: not refreshed, the sync refreshes the indices once it is done.
+        Assert.assertEquals(WriteRequest.RefreshPolicy.NONE, captor.getValue().getRefreshPolicy());
+    }
+
+    /**
+     * The delete with a listener sends the given refresh policy and hands the outcome to the caller:
+     * the response once the delete has completed, or the failure.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDeleteWithListener_PassesRefreshPolicyAndOutcome() {
+        String id = "test-id";
+        DeleteResponse deleted = mock(DeleteResponse.class);
+        RuntimeException failure = new RuntimeException("blocked");
+        doAnswer(
+                        invocation -> {
+                            ActionListener<DeleteResponse> l = invocation.getArgument(1);
+                            l.onResponse(deleted);
+                            return null;
+                        })
+                .doAnswer(
+                        invocation -> {
+                            ActionListener<DeleteResponse> l = invocation.getArgument(1);
+                            l.onFailure(failure);
+                            return null;
+                        })
+                .when(this.client)
+                .delete(any(DeleteRequest.class), any(ActionListener.class));
+
+        List<Object> outcomes = new ArrayList<>();
+        ActionListener<DeleteResponse> listener = ActionListener.wrap(outcomes::add, outcomes::add);
+        this.contentIndex.delete(id, listener, WriteRequest.RefreshPolicy.IMMEDIATE);
+        this.contentIndex.delete(id, listener, WriteRequest.RefreshPolicy.IMMEDIATE);
+
+        ArgumentCaptor<DeleteRequest> captor = ArgumentCaptor.forClass(DeleteRequest.class);
+        verify(this.client, times(2)).delete(captor.capture(), any(ActionListener.class));
+        for (DeleteRequest request : captor.getAllValues()) {
+            Assert.assertEquals(INDEX_NAME, request.index());
+            Assert.assertEquals(id, request.id());
+            Assert.assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, request.getRefreshPolicy());
+        }
+        Assert.assertEquals(List.of(deleted, failure), outcomes);
     }
 
     /** Test exists method when document exists. */

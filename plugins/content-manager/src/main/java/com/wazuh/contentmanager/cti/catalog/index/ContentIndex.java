@@ -926,14 +926,17 @@ public class ContentIndex {
     }
 
     /**
-     * Asynchronously deletes a document from the index.
+     * Asynchronously deletes a document from the index with {@link WriteRequest.RefreshPolicy#NONE},
+     * without waiting for the result: a failure is only logged.
+     *
+     * <p>Used by the catalog sync. A request that answers once the document is gone, and no longer
+     * found by searches, uses {@link #delete(String, ActionListener, WriteRequest.RefreshPolicy)}.
      *
      * @param id The ID of the document to delete.
      */
     public void delete(String id) {
-        this.client.delete(
-                new DeleteRequest(this.getWriteIndex(), id)
-                        .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE),
+        this.delete(
+                id,
                 new ActionListener<>() {
                     @Override
                     public void onResponse(DeleteResponse response) {
@@ -944,7 +947,29 @@ public class ContentIndex {
                     public void onFailure(Exception e) {
                         log.error(Constants.E_LOG_DELETE_DOCUMENT_FAILED, id, e.getMessage());
                     }
-                });
+                },
+                WriteRequest.RefreshPolicy.NONE);
+    }
+
+    /**
+     * Deletes a document from the index with the given refresh policy and notifies the listener once
+     * the delete has completed or failed.
+     *
+     * <p>With {@link WriteRequest.RefreshPolicy#IMMEDIATE} the listener is called once the delete is
+     * visible to searches on every copy of the shard, so a search right afterwards, such as the
+     * duplicate-title check of a create, no longer finds the document. A document that was already
+     * gone is not a failure: the response carries {@code NOT_FOUND}.
+     *
+     * @param id The ID of the document to delete.
+     * @param listener Notified with the delete response, or with the failure.
+     * @param refreshPolicy The refresh policy to apply after deleting.
+     */
+    public void delete(
+            String id,
+            ActionListener<DeleteResponse> listener,
+            WriteRequest.RefreshPolicy refreshPolicy) {
+        this.client.delete(
+                new DeleteRequest(this.getWriteIndex(), id).setRefreshPolicy(refreshPolicy), listener);
     }
 
     /**

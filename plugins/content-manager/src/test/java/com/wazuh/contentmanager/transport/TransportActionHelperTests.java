@@ -19,8 +19,10 @@ package com.wazuh.contentmanager.transport;
 import org.apache.lucene.search.IndexSearcher;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.OpenSearchStatusException;
+import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.ShardSearchFailure;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
@@ -35,12 +37,16 @@ import org.opensearch.transport.client.Client;
 import org.junit.Assert;
 import org.junit.Before;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.wazuh.contentmanager.action.ReloadEngineContentAction;
 import com.wazuh.contentmanager.action.ReloadEngineContentRequest;
+import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.rest.model.RestResponse;
 
@@ -272,5 +278,42 @@ public class TransportActionHelperTests extends OpenSearchTestCase {
                 TransportActionHelper.classifyException(new RuntimeException("unexpected"));
 
         assertNull(classified);
+    }
+
+    /**
+     * The rollback of a failed create deletes the document refreshed and runs the answer only once
+     * the delete has completed; a failed delete still runs it, once.
+     */
+    @SuppressWarnings("unchecked")
+    public void testRollbackIndexedDocumentIsRefreshedAndAwaited() {
+        ContentIndex index = mock(ContentIndex.class);
+        List<String> ids = new ArrayList<>();
+        List<WriteRequest.RefreshPolicy> policies = new ArrayList<>();
+        List<ActionListener<DeleteResponse>> held = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            ids.add(invocation.getArgument(0));
+                            held.add(invocation.getArgument(1));
+                            policies.add(invocation.getArgument(2));
+                            return null;
+                        })
+                .when(index)
+                .delete(
+                        any(String.class), any(ActionListener.class), any(WriteRequest.RefreshPolicy.class));
+        AtomicInteger answered = new AtomicInteger();
+
+        TransportActionHelper.rollbackIndexedDocument(index, "rule-1", answered::incrementAndGet);
+        TransportActionHelper.rollbackIndexedDocument(index, "rule-2", answered::incrementAndGet);
+
+        Assert.assertEquals(0, answered.get());
+        Assert.assertEquals(List.of("rule-1", "rule-2"), ids);
+        Assert.assertEquals(
+                List.of(WriteRequest.RefreshPolicy.IMMEDIATE, WriteRequest.RefreshPolicy.IMMEDIATE),
+                policies);
+        held.get(0).onResponse(mock(DeleteResponse.class));
+        Assert.assertEquals(1, answered.get());
+        held.get(1).onFailure(new RuntimeException("delete failed"));
+        held.get(1).onFailure(new RuntimeException("notified twice"));
+        Assert.assertEquals(2, answered.get());
     }
 }

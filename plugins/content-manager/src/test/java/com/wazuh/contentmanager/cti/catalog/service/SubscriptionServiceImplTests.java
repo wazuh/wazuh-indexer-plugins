@@ -16,6 +16,7 @@
  */
 package com.wazuh.contentmanager.cti.catalog.service;
 
+import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.core.action.ActionListener;
@@ -210,6 +211,83 @@ public class SubscriptionServiceImplTests extends OpenSearchTestCase {
         verify(this.plansService, never()).getMyPlan(any(Token.class), any(ActionListener.class));
     }
 
+    /**
+     * Async getPlan: no token, and the public plan lookup fails → the failure is propagated, so the
+     * caller reports that the CTI Console can't be reached instead of an empty plan.
+     */
+    @SuppressWarnings("unchecked")
+    public void testGetPlanAsync_NoToken_PublicPlanUnavailable() {
+        CtiConsoleUnavailableException failure =
+                new CtiConsoleUnavailableException(
+                        "The public plan lookup request to the CTI Console failed.",
+                        new java.net.SocketTimeoutException("Connect timed out"));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Boolean> asyncListener = invocation.getArgument(0);
+                            asyncListener.onResponse(false);
+                            return null;
+                        })
+                .when(this.credentialsIndex)
+                .exists(any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Plan> asyncListener = invocation.getArgument(0);
+                            asyncListener.onFailure(failure);
+                            return null;
+                        })
+                .when(this.plansService)
+                .getPlan(any(ActionListener.class));
+
+        ActionListener<Plan> listener = mock(ActionListener.class);
+        this.service.getPlan(listener);
+
+        verify(listener).onFailure(failure);
+        verify(listener, never()).onResponse(any());
+    }
+
+    /**
+     * Async getPlan: the token is rejected and the public plan lookup that follows fails → the answer
+     * has no plan but still reports the instance as unregistered, not as an outage with the
+     * registration unchanged.
+     */
+    @SuppressWarnings("unchecked")
+    public void testGetPlanAsync_InvalidToken_PublicPlanUnavailable_AnswersWithoutPlan() {
+        PluginSettings.getInstance().setAccessToken("bad-token");
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Plan> asyncListener = invocation.getArgument(1);
+                            asyncListener.onFailure(new TokenRejectedException("401"));
+                            return null;
+                        })
+                .when(this.plansService)
+                .getMyPlan(any(Token.class), any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<DeleteResponse> asyncListener = invocation.getArgument(0);
+                            asyncListener.onResponse(null);
+                            return null;
+                        })
+                .when(this.credentialsIndex)
+                .deleteDocument(any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Plan> asyncListener = invocation.getArgument(0);
+                            asyncListener.onFailure(
+                                    new CtiConsoleUnavailableException(
+                                            "The CTI Console answered status 503 to the public plan lookup."));
+                            return null;
+                        })
+                .when(this.plansService)
+                .getPlan(any(ActionListener.class));
+
+        ActionListener<Plan> listener = mock(ActionListener.class);
+        this.service.getPlan(listener);
+
+        verify(listener).onResponse(null);
+        verify(listener, never()).onFailure(any());
+        Assert.assertNull(PluginSettings.getInstance().getAccessToken());
+    }
+
     /** Async getPlan: rejected token and deleteDocument fails → still falls back to public plan. */
     @SuppressWarnings("unchecked")
     public void testGetPlanAsync_InvalidToken_DeleteFails_StillFallsBack() {
@@ -247,26 +325,65 @@ public class SubscriptionServiceImplTests extends OpenSearchTestCase {
         Assert.assertNull(PluginSettings.getInstance().getAccessToken());
     }
 
-    /** Async unregister() deletes the credentials document and clears the in-memory token. */
+    /**
+     * Runs unregister() against a credentials index whose delete answers {@code deleteResponse}, and
+     * returns what it reported.
+     */
     @SuppressWarnings("unchecked")
-    public void testUnregisterAsync() {
+    private ActionListener<Boolean> unregisterWith(DeleteResponse deleteResponse) {
         PluginSettings.getInstance().setAccessToken("existing-token");
-
         doAnswer(
                         invocation -> {
                             ActionListener<DeleteResponse> asyncListener = invocation.getArgument(0);
-                            asyncListener.onResponse(null);
+                            asyncListener.onResponse(deleteResponse);
                             return null;
                         })
                 .when(this.credentialsIndex)
                 .deleteDocument(any(ActionListener.class));
 
-        ActionListener<Void> listener = mock(ActionListener.class);
+        ActionListener<Boolean> listener = mock(ActionListener.class);
         this.service.unregister(listener);
 
         verify(this.credentialsIndex).deleteDocument(any(ActionListener.class));
-        verify(listener).onResponse(null);
         Assert.assertNull(PluginSettings.getInstance().getAccessToken());
+        return listener;
+    }
+
+    private static DeleteResponse deleteResult(DocWriteResponse.Result result) {
+        DeleteResponse response = mock(DeleteResponse.class);
+        when(response.getResult()).thenReturn(result);
+        return response;
+    }
+
+    /**
+     * Async unregister() deletes the credentials document, clears the in-memory token and reports
+     * that credentials were removed.
+     */
+    public void testUnregisterAsync() {
+        ActionListener<Boolean> listener =
+                this.unregisterWith(
+                        SubscriptionServiceImplTests.deleteResult(DocWriteResponse.Result.DELETED));
+
+        verify(listener).onResponse(true);
+    }
+
+    /** With no credentials document there is nothing to remove, and unregister() says so. */
+    public void testUnregisterAsync_NoStoredCredentials() {
+        ActionListener<Boolean> listener =
+                this.unregisterWith(
+                        SubscriptionServiceImplTests.deleteResult(DocWriteResponse.Result.NOT_FOUND));
+
+        verify(listener).onResponse(false);
+    }
+
+    /**
+     * Without a credentials index, which the index answers with no delete response, there is nothing
+     * to remove either.
+     */
+    public void testUnregisterAsync_NoCredentialsIndex() {
+        ActionListener<Boolean> listener = this.unregisterWith(null);
+
+        verify(listener).onResponse(false);
     }
 
     /** Async unregister() propagates failure from the credentials index. */
@@ -284,7 +401,7 @@ public class SubscriptionServiceImplTests extends OpenSearchTestCase {
                 .when(this.credentialsIndex)
                 .deleteDocument(any(ActionListener.class));
 
-        ActionListener<Void> listener = mock(ActionListener.class);
+        ActionListener<Boolean> listener = mock(ActionListener.class);
         this.service.unregister(listener);
 
         verify(listener).onFailure(cause);

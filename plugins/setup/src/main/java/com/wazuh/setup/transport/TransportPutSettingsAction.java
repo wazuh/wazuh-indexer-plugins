@@ -104,6 +104,15 @@ public class TransportPutSettingsAction
 
         // 4. Parse into model and persist asynchronously
         WazuhSettings wazuhSettings = WazuhSettings.fromPayload(root);
+        if (wazuhSettings == null) {
+            // Unreachable while validate() matches the model. If they drift apart, that is a server
+            // bug: answer 500 instead of indexing null.
+            log.error("Settings payload passed validation but could not be parsed into the model.");
+            listener.onResponse(
+                    new PutSettingsResponse(
+                            SettingsIndex.E_500_INTERNAL_SERVER_ERROR, RestStatus.INTERNAL_SERVER_ERROR));
+            return;
+        }
         this.settingsIndex.indexDocument(
                 wazuhSettings,
                 new ActionListener<>() {

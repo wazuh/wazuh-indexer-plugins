@@ -2473,6 +2473,14 @@
           }
         },
         {
+          "wcs_event_ingested": {
+            "path_match": "event.ingested",
+            "mapping": {
+              "type": "date"
+            }
+          }
+        },
+        {
           "wcs_event_kind": {
             "path_match": "event.kind",
             "mapping": {

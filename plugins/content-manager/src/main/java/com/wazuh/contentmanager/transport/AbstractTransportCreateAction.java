@@ -493,9 +493,9 @@ public abstract class AbstractTransportCreateAction
                                     this.getResourceType(),
                                     id,
                                     "to parent resource. Rolling back. Reason: " + e.getMessage());
-                            index.delete(id);
                             this.rollbackExternalServicesAsPlugin(id, securityAnalyticsService);
-                            respondWithError(listener, e);
+                            TransportActionHelper.rollbackIndexedDocument(
+                                    index, id, () -> respondWithError(listener, e));
                         }));
     }
 
