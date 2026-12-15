@@ -9,6 +9,7 @@
         "auto_expand_replicas": "0-1",
         "codec": "zstd",
         "gc_deletes": "15s",
+        "max_docvalue_fields_search": 100,
         "number_of_replicas": "0",
         "number_of_shards": "1",
         "query.default_field": [
@@ -37,17 +38,28 @@
           "wazuh.agent.id",
           "wazuh.agent.name",
           "wazuh.agent.version",
+          "wazuh.case.comments.author",
+          "wazuh.case.comments.comment",
+          "wazuh.case.description",
+          "wazuh.case.priority",
+          "wazuh.case.severity",
+          "wazuh.case.status",
+          "wazuh.case.tags",
+          "wazuh.case.title",
+          "wazuh.case.tlp",
+          "wazuh.case.user.name",
           "wazuh.cluster.name",
           "wazuh.cluster.node",
           "wazuh.schema.version"
         ],
         "refresh_interval": "2s"
-      }
+      },
+      "mapping.total_fields.limit": 1000
     },
     "mappings": {
       "_meta": {
         "compat_version": 50000,
-        "schema_version": 50000
+        "schema_version": 50100
       },
       "date_detection": false,
       "dynamic": "strict",
@@ -272,6 +284,68 @@
                 }
               }
             },
+            "case": {
+              "properties": {
+                "comments": {
+                  "properties": {
+                    "author": {
+                      "ignore_above": 4096,
+                      "type": "keyword"
+                    },
+                    "comment": {
+                      "type": "match_only_text"
+                    },
+                    "created_at": {
+                      "type": "date"
+                    },
+                    "updated_at": {
+                      "type": "date"
+                    }
+                  },
+                  "type": "object"
+                },
+                "created_at": {
+                  "type": "date"
+                },
+                "description": {
+                  "type": "match_only_text"
+                },
+                "priority": {
+                  "ignore_above": 4096,
+                  "type": "keyword"
+                },
+                "severity": {
+                  "ignore_above": 4096,
+                  "type": "keyword"
+                },
+                "status": {
+                  "ignore_above": 4096,
+                  "type": "keyword"
+                },
+                "tags": {
+                  "ignore_above": 4096,
+                  "type": "keyword"
+                },
+                "title": {
+                  "type": "match_only_text"
+                },
+                "tlp": {
+                  "ignore_above": 4096,
+                  "type": "keyword"
+                },
+                "updated_at": {
+                  "type": "date"
+                },
+                "user": {
+                  "properties": {
+                    "name": {
+                      "ignore_above": 4096,
+                      "type": "keyword"
+                    }
+                  }
+                }
+              }
+            },
             "cluster": {
               "properties": {
                 "name": {
@@ -297,5 +371,5 @@
       }
     }
   },
-  "version": 50000
+  "version": 50100
 }
