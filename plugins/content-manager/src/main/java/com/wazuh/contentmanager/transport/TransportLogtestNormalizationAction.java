@@ -129,6 +129,7 @@ public class TransportLogtestNormalizationAction
             // 4. Strip integration field if present, default trace_level to NONE, build engine payload
             ObjectNode enginePayload = jsonNode.deepCopy();
             enginePayload.remove(Constants.KEY_INTEGRATION);
+            enginePayload.put(Constants.KEY_SPACE, spaceEnum.toString());
             if (!enginePayload.hasNonNull(Constants.KEY_TRACE_LEVEL)) {
                 enginePayload.put(Constants.KEY_TRACE_LEVEL, Constants.TRACE_LEVEL_NONE);
             }
