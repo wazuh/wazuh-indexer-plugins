@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.core.rest.RestStatus;
+import org.junit.Assert;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -133,6 +134,26 @@ public class FilterCUDIT extends ContentManagerRestTestCase {
                 "Standard policy space hash should have been updated after filter creation",
                 policyHashBefore,
                 policyHashAfter);
+    }
+
+    /**
+     * Create a filter with the space name in upper case.
+     *
+     * <p>Verifies:
+     *
+     * <ul>
+     *   <li>Response status code is 201 Created.
+     *   <li>The filter is stored under the lowercase space name "draft".
+     *   <li>The filter ID is listed in the draft policy's filters list.
+     * </ul>
+     *
+     * @throws IOException On failure to communicate with OpenSearch or parse responses.
+     */
+    public void testPostFilter_upperCaseSpace() throws IOException {
+        String filterId = this.createFilter("DRAFT");
+
+        Assert.assertNotNull(this.getResourceByDocumentId(Constants.INDEX_FILTERS, filterId, "draft"));
+        this.assertFilterInPolicyList(filterId, "draft");
     }
 
     /**
