@@ -436,7 +436,7 @@ public abstract class AbstractTransportDeleteActionSpaces
                             Locale.ROOT, Constants.E_400_RESOURCE_SPACE_MISMATCH, this.getAllowedSpaces()));
         }
 
-        return new SpaceCheck(spaceName, null);
+        return new SpaceCheck(Space.fromValue(spaceName).toString(), null);
     }
 
     private boolean isNotFoundException(Exception e) {

@@ -90,7 +90,7 @@ public class TransportCreateFilterAction extends AbstractTransportCreateActionSp
 
     @Override
     protected String getSpaceName(JsonNode root) {
-        return root.path(Constants.KEY_SPACE).asText();
+        return Space.fromValue(root.path(Constants.KEY_SPACE).asText()).toString();
     }
 
     @Override

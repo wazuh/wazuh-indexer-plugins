@@ -516,7 +516,7 @@ public abstract class AbstractTransportCreateActionSpaces
      * #validatePayload} has accepted the payload.
      *
      * @param root the request payload.
-     * @return the target space name.
+     * @return the target space name, in lowercase.
      */
     protected abstract String getSpaceName(JsonNode root);
 

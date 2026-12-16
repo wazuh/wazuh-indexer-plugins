@@ -58,6 +58,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.wazuh.contentmanager.action.ContentCreateRequest;
@@ -362,5 +363,118 @@ public class TransportCreateFilterActionTests extends OpenSearchTestCase {
                 "the draft filter must be linked into the draft policy",
                 "draft",
                 policySearchSpaces.get(resumedAt));
+    }
+
+    /**
+     * A space name in upper case creates the filter in its lowercase space: the limit count, the
+     * stored document and the link into the policy all use the name every document is stored with.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDoExecute_upperCaseSpaceIsStoredAndLinkedInLowercase() throws Exception {
+        when(this.engine.validateResource(anyString(), any()))
+                .thenReturn(new RestResponse("OK", RestStatus.OK.getStatus()));
+
+        // As on the real keyword field, a policy is found only by its lowercase space name.
+        List<String> filterSearchSpaces = new ArrayList<>();
+        List<String> policySearchSpaces = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            SearchRequest req = invocation.getArgument(0);
+                            ActionListener<SearchResponse> l = invocation.getArgument(1);
+                            String space =
+                                    MAPPER
+                                            .readTree(req.source().query().toString())
+                                            .path("term")
+                                            .path(Constants.Q_SPACE_NAME)
+                                            .path("value")
+                                            .asText();
+                            SearchHit[] hits = new SearchHit[0];
+                            if (Constants.INDEX_POLICIES.equals(req.indices()[0])) {
+                                policySearchSpaces.add(space);
+                                if (space.equals(space.toLowerCase(Locale.ROOT))) {
+                                    hits =
+                                            new SearchHit[] {
+                                                new SearchHit(
+                                                        0, "policy-doc", Collections.emptyMap(), Collections.emptyMap())
+                                            };
+                                }
+                            } else if (Constants.INDEX_FILTERS.equals(req.indices()[0])) {
+                                filterSearchSpaces.add(space);
+                            }
+                            SearchResponse resp = mock(SearchResponse.class);
+                            when(resp.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 0.0f));
+                            l.onResponse(resp);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+
+        doAnswer(
+                        invocation -> {
+                            String source =
+                                    "{\"document\":{\"id\":\"p\",\"filters\":[]},"
+                                            + "\"hash\":{\"sha256\":\"x\"},\"space\":{\"name\":\"draft\"}}";
+                            invocation
+                                    .<ActionListener<GetResponse>>getArgument(1)
+                                    .onResponse(
+                                            new GetResponse(
+                                                    new GetResult(
+                                                            Constants.INDEX_POLICIES,
+                                                            "policy-doc",
+                                                            1L,
+                                                            1L,
+                                                            1L,
+                                                            true,
+                                                            new BytesArray(source),
+                                                            Collections.emptyMap(),
+                                                            Collections.emptyMap())));
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(GetRequest.class), any(ActionListener.class));
+
+        List<IndexRequest> filterWrites = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            IndexRequest req = invocation.getArgument(0);
+                            if (Constants.INDEX_FILTERS.equals(req.index())) {
+                                filterWrites.add(req);
+                            }
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onResponse(mock(IndexResponse.class));
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any(ActionListener.class));
+
+        AtomicReference<ContentResponse> response = new AtomicReference<>();
+        this.action.doExecute(
+                mock(Task.class),
+                new ContentCreateRequest(
+                        RestRequest.Method.POST,
+                        TransportCreateFilterActionTests.filterPayload("DRAFT")
+                                .getBytes(StandardCharsets.UTF_8),
+                        "json"),
+                ActionListener.wrap(response::set, e -> Assert.fail(e.getMessage())));
+
+        Assert.assertNotNull("the create should have answered", response.get());
+        Assert.assertEquals(
+                response.get().getMessage(), RestStatus.CREATED, response.get().getStatus());
+        Assert.assertEquals(1, filterWrites.size());
+        Assert.assertEquals(
+                "draft",
+                MAPPER
+                        .readTree(filterWrites.get(0).source().utf8ToString())
+                        .path(Constants.KEY_SPACE)
+                        .path(Constants.KEY_NAME)
+                        .asText());
+        Assert.assertEquals(List.of("draft"), filterSearchSpaces);
+        Assert.assertFalse(
+                "no policy search should ask for DRAFT: " + policySearchSpaces,
+                policySearchSpaces.contains("DRAFT"));
     }
 }

@@ -302,7 +302,13 @@ public abstract class AbstractTransportUpdateActionSpaces
                                     return;
                                 }
                                 indexAndUpdateHash(
-                                        id, finalResourceNode, finalRawYaml, spaceName, index, spaceService, listener);
+                                        id,
+                                        finalResourceNode,
+                                        finalRawYaml,
+                                        space.toString(),
+                                        index,
+                                        spaceService,
+                                        listener);
                             },
                             e -> respondWithError(listener, id, e)));
 

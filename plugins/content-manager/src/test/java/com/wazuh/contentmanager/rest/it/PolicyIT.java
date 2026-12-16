@@ -265,6 +265,40 @@ public class PolicyIT extends ContentManagerRestTestCase {
                 updatedMetadata.path(Constants.KEY_DATE).asText());
     }
 
+    /**
+     * Update the draft policy with the space name in upper case.
+     *
+     * <p>Verifies:
+     *
+     * <ul>
+     *   <li>Response status code is 200 OK.
+     *   <li>The draft policy is still found under its lowercase space name, with the update.
+     * </ul>
+     *
+     * @throws IOException On parsing or request error.
+     */
+    public void testPutPolicy_upperCaseSpace() throws IOException {
+        String integrationId = this.createIntegration("test-policy-update-upper-case-int");
+        String decoderId = this.createDecoder(integrationId);
+
+        List<String> currentIntegrations = this.getDraftPolicyIntegrations();
+        StringBuilder intListJson = new StringBuilder("[");
+        for (int i = 0; i < currentIntegrations.size(); i++) {
+            if (i > 0) intListJson.append(",");
+            intListJson.append("\"").append(currentIntegrations.get(i)).append("\"");
+        }
+        intListJson.append("]");
+
+        String payload = PolicyIT.getString(decoderId, intListJson);
+
+        Response response = this.makeRequest("PUT", PluginSettings.POLICY_URI + "/DRAFT", payload);
+        Assert.assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(response));
+
+        JsonNode draftPolicy = this.getPolicy("draft");
+        Assert.assertEquals(
+                decoderId, draftPolicy.path(Constants.KEY_DOCUMENT).path("root_decoder").asText());
+    }
+
     private static String getString(String decoderId, StringBuilder intListJson) {
         // spotless:off
         String payload = """

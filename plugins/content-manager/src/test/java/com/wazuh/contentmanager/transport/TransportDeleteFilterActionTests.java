@@ -38,6 +38,7 @@ import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -65,6 +66,7 @@ import com.wazuh.contentmanager.utils.Constants;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -95,6 +97,7 @@ public class TransportDeleteFilterActionTests extends OpenSearchTestCase {
     private final List<DeleteRequest> deletes = new ArrayList<>();
     private final List<ActionListener<DeleteResponse>> deleteListeners = new ArrayList<>();
     private final List<String> engineReloads = new ArrayList<>();
+    private final List<String> policySearchSpaces = new ArrayList<>();
 
     @Before
     @Override
@@ -140,9 +143,15 @@ public class TransportDeleteFilterActionTests extends OpenSearchTestCase {
         when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
         when(this.client.threadPool()).thenReturn(threadPool);
 
-        // Every policies search (draft-policy check, unlink, hash recalculation) finds the policy.
+        // Every policies search (draft-policy check, unlink, hash recalculation) finds the policy. The
+        // space a search asks for with a term is recorded.
         doAnswer(
                         invocation -> {
+                            SearchRequest request = invocation.getArgument(0);
+                            if (request.source().query() instanceof TermQueryBuilder term
+                                    && Constants.Q_SPACE_NAME.equals(term.fieldName())) {
+                                this.policySearchSpaces.add(String.valueOf(term.value()));
+                            }
                             SearchHit hit =
                                     new SearchHit(0, POLICY_ID, Collections.emptyMap(), Collections.emptyMap());
                             hit.sourceRef(new BytesArray(POLICY_SOURCE));
@@ -267,5 +276,30 @@ public class TransportDeleteFilterActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.INTERNAL_SERVER_ERROR, responses.get(0).getStatus());
         Assert.assertEquals(List.of(ReloadEngineContentAction.NAME), this.engineReloads);
         verify(this.userOverridesService, never()).update(anyString(), any(), any());
+    }
+
+    /**
+     * A filter stored under the space name in upper case is deleted from its lowercase space: the
+     * unlink, the hash recalculation and the overrides use the name the policy is stored with.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAFilterStoredUnderAnUpperCaseSpaceIsDeletedFromItsLowercaseSpace() {
+        GetResponse inUpperCaseStandard = mock(GetResponse.class);
+        when(inUpperCaseStandard.isExists()).thenReturn(true);
+        when(inUpperCaseStandard.getSourceAsMap())
+                .thenReturn(Map.of(Constants.KEY_SPACE, Map.of(Constants.KEY_NAME, "STANDARD")));
+        ActionFuture<GetResponse> inUpperCaseStandardFuture = mock(ActionFuture.class);
+        when(inUpperCaseStandardFuture.actionGet()).thenReturn(inUpperCaseStandard);
+        when(this.client.get(any(GetRequest.class))).thenReturn(inUpperCaseStandardFuture);
+
+        List<ContentResponse> responses = this.execute();
+
+        this.deleteListeners.get(0).onResponse(mock(DeleteResponse.class));
+
+        Assert.assertEquals(1, responses.size());
+        Assert.assertEquals(RestStatus.OK, responses.get(0).getStatus());
+        Assert.assertEquals(List.of("draft", "standard"), this.policySearchSpaces);
+        Assert.assertEquals(List.of(ReloadEngineContentAction.NAME), this.engineReloads);
+        verify(this.userOverridesService).update(eq("standard"), any(), any());
     }
 }
