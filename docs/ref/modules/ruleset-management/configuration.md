@@ -13,7 +13,7 @@ The Ruleset Management plugin is configured through settings in `opensearch.yml`
 - **`plugins.security_analytics.alert_history_rollover_period`** (Time, default `12h`) — how often the alert history rollover job runs.
 - **`plugins.security_analytics.auto_correlations_enabled`** (Boolean, default `false`) — automatically generate correlation rules from new findings.
 - **`plugins.security_analytics.correlation.detector_cache_ttl`** (Time, default `5m`) — TTL for the in-memory monitor-id to detector cache. Set to `0s` to disable the cache.
-- **`plugins.security_analytics.correlation.events_backpressure.enabled`** (Boolean, default `true`) — write-block the events indices when the correlation backlog fills, so ingestion pauses and the backlog drains instead of the node running out of memory.
+- **`plugins.security_analytics.correlation.events_backpressure.enabled`** (Boolean, default `false`) — write-block the events indices when the correlation backlog fills, until it drains to `low_watermark_percent`. The backlog is bounded with the block on or off, so the block is not what keeps the node from running out of memory.
 - **`plugins.security_analytics.correlation.events_backpressure.high_watermark_percent`** (Integer, default `100`, range 1–100) — backlog level, as a percent of `correlation.max_pending_findings`, at or above which the events indices are write-blocked.
 - **`plugins.security_analytics.correlation.events_backpressure.low_watermark_percent`** (Integer, default `60`, range 0–99) — backlog level, as a percent of `correlation.max_pending_findings`, at or below which a node no longer needs the events-index write block. The block is lifted once no node needs it.
 - **`plugins.security_analytics.correlation.max_in_flight_findings`** (Integer, default `50`, range 1–1000) — maximum number of correlation pipelines running concurrently.
@@ -138,7 +138,7 @@ plugins.security_analytics.enriched_findings_rule_cache_max_size: 10000
 
 ### Overload protection and enrichment throughput
 
-Under sustained load, doc-level monitors publish findings faster than correlation and enrichment can process them. These settings bound that work so the node sheds or pauses load instead of running out of memory, and tune how efficiently the enrichment pipeline writes `wazuh-findings-v5-*`.
+Under sustained load, doc-level monitors publish findings faster than correlation and enrichment can process them. These settings bound that work so the node sheds load instead of running out of memory, and tune how efficiently the enrichment pipeline writes `wazuh-findings-v5-*`.
 
 ```yaml
 # opensearch.yml
@@ -148,8 +148,8 @@ plugins.security_analytics.correlation.max_pending_findings: 10000
 # Bound the findings waiting for enrichment
 plugins.security_analytics.enriched_findings_max_pending: 100000
 
-# Pause ingestion when the backlog fills, resume when it drains
-plugins.security_analytics.correlation.events_backpressure.enabled: true
+# Optionally, pause ingestion when the backlog fills and resume when it drains
+plugins.security_analytics.correlation.events_backpressure.enabled: false
 plugins.security_analytics.correlation.events_backpressure.high_watermark_percent: 100
 plugins.security_analytics.correlation.events_backpressure.low_watermark_percent: 60
 
@@ -164,8 +164,9 @@ plugins.security_analytics.enriched_findings_rule_cache_max_size: 10000
 Correlation and enrichment are bounded separately, because enrichment is what writes the finding to `wazuh-findings-v5-*`. A finding is handed to enrichment before it waits for a correlation slot:
 
 - `correlation.max_pending_findings` caps how many findings may wait for a free correlation slot (the slots themselves are limited by `correlation.max_in_flight_findings`). A detector run publishes all its findings at once, so a large run can fill the backlog: the findings that do not fit skip correlation only, and the first of them and every 10000th are logged as `Correlation queue capacity reached`.
-- With `events_backpressure.enabled`, the plugin also write-blocks the events indices when the backlog of a node reaches `high_watermark_percent`, so no new events are indexed and the backlog can drain. The block applies to the whole cluster, so it stays until the backlog of every node is back at `low_watermark_percent`, and a node whose backlog is still above it blocks an events index again if it finds it unblocked, such as the new write index of a rollover. The block cannot stop a detector run that is already publishing its findings.
+- With `events_backpressure.enabled` set to `true`, the plugin also write-blocks the events indices when the backlog of a node reaches `high_watermark_percent`, so no new events are indexed and the backlog can drain. The block applies to the whole cluster, so it stays until the backlog of every node is back at `low_watermark_percent`, and a node whose backlog is still above it blocks an events index again if it finds it unblocked, such as the new write index of a rollover. The block cannot stop a detector run that is already publishing its findings. It is off by default because the backlog is bounded without it and the block costs events: the Wazuh Manager keeps the events the block rejects and sends them again, and discards new events once its own queue is full. With the block off, no event is rejected for the backlog and the findings of every event arrive: more of them skip correlation, and under a sustained overload the findings waiting for enrichment can reach `enriched_findings_max_pending`.
 - Every index the plugin blocks also gets the `index.security_analytics.events_backpressure_block` setting, and the plugin only lifts blocks with that setting, so a write block set by hand stays in place. If the node that needs the block stops or crashes, the elected cluster manager lifts the block once no node in the cluster needs it.
+- A write block without that setting is never removed by the plugin. One applied by a 5.0.0 node has none, so if a node was stopped for the upgrade while the block was in place, check `GET wazuh-events-v5-*/_settings/index.blocks.write` afterwards and remove the leftover block by setting `index.blocks.write` to `null` on those indices.
 - `enriched_findings_max_pending` caps how many findings may wait for enrichment. It is the only one of these limits that loses findings: past it, findings are refused and logged as `Enrichment queue capacity reached` at `ERROR`.
 
 The enrichment throughput settings shape the load the pipeline puts on the cluster: `enrich_batch_size` findings are drained per in-flight permit and their source events are fetched in one combined MultiGet; enriched documents are buffered and written in bulks of `bulk_size`, flushed at least every `flush_interval` seconds; `max_in_flight` bounds the concurrent enrichment chains; and `rule_cache_max_size` bounds the in-memory rule-metadata cache.
