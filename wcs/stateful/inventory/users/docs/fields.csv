@@ -24,7 +24,7 @@ ECS_Version,Indexed,Field_Set,Field,Type,Level,Normalization,Example,Description
 9.1.0,true,user,user.password.expiration_date,date,custom,,,Password expiration date (epoch).
 9.1.0,true,user,user.password.hash_algorithm,keyword,custom,,,Algorithm used to hash the password.
 9.1.0,true,user,user.password.inactive_days,integer,custom,,,Number of days of inactivity before disabling the password.
-9.1.0,true,user,user.password.last_change,integer,custom,,,Days since epoch when password was last changed.
+9.1.0,true,user,user.password.last_change,date,custom,,,Date and time when the password was last changed.
 9.1.0,true,user,user.password.last_set_time,date,custom,,,Time the password was last set (epoch).
 9.1.0,true,user,user.password.max_days_between_changes,integer,custom,,,Maximum days between password changes.
 9.1.0,true,user,user.password.min_days_between_changes,integer,custom,,,Minimum days between password changes.

@@ -174,7 +174,7 @@
                   "type": "integer"
                 },
                 "last_change": {
-                  "type": "integer"
+                  "type": "date"
                 },
                 "last_set_time": {
                   "type": "date"
