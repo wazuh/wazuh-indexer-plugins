@@ -98,8 +98,8 @@ public class TransportUpdatePolicyAction
 
         try {
             // Extract and validate space parameter
-            String spaceName = request.getSpace();
-            if (!Space.DRAFT.equals(spaceName) && !Space.STANDARD.equals(spaceName)) {
+            String requestedSpace = request.getSpace();
+            if (!Space.DRAFT.equals(requestedSpace) && !Space.STANDARD.equals(requestedSpace)) {
                 listener.onResponse(
                         new MessageStatusResponse(
                                 String.format(
@@ -109,6 +109,8 @@ public class TransportUpdatePolicyAction
                                 RestStatus.BAD_REQUEST));
                 return;
             }
+            // Matched in any letter case, but stored and searched in lowercase.
+            String spaceName = Space.fromValue(requestedSpace).toString();
 
             // 2. Validate request content
             JsonNode jsonContent;

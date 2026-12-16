@@ -182,6 +182,11 @@ public class TransportLogtestNormalizationActionTests extends OpenSearchTestCase
         Assert.assertEquals("ALL", payload.get(Constants.KEY_TRACE_LEVEL).asText());
     }
 
+    public void testDoExecute_upperCaseSpaceReachesTheEngineInLowercase() {
+        ObjectNode payload = this.executeAndCaptureEnginePayload("{\"space\":\"TEST\"}");
+        Assert.assertEquals("test", payload.get(Constants.KEY_SPACE).asText());
+    }
+
     /** Runs a request and returns the payload the transport action handed to the Engine. */
     @SuppressWarnings("unchecked")
     private ObjectNode executeAndCaptureEnginePayload(String body) {
