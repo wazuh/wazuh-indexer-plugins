@@ -43,6 +43,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -64,6 +65,8 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.wazuh.contentmanager.cti.catalog.model.Operation;
@@ -76,8 +79,10 @@ import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import org.mockito.stubbing.OngoingStubbing;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -1704,5 +1709,162 @@ public class ContentIndexTests extends OpenSearchTestCase {
         Assert.assertEquals(2, sent.size());
         // The topology schedule opens at 5 s, not the shed schedule's 1 s.
         Assert.assertTrue("elapsed was " + elapsedMs + "ms", elapsedMs >= 5000);
+    }
+
+    // ---------------------------------------------------------------------
+    // A request that has not answered within the client timeout is still in
+    // flight: it is waited for again, never sent a second time.
+    // ---------------------------------------------------------------------
+
+    /**
+     * Builds the future of a request that answers late: the first {@code timeouts} waits for it run
+     * out, and the next one returns the response.
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> ActionFuture<T> lateFuture(int timeouts, T response) throws Exception {
+        ActionFuture<T> future = mock(ActionFuture.class);
+        OngoingStubbing<T> stubbing = when(future.get(anyLong(), any(TimeUnit.class)));
+        for (int i = 0; i < timeouts; i++) {
+            stubbing = stubbing.thenThrow(new TimeoutException("Timeout waiting for task."));
+        }
+        stubbing.thenReturn(response);
+        return future;
+    }
+
+    /** Builds the future of a request that never answers: every wait for it runs out. */
+    @SuppressWarnings("unchecked")
+    private static <T> ActionFuture<T> unansweredFuture() throws Exception {
+        ActionFuture<T> future = mock(ActionFuture.class);
+        when(future.get(anyLong(), any(TimeUnit.class)))
+                .thenThrow(new TimeoutException("Timeout waiting for task."));
+        return future;
+    }
+
+    /** Stubs the stored rule R1 that a single update reads. */
+    private void stubStoredRule() {
+        when(this.getResponse.isExists()).thenReturn(true);
+        when(this.getResponse.getSourceAsBytesRef())
+                .thenReturn(
+                        new BytesArray("{\"type\":\"rule\",\"document\":{\"id\":\"R1\",\"title\":\"Rule\"}}"));
+    }
+
+    /**
+     * The read of a single update that has not answered in time is waited for again and the update
+     * completes, with a WARN for the extra wait and no ERROR.
+     */
+    public void testUpdate_WaitsAgainForAReadThatHasNotAnswered() throws Exception {
+        this.stubStoredRule();
+        ActionFuture<GetResponse> getFuture = ContentIndexTests.lateFuture(1, this.getResponse);
+        when(this.client.get(any(GetRequest.class))).thenReturn(getFuture);
+        PlainActionFuture<IndexResponse> indexFuture = PlainActionFuture.newFuture();
+        indexFuture.onResponse(this.indexResponse);
+        when(this.client.index(any(IndexRequest.class))).thenReturn(indexFuture);
+
+        try (CapturingAppender logs = CapturingAppender.attach(ContentIndex.class)) {
+            this.contentIndex.update(
+                    "R1", List.of(new Operation("replace", "/document/title", null, "Updated")), 10L);
+
+            Assert.assertEquals(
+                    List.of("The read of document [R1] has not answered after 10s; waiting again (1/3)."),
+                    logs.messages(Level.WARN));
+            Assert.assertEquals(0L, logs.count(Level.ERROR));
+        }
+        verify(this.client).get(any(GetRequest.class));
+        verify(getFuture, times(2)).get(anyLong(), any(TimeUnit.class));
+        verify(this.client).index(any(IndexRequest.class));
+    }
+
+    /** The write of a single update that has not answered in time is waited for, not sent again. */
+    public void testUpdate_WaitsAgainForAWriteWithoutSendingItTwice() throws Exception {
+        this.stubStoredRule();
+        PlainActionFuture<GetResponse> getFuture = PlainActionFuture.newFuture();
+        getFuture.onResponse(this.getResponse);
+        when(this.client.get(any(GetRequest.class))).thenReturn(getFuture);
+        ActionFuture<IndexResponse> indexFuture = ContentIndexTests.lateFuture(1, this.indexResponse);
+        when(this.client.index(any(IndexRequest.class))).thenReturn(indexFuture);
+
+        this.contentIndex.update(
+                "R1", List.of(new Operation("replace", "/document/title", null, "Updated")), 10L);
+
+        verify(this.client).get(any(GetRequest.class));
+        verify(this.client).index(any(IndexRequest.class));
+        verify(indexFuture, times(2)).get(anyLong(), any(TimeUnit.class));
+    }
+
+    /** The MultiGet that opens a batch is waited for again when it has not answered in time. */
+    public void testBatchUpdate_WaitsAgainForAMultiGetThatHasNotAnswered() throws Exception {
+        ActionFuture<MultiGetResponse> mgetFuture =
+                ContentIndexTests.lateFuture(1, ContentIndexTests.multiGetResponseFor("R1"));
+        when(this.client.multiGet(any(MultiGetRequest.class))).thenReturn(mgetFuture);
+        this.stubSyncBulkResponses(
+                ContentIndexTests.bulkResponseWith(ContentIndexTests.successItem(0)));
+
+        long result = this.contentIndex.batchUpdate(ContentIndexTests.updateTasks("R1"));
+
+        Assert.assertEquals(100L, result);
+        verify(this.client).multiGet(any(MultiGetRequest.class));
+        verify(mgetFuture, times(2)).get(anyLong(), any(TimeUnit.class));
+    }
+
+    /** The bulk of a batch that has not answered in time is waited for, not sent again. */
+    public void testBatchUpdate_WaitsAgainForABulkWithoutSendingItTwice() throws Exception {
+        this.stubMultiGet("R1");
+        ActionFuture<BulkResponse> bulkFuture =
+                ContentIndexTests.lateFuture(
+                        1, ContentIndexTests.bulkResponseWith(ContentIndexTests.successItem(0)));
+        when(this.client.bulk(any(BulkRequest.class))).thenReturn(bulkFuture);
+
+        long result = this.contentIndex.batchUpdate(ContentIndexTests.updateTasks("R1"));
+
+        Assert.assertEquals(100L, result);
+        verify(this.client).bulk(any(BulkRequest.class));
+        verify(bulkFuture, times(2)).get(anyLong(), any(TimeUnit.class));
+    }
+
+    /**
+     * A request that is still unanswered once the shed retry budget of waits is spent fails the batch
+     * with the timeout, and it was sent only once.
+     */
+    public void testBatchUpdate_FailsOnceTheWaitBudgetIsSpent() throws Exception {
+        this.stubMultiGet("R1");
+        ActionFuture<BulkResponse> bulkFuture = ContentIndexTests.unansweredFuture();
+        when(this.client.bulk(any(BulkRequest.class))).thenReturn(bulkFuture);
+
+        try (CapturingAppender logs = CapturingAppender.attach(ContentIndex.class)) {
+            TimeoutException e =
+                    LuceneTestCase.expectThrows(
+                            TimeoutException.class,
+                            () -> this.contentIndex.batchUpdate(ContentIndexTests.updateTasks("R1")));
+
+            Assert.assertEquals("Timeout waiting for task.", e.getMessage());
+            verify(this.client).bulk(any(BulkRequest.class));
+            // The first wait plus three more.
+            verify(bulkFuture, times(4)).get(anyLong(), any(TimeUnit.class));
+            Assert.assertEquals(3L, logs.count(Level.WARN));
+        }
+    }
+
+    /** With a shed retry budget of zero a request is waited for once, as before. */
+    public void testBatchUpdate_WaitsOnceWhenTheBudgetIsZero() throws Exception {
+        PluginSettings.resetForTesting();
+        PluginSettings.getInstance(
+                Settings.builder().put("plugins.content_manager.bulk.retry.shed.max_retries", 0).build());
+        try {
+            ContentIndex index = new ContentIndex(this.client, INDEX_NAME, MAPPINGS_PATH);
+            this.stubMultiGet("R1");
+            ActionFuture<BulkResponse> bulkFuture = ContentIndexTests.unansweredFuture();
+            when(this.client.bulk(any(BulkRequest.class))).thenReturn(bulkFuture);
+
+            try (CapturingAppender logs = CapturingAppender.attach(ContentIndex.class)) {
+                LuceneTestCase.expectThrows(
+                        TimeoutException.class, () -> index.batchUpdate(ContentIndexTests.updateTasks("R1")));
+
+                verify(bulkFuture).get(anyLong(), any(TimeUnit.class));
+                Assert.assertEquals(0L, logs.count(Level.WARN));
+            }
+        } finally {
+            PluginSettings.resetForTesting();
+            PluginSettings.getInstance(Settings.EMPTY);
+        }
     }
 }
