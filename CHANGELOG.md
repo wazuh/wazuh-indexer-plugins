@@ -19,5 +19,6 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#1897](https://github.com/wazuh/wazuh-indexer-plugins/issues/1897) | Fix Content Manager requests with a space name in upper or mixed case failing with 500 or moving the filter out of its space |
 
 ## Prior versions
