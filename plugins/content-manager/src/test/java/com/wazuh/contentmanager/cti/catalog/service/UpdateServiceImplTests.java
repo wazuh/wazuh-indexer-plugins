@@ -40,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
 import com.wazuh.contentmanager.cti.catalog.client.ApiClient;
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
@@ -923,6 +924,25 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
                                 message ->
                                         message.startsWith("Failed to")
                                                 || message.startsWith("Error during")));
+    }
+
+    /**
+     * A failure without a message, such as a wait for the cluster that ran out, is logged with its
+     * class, so the lines do not end in {@code null}.
+     */
+    public void testUpdate_FailureWithoutAMessageIsLoggedWithItsClass() throws Exception {
+        UpdateLogs logs = this.logsOfFailedUpdate(new TimeoutException(), new TimeoutException());
+
+        Assert.assertEquals(logs.errors().toString(), 3, logs.errors().size());
+        UpdateServiceImplTests.assertEachLoggedOnce(
+                logs.errors(),
+                "Failed to apply offset [102]",
+                "Failed to persist failure checkpoint at offset [101]",
+                "Error during content update");
+        for (String error : logs.errors()) {
+            Assert.assertTrue(error, error.endsWith(": java.util.concurrent.TimeoutException"));
+            Assert.assertFalse(error, error.endsWith(": null"));
+        }
     }
 
     /** Unwraps the chain update() wraps a failure in, so a test can assert on the original message. */

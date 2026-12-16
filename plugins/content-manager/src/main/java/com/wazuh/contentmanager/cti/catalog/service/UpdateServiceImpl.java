@@ -235,7 +235,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
             log.info(Constants.I_LOG_UPDATE_CONSUMER_SUCCESS, this.consumerType, lastAppliedOffset);
             return true;
         } catch (Exception e) {
-            log.log(NodeShutdown.levelFor(e, Level.ERROR), Constants.E_LOG_UPDATE_FAILED, e.getMessage());
+            log.log(NodeShutdown.levelFor(e, Level.ERROR), Constants.E_LOG_UPDATE_FAILED, e.toString());
             throw new RuntimeException("Update failed for consumer [" + this.consumerType + "]", e);
         }
     }
@@ -408,15 +408,10 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                     patchException.getOffset(),
                     Offset.Type.UPDATE,
                     patchException.getId(),
-                    e.getMessage());
+                    e.toString());
         } else {
             log.log(
-                    level,
-                    Constants.E_LOG_UPDATE_APPLY_OFFSET_FAILED,
-                    offset,
-                    type,
-                    resource,
-                    e.getMessage());
+                    level, Constants.E_LOG_UPDATE_APPLY_OFFSET_FAILED, offset, type, resource, e.toString());
         }
     }
 
@@ -453,7 +448,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                         NodeShutdown.levelFor(ce, Level.ERROR),
                         "Failed to persist failure checkpoint at offset [{}]: {}",
                         lastAppliedOffset,
-                        ce.getMessage());
+                        ce.toString());
             }
         }
     }
