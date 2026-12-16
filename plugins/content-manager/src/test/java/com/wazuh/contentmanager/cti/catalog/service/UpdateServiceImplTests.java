@@ -39,6 +39,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +48,7 @@ import com.wazuh.contentmanager.cti.catalog.client.ApiClient;
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
+import com.wazuh.contentmanager.cti.catalog.model.SkippedChanges;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
@@ -983,4 +985,152 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
         return String.valueOf(cause.getMessage());
     }
 
+
+    private static final String IOC_CONSUMER_TYPE = "cti:catalog:consumer:iocs";
+
+    // spotless:off
+    private static final String IOC_UPDATES =
+        """
+            {
+              "data": [
+                { "offset": 11, "resource": "ioc-1", "type": "UPDATE",
+                  "operations": [ { "op": "replace", "path": "/document/name", "value": "a" } ] },
+                { "offset": 12, "resource": "ioc-missing", "type": "UPDATE",
+                  "operations": [ { "op": "remove", "path": "/document/tags" } ] },
+                { "offset": 13, "resource": "ioc-2", "type": "UPDATE",
+                  "operations": [ { "op": "replace", "path": "/document/name", "value": "b" } ] }
+              ]
+            }""";
+    // spotless:on
+
+    /**
+     * Builds an update service for a single-index consumer, as the IoC and vulnerabilities ones are,
+     * whose stored document is {@code storedConsumer}.
+     */
+    private UpdateServiceImpl iocUpdateService(
+            ContentIndex iocIndex, boolean skipMissingUpdateTargets, String storedConsumer)
+            throws Exception {
+        when(this.apiClient.getChanges(anyString(), anyLong(), anyLong()))
+                .thenReturn(
+                        SimpleHttpResponse.create(
+                                200, IOC_UPDATES.getBytes(StandardCharsets.UTF_8), ContentType.APPLICATION_JSON));
+        when(this.consumersIndex.getConsumer(IOC_CONSUMER_TYPE)).thenReturn(this.getResponse);
+        when(this.getResponse.isExists()).thenReturn(true);
+        when(this.getResponse.getSourceAsString()).thenReturn(storedConsumer);
+        return new UpdateServiceImpl(
+                "t1-iocs-5",
+                "public-iocs-5",
+                IOC_CONSUMER_TYPE,
+                CONSUMER_URI,
+                this.apiClient,
+                this.consumersIndex,
+                Map.of(Constants.KEY_IOCS, iocIndex),
+                skipMissingUpdateTargets);
+    }
+
+    /**
+     * Issue #1712: an update whose document does not exist is skipped with a warning naming its
+     * offset and resource, the rest of the changes apply, the update completes, and the checkpoint
+     * records the skipped offset next to the ones already recorded in the consumer document.
+     */
+    public void testUpdate_SkipsAnUpdateOfAMissingDocument() throws Exception {
+        ContentIndex iocIndex = org.mockito.Mockito.mock(ContentIndex.class);
+        when(iocIndex.batchUpdate(anyList(), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            List<ContentIndex.UpdateTask> tasks = invocation.getArgument(0);
+                            List<ContentIndex.UpdateTask> skipped = invocation.getArgument(1);
+                            tasks.stream().filter(t -> t.id().equals("ioc-missing")).forEach(skipped::add);
+                            return tasks.get(tasks.size() - 1).offset();
+                        });
+        UpdateServiceImpl service =
+                this.iocUpdateService(
+                        iocIndex,
+                        true,
+                        "{\"name\":\"public-iocs-5\",\"context\":\"t1-iocs-5\","
+                                + "\"type\":\"cti:catalog:consumer:iocs\",\"resource\":\"https://cti/iocs\","
+                                + "\"is_public\":true,\"local_offset\":10,\"remote_offset\":13,"
+                                + "\"skipped_changes\":{\"count\":1,\"offsets\":[5]}}");
+
+        try (CapturingAppender logs = CapturingAppender.attach(UpdateServiceImpl.class)) {
+            Assert.assertTrue(service.update(10, 13));
+
+            List<String> warnings = logs.messages(Level.WARN);
+            Assert.assertTrue(
+                    warnings.toString(),
+                    warnings.contains(
+                            "Skipping offset [12] of consumer [cti:catalog:consumer:iocs] (type=UPDATE,"
+                                    + " resource=ioc-missing): the document was not found."));
+            Assert.assertTrue(
+                    warnings.toString(), warnings.stream().anyMatch(w -> w.startsWith("Skipped [1] changes")));
+        }
+        verify(iocIndex, never()).batchUpdate(anyList());
+        ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
+        verify(this.consumersIndex).setConsumer(captor.capture(), eq(true));
+        LocalConsumer checkpoint = captor.getValue();
+        Assert.assertEquals(13, checkpoint.getLocalOffset());
+        Assert.assertEquals(new SkippedChanges(2, List.of(5L, 12L)), checkpoint.getSkippedChanges());
+    }
+
+    /**
+     * A consumer that does not skip, as the ruleset, keeps failing on an update of a missing document,
+     * through the batch call that does not skip.
+     */
+    public void testUpdate_WithoutSkippingAnUpdateOfAMissingDocumentFails() throws Exception {
+        ContentIndex iocIndex = org.mockito.Mockito.mock(ContentIndex.class);
+        when(iocIndex.batchUpdate(anyList()))
+                .thenThrow(new ContentIndex.PatchException("ioc-missing", 12L, "the document was not found", null));
+        UpdateServiceImpl service = this.iocUpdateService(iocIndex, false, "{}");
+
+        RuntimeException e = LuceneTestCase.expectThrows(RuntimeException.class, () -> service.update(10, 13));
+
+        Assert.assertTrue(e.getCause() instanceof ContentIndex.PatchException);
+        verify(iocIndex, never()).batchUpdate(anyList(), anyList());
+    }
+
+    /**
+     * A failed update persists the changes skipped before the failure with its checkpoint, so the
+     * next pass, which resumes from it, does not lose them.
+     */
+    public void testUpdate_FailureCheckpointKeepsTheSkippedChanges() throws Exception {
+        ContentIndex iocIndex = org.mockito.Mockito.mock(ContentIndex.class);
+        List<List<ContentIndex.UpdateTask>> batches = new ArrayList<>();
+        when(iocIndex.batchUpdate(anyList(), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            List<ContentIndex.UpdateTask> tasks = invocation.getArgument(0);
+                            batches.add(List.copyOf(tasks));
+                            if (tasks.stream().anyMatch(t -> t.id().equals("ioc-2"))) {
+                                throw new java.io.IOException("bulk failed");
+                            }
+                            List<ContentIndex.UpdateTask> skipped = invocation.getArgument(1);
+                            tasks.stream().filter(t -> t.id().equals("ioc-missing")).forEach(skipped::add);
+                            return tasks.get(tasks.size() - 1).offset();
+                        });
+        // Two changes per batch: [ioc-1, ioc-missing] applies, [ioc-2] fails.
+        PluginSettings.resetForTesting();
+        PluginSettings.getInstance(
+                Settings.builder().put("plugins.content_manager.update_sub_batch_size", 2).build());
+        try {
+            UpdateServiceImpl service =
+                    this.iocUpdateService(
+                            iocIndex,
+                            true,
+                            "{\"name\":\"public-iocs-5\",\"context\":\"t1-iocs-5\","
+                                    + "\"type\":\"cti:catalog:consumer:iocs\",\"resource\":\"https://cti/iocs\","
+                                    + "\"is_public\":true,\"local_offset\":10,\"remote_offset\":13}");
+
+            LuceneTestCase.expectThrows(RuntimeException.class, () -> service.update(10, 13));
+        } finally {
+            PluginSettings.resetForTesting();
+            PluginSettings.getInstance(Settings.EMPTY);
+        }
+
+        Assert.assertEquals(2, batches.size());
+        ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
+        verify(this.consumersIndex).setConsumer(captor.capture(), eq(true));
+        LocalConsumer checkpoint = captor.getValue();
+        Assert.assertEquals(12, checkpoint.getLocalOffset());
+        Assert.assertEquals(new SkippedChanges(1, List.of(12L)), checkpoint.getSkippedChanges());
+    }
 }

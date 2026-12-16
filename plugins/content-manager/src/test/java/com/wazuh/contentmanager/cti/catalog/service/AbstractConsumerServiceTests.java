@@ -37,6 +37,7 @@ import java.util.Map;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
 import com.wazuh.contentmanager.cti.catalog.model.RemoteConsumer;
+import com.wazuh.contentmanager.cti.catalog.model.SkippedChanges;
 import com.wazuh.contentmanager.cti.console.model.Plan;
 import com.wazuh.contentmanager.settings.PluginSettings;
 
@@ -365,6 +366,49 @@ public class AbstractConsumerServiceTests extends OpenSearchTestCase {
         LocalConsumer document = this.consumersIndex.documents.get(IOCS);
         assertEquals("failed 1150/1150", state(document));
         assertEquals(List.of("first", "second"), document.getPendingSyncPhases());
+    }
+
+    /**
+     * Issue #1712: the changes an update skipped stay in the document through the writes of the rest
+     * of the pass, which rebuild it from the stored one: the owed phases, their completion and the
+     * final status.
+     */
+    public void testPassKeepsTheSkippedChanges() {
+        this.consumer.owedPhases = List.of("first");
+        this.consumer.completesOwedPhases = true;
+        SkippedChanges skipped = new SkippedChanges(2, List.of(1010L, 1020L));
+        this.consumersIndex.put(
+                document(OPEN_IOCS, LocalConsumer.Status.READY, 1000, 1000).withSkippedChanges(skipped));
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+
+        this.consumer.synchronize(SyncPass.withPlan(null));
+
+        LocalConsumer document = this.consumersIndex.documents.get(IOCS);
+        assertEquals("ready 1150/1150", state(document));
+        assertEquals(List.of(), document.getPendingSyncPhases());
+        assertEquals(skipped, document.getSkippedChanges());
+        assertTrue(
+                this.consumersIndex.writes.stream()
+                        .flatMap(write -> write.documents().stream())
+                        .allMatch(written -> skipped.equals(written.getSkippedChanges())));
+    }
+
+    /**
+     * A snapshot load replaces the content, and with it the changes skipped on the content it
+     * replaces: the swapped consumer's document starts with none.
+     */
+    public void testSnapshotLoadClearsTheSkippedChanges() {
+        this.consumersIndex.put(
+                document(OPEN_IOCS, LocalConsumer.Status.READY, 900120, 900120)
+                        .withSkippedChanges(new SkippedChanges(1, List.of(900100L))));
+        this.consumer.setRemote(remote("pro-iocs", 803322, 777591));
+        SyncPass pass = SyncPass.withPlan(plan());
+        this.swap(pass);
+
+        this.consumer.synchronize(pass);
+
+        assertEquals(SyncPass.SwapOutcome.SWAPPED, pass.swapOutcome(IOCS));
+        assertTrue(this.consumersIndex.documents.get(IOCS).getSkippedChanges().isEmpty());
     }
 
     /** The owed phases are added to the ones already pending, which are kept. */

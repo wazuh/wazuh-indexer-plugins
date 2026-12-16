@@ -370,6 +370,14 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
         verify(overridesService, never()).apply(any(), any());
     }
 
+    /**
+     * Issue #1712: the ruleset's resources are linked, so an update of one missing from the content
+     * still fails the update rather than leaving a partial ruleset.
+     */
+    public void testDoesNotSkipUpdatesOfMissingDocuments() {
+        Assert.assertFalse(this.synchronizer.skipsUpdatesOfMissingDocuments());
+    }
+
     /** Tests that getMappings returns the expected index mappings. */
     public void testGetMappingsReturnsExpectedMappings() {
         Map<String, String> mappings = this.synchronizer.getMappings();

@@ -48,6 +48,16 @@
         }
       }
     },
+    "skipped_changes": {
+      "properties": {
+        "count": {
+          "type": "long"
+        },
+        "offsets": {
+          "type": "long"
+        }
+      }
+    },
     "updated_at": {
       "type": "date"
     },

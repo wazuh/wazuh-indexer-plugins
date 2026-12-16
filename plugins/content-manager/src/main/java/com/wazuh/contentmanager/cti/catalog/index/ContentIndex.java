@@ -722,6 +722,25 @@ public class ContentIndex {
      * @throws Exception If fetching or indexing fails.
      */
     public long batchUpdate(List<UpdateTask> tasks) throws Exception {
+        return this.batchUpdate(tasks, null);
+    }
+
+    /**
+     * Applies a batch of update tasks as {@link #batchUpdate(List)} does, except that the tasks of a
+     * document that does not exist are not applied: they are added to {@code skipped}, in batch
+     * order, and the rest of the batch is patched and indexed in the same requests. A change whose
+     * operations do not fit an existing document still fails the batch.
+     *
+     * @param tasks The update tasks to apply. Must not be empty.
+     * @param skipped Receives the tasks whose document does not exist, or {@code null} to fail the
+     *     batch on the first of them, as {@link #batchUpdate(List)} does.
+     * @return The offset of the last task of the batch, applied or skipped.
+     * @throws PatchException If a task's operations cannot be applied to its document, or, when
+     *     {@code skipped} is {@code null}, if a task's document does not exist. Nothing from the
+     *     batch is indexed, unless the size limit already flushed part of it.
+     * @throws Exception If fetching or indexing fails.
+     */
+    public long batchUpdate(List<UpdateTask> tasks, List<UpdateTask> skipped) throws Exception {
         long timeout = this.pluginSettings.getClientTimeout();
         long maxBytes = this.pluginSettings.getMaxBulkBytes();
 
@@ -749,6 +768,7 @@ public class ContentIndex {
         // as bytes: decoding the sources into strings copied every document twice and sized its
         // re-encoding for indexing at three bytes per character.
         Map<String, BytesReference> sources = new HashMap<>();
+        Set<String> missing = new HashSet<>();
         for (int i = 0; i < ids.size(); i++) {
             String id = ids.get(i);
             MultiGetItemResponse item = responses[i];
@@ -761,6 +781,10 @@ public class ContentIndex {
             }
             GetResponse getResp = item.getResponse();
             if (!getResp.isExists()) {
+                if (skipped != null) {
+                    missing.add(id);
+                    continue;
+                }
                 long offset =
                         tasks.stream().filter(t -> t.id().equals(id)).findFirst().orElseThrow().offset();
                 throw new PatchException(id, offset, "the document was not found", null);
@@ -774,6 +798,10 @@ public class ContentIndex {
         BulkRequest bulkRequest = new BulkRequest();
         for (int i = 0; i < tasks.size(); i++) {
             UpdateTask task = tasks.get(i);
+            if (missing.contains(task.id())) {
+                skipped.add(task);
+                continue;
+            }
             ObjectNode currentDoc = (ObjectNode) readSource(task.id(), sources.get(task.id()));
 
             // Idempotency guard: skip changes the document already holds, e.g. when a sub-batch that

@@ -122,6 +122,15 @@ public class ConsumerIocService extends AbstractConsumerService {
     }
 
     /**
+     * IoCs do not reference each other, so a change of one missing from the stored content is skipped
+     * and the rest are applied.
+     */
+    @Override
+    protected boolean skipsUpdatesOfMissingDocuments() {
+        return true;
+    }
+
+    /**
      * Stores the IOC type hashes and loads the IOCs into the Engine when the content changed, or when
      * a previous pass changed it but was cut before finishing this. The content change recorded
      * {@link #PHASE_IOC_LOAD} as pending, so a failure leaves it there for the next pass, and only a
