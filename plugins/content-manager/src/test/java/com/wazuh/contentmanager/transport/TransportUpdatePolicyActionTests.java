@@ -53,6 +53,7 @@ import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -696,5 +697,58 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
                 List.of("integration-one"), textValues(indexed.path(Constants.KEY_INTEGRATIONS)));
         Assert.assertEquals(List.of("filter-one"), textValues(indexed.path(Constants.KEY_FILTERS)));
         Assert.assertEquals(List.of("geo"), textValues(indexed.path(Constants.KEY_ENRICHMENTS)));
+    }
+
+    /**
+     * A space name in upper case is accepted, and the lookup, the stored document, the document id
+     * search and the hash recalculation all use the lowercase name every document is stored with.
+     */
+    @SuppressWarnings("unchecked")
+    public void testUpperCaseDraftSpaceIsUpdatedUnderItsLowercaseName() throws Exception {
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Map<String, Object>> l = invocation.getArgument(1);
+                            l.onResponse(this.currentDraftPolicy());
+                            return null;
+                        })
+                .when(this.spaceService)
+                .getPolicy(any(), any(ActionListener.class));
+
+        ActionListener<MessageStatusResponse> listener = mock(ActionListener.class);
+        this.action.doExecute(
+                mock(Task.class), new UpdatePolicyRequest("DRAFT", this.draftUpdateBody(null)), listener);
+
+        verify(listener).onResponse(argThat(response -> response.getStatus() == RestStatus.OK));
+        verify(this.spaceService).getPolicy(eq("draft"), any(ActionListener.class));
+        verify(this.spaceService)
+                .findDocumentIdAsync(
+                        eq(Constants.INDEX_POLICIES), eq("draft"), any(), any(ActionListener.class));
+        verify(this.spaceService).calculateAndUpdate(eq(List.of("draft")), any(ActionListener.class));
+
+        ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(this.client).index(captor.capture(), any(ActionListener.class));
+        JsonNode indexed = MAPPER.readTree(captor.getValue().source().utf8ToString());
+        Assert.assertEquals(
+                "draft", indexed.path(Constants.KEY_SPACE).path(Constants.KEY_NAME).asText());
+    }
+
+    /**
+     * A standard space name in mixed case recalculates the hash of the standard space, the change
+     * that reloads it into the Engine.
+     */
+    @SuppressWarnings("unchecked")
+    public void testMixedCaseStandardSpaceRecalculatesTheStandardHash() {
+        this.stubStandardPolicy(CTI_ENRICHMENTS);
+
+        ActionListener<MessageStatusResponse> listener = mock(ActionListener.class);
+        this.action.doExecute(
+                mock(Task.class),
+                new UpdatePolicyRequest(
+                        "Standard", TransportUpdatePolicyActionTests.standardUpdateBody(CTI_ENRICHMENTS)),
+                listener);
+
+        verify(listener).onResponse(argThat(response -> response.getStatus() == RestStatus.OK));
+        verify(this.spaceService)
+                .calculateAndUpdate(eq(List.of("standard")), any(ActionListener.class));
     }
 }
