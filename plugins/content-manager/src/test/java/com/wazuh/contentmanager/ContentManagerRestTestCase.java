@@ -668,6 +668,46 @@ public abstract class ContentManagerRestTestCase extends OpenSearchRestTestCase 
         this.makeRequest("POST", indexName + "/_refresh");
     }
 
+    /** A step of a test that talks to the cluster. */
+    @FunctionalInterface
+    protected interface ClusterStep {
+        void run() throws IOException;
+    }
+
+    /**
+     * Runs {@code step} with an index setting changed, and puts the previous value back afterwards,
+     * also when the step fails. The indices preserve their settings between tests.
+     *
+     * @param indexName the index, or the alias of one.
+     * @param setting the setting, e.g. {@code index.refresh_interval}.
+     * @param value the value during the step.
+     * @param step what to run.
+     * @throws IOException on communication error
+     */
+    protected void withIndexSetting(String indexName, String setting, String value, ClusterStep step)
+            throws IOException {
+        JsonNode current =
+                this.responseAsJson(
+                        this.makeRequest("GET", indexName + "/_settings/" + setting + "?flat_settings=true"));
+        // An index without the setting is left out of the response: an empty one means "not set".
+        Assert.assertTrue("at most one index behind " + indexName, current.size() <= 1);
+        JsonNode previous =
+                current.isEmpty()
+                        ? MAPPER.missingNode()
+                        : current.elements().next().path("settings").path(setting);
+        String restore =
+                previous.isMissingNode() ? "null" : MAPPER.writeValueAsString(previous.asText());
+        this.makeRequest(
+                "PUT",
+                indexName + "/_settings",
+                "{\"" + setting + "\":" + MAPPER.writeValueAsString(value) + "}");
+        try {
+            step.run();
+        } finally {
+            this.makeRequest("PUT", indexName + "/_settings", "{\"" + setting + "\":" + restore + "}");
+        }
+    }
+
     /**
      * Searches an index with the given query JSON.
      *

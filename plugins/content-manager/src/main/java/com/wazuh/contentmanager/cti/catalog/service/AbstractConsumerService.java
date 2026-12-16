@@ -228,6 +228,23 @@ public abstract class AbstractConsumerService {
         return Collections.emptyList();
     }
 
+    /**
+     * Returns whether an incremental update skips a change that updates a document missing from the
+     * stored content, instead of failing on it. Such a change fails the same way on every pass, so
+     * failing leaves the consumer stuck until CTI publishes a newer snapshot. Skipping is only safe
+     * for consumers whose documents do not reference each other, where one missing document cannot
+     * break the rest of the content. The default does not skip: the ruleset's resources are linked,
+     * and a partial update could leave a ruleset the Engine rejects.
+     *
+     * <p>A change that does not fit an existing document is never skipped: rebuilding the content
+     * from a newer snapshot recovers it.
+     *
+     * @return {@code true} to skip such changes, recording them in the consumer document.
+     */
+    protected boolean skipsUpdatesOfMissingDocuments() {
+        return false;
+    }
+
     /** Injects a {@link ConsumerService} instance, used by tests to provide a mock. */
     public void setConsumerService(ConsumerService consumerService) {
         this.consumerServiceOverride = consumerService;
@@ -440,7 +457,8 @@ public abstract class AbstractConsumerService {
                                     current.getLocalOffset(),
                                     remoteOffset != null ? remoteOffset : current.getRemoteOffset(),
                                     current.getPendingSyncPhases())
-                            .withUpdatedAt(updatedAt != null ? updatedAt : current.getUpdatedAt());
+                            .withUpdatedAt(updatedAt != null ? updatedAt : current.getUpdatedAt())
+                            .withSkippedChanges(current.getSkippedChanges());
             this.consumersIndex.setConsumer(updated);
             log.debug(Constants.D_LOG_CONSUMER_STATUS_SET, consumerType, status);
             if (updatedAt != null) {
@@ -557,7 +575,8 @@ public abstract class AbstractConsumerService {
                                     current.getLocalOffset(),
                                     current.getRemoteOffset(),
                                     phases)
-                            .withUpdatedAt(current.getUpdatedAt());
+                            .withUpdatedAt(current.getUpdatedAt())
+                            .withSkippedChanges(current.getSkippedChanges());
             this.consumersIndex.setConsumer(updated);
         } catch (Exception e) {
             log.warn(Constants.W_LOG_CONSUMER_PENDING_PHASES_FAILED, consumerType, e.getMessage());
@@ -601,7 +620,8 @@ public abstract class AbstractConsumerService {
                                     current.getLocalOffset(),
                                     current.getRemoteOffset(),
                                     pending)
-                            .withUpdatedAt(current.getUpdatedAt()));
+                            .withUpdatedAt(current.getUpdatedAt())
+                            .withSkippedChanges(current.getSkippedChanges()));
             log.debug(Constants.D_LOG_CONSUMER_PHASES_OWED_RECORDED, consumerType, pending);
         } catch (Exception e) {
             throw new IllegalStateException(
@@ -1500,7 +1520,8 @@ public abstract class AbstractConsumerService {
                         catalogUri,
                         new ApiClient(urlResolver),
                         this.consumersIndex,
-                        indicesMap);
+                        indicesMap,
+                        this.skipsUpdatesOfMissingDocuments());
         try {
             return updateService.update(fromOffset, toOffset);
         } finally {

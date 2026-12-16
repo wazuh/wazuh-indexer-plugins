@@ -40,11 +40,23 @@
           "wazuh.agent.id",
           "wazuh.agent.name",
           "wazuh.agent.version",
+          "wazuh.case.comments.author",
+          "wazuh.case.comments.comment",
+          "wazuh.case.description",
+          "wazuh.case.priority",
+          "wazuh.case.severity",
+          "wazuh.case.status",
+          "wazuh.case.tags",
+          "wazuh.case.title",
+          "wazuh.case.tlp",
+          "wazuh.case.user.name",
           "wazuh.cluster.name",
           "wazuh.cluster.node",
           "wazuh.schema.version"
-        ]
-      }
+        ],
+        "max_docvalue_fields_search": 100
+      },
+      "mapping.total_fields.limit": 1000
     }
   }
 }

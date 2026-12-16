@@ -122,6 +122,9 @@ Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_
 
 Repeat steps 1 to 3 above on all Wazuh indexer nodes before proceeding to the [post-upgrade actions](#post-upgrade-actions).
 
+> [!NOTE]
+> From 5.0 to 5.1, rules start to match whatever the case. While some nodes still run 5.0, avoid creating or updating detectors: a detector saved through an upgraded node does not run on the nodes that are not upgraded yet. Once every node runs 5.1, the indexer moves the custom detectors to the new matching on its own. The Standard detectors keep the previous matching until the Standard content is loaded again, while log test already uses the new one, so for a Standard rule the two can give different results until then.
+
 ## Automatic index upgrades
 
 Once the upgraded cluster elects a cluster manager, the Setup plugin brings every index it manages to the schema the new version ships, with no manual action: compatible mapping and settings changes are applied in place, a data stream whose change is breaking is rolled over, and a stateful index whose change is breaking is rebuilt. See [Schema upgrades](./modules/setup/architecture.md#schema-upgrades) for the mechanism.

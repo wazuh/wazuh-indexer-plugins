@@ -722,6 +722,25 @@ public class ContentIndex {
      * @throws Exception If fetching or indexing fails.
      */
     public long batchUpdate(List<UpdateTask> tasks) throws Exception {
+        return this.batchUpdate(tasks, null);
+    }
+
+    /**
+     * Applies a batch of update tasks as {@link #batchUpdate(List)} does, except that the tasks of a
+     * document that does not exist are not applied: they are added to {@code skipped}, in batch
+     * order, and the rest of the batch is patched and indexed in the same requests. A change whose
+     * operations do not fit an existing document still fails the batch.
+     *
+     * @param tasks The update tasks to apply. Must not be empty.
+     * @param skipped Receives the tasks whose document does not exist, or {@code null} to fail the
+     *     batch on the first of them, as {@link #batchUpdate(List)} does.
+     * @return The offset of the last task of the batch, applied or skipped.
+     * @throws PatchException If a task's operations cannot be applied to its document, or, when
+     *     {@code skipped} is {@code null}, if a task's document does not exist. Nothing from the
+     *     batch is indexed, unless the size limit already flushed part of it.
+     * @throws Exception If fetching or indexing fails.
+     */
+    public long batchUpdate(List<UpdateTask> tasks, List<UpdateTask> skipped) throws Exception {
         long timeout = this.pluginSettings.getClientTimeout();
         long maxBytes = this.pluginSettings.getMaxBulkBytes();
 
@@ -749,6 +768,7 @@ public class ContentIndex {
         // as bytes: decoding the sources into strings copied every document twice and sized its
         // re-encoding for indexing at three bytes per character.
         Map<String, BytesReference> sources = new HashMap<>();
+        Set<String> missing = new HashSet<>();
         for (int i = 0; i < ids.size(); i++) {
             String id = ids.get(i);
             MultiGetItemResponse item = responses[i];
@@ -761,6 +781,10 @@ public class ContentIndex {
             }
             GetResponse getResp = item.getResponse();
             if (!getResp.isExists()) {
+                if (skipped != null) {
+                    missing.add(id);
+                    continue;
+                }
                 long offset =
                         tasks.stream().filter(t -> t.id().equals(id)).findFirst().orElseThrow().offset();
                 throw new PatchException(id, offset, "the document was not found", null);
@@ -774,6 +798,10 @@ public class ContentIndex {
         BulkRequest bulkRequest = new BulkRequest();
         for (int i = 0; i < tasks.size(); i++) {
             UpdateTask task = tasks.get(i);
+            if (missing.contains(task.id())) {
+                skipped.add(task);
+                continue;
+            }
             ObjectNode currentDoc = (ObjectNode) readSource(task.id(), sources.get(task.id()));
 
             // Idempotency guard: skip changes the document already holds, e.g. when a sub-batch that
@@ -926,14 +954,17 @@ public class ContentIndex {
     }
 
     /**
-     * Asynchronously deletes a document from the index.
+     * Asynchronously deletes a document from the index with {@link WriteRequest.RefreshPolicy#NONE},
+     * without waiting for the result: a failure is only logged.
+     *
+     * <p>Used by the catalog sync. A request that answers once the document is gone, and no longer
+     * found by searches, uses {@link #delete(String, ActionListener, WriteRequest.RefreshPolicy)}.
      *
      * @param id The ID of the document to delete.
      */
     public void delete(String id) {
-        this.client.delete(
-                new DeleteRequest(this.getWriteIndex(), id)
-                        .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE),
+        this.delete(
+                id,
                 new ActionListener<>() {
                     @Override
                     public void onResponse(DeleteResponse response) {
@@ -944,7 +975,29 @@ public class ContentIndex {
                     public void onFailure(Exception e) {
                         log.error(Constants.E_LOG_DELETE_DOCUMENT_FAILED, id, e.getMessage());
                     }
-                });
+                },
+                WriteRequest.RefreshPolicy.NONE);
+    }
+
+    /**
+     * Deletes a document from the index with the given refresh policy and notifies the listener once
+     * the delete has completed or failed.
+     *
+     * <p>With {@link WriteRequest.RefreshPolicy#IMMEDIATE} the listener is called once the delete is
+     * visible to searches on every copy of the shard, so a search right afterwards, such as the
+     * duplicate-title check of a create, no longer finds the document. A document that was already
+     * gone is not a failure: the response carries {@code NOT_FOUND}.
+     *
+     * @param id The ID of the document to delete.
+     * @param listener Notified with the delete response, or with the failure.
+     * @param refreshPolicy The refresh policy to apply after deleting.
+     */
+    public void delete(
+            String id,
+            ActionListener<DeleteResponse> listener,
+            WriteRequest.RefreshPolicy refreshPolicy) {
+        this.client.delete(
+                new DeleteRequest(this.getWriteIndex(), id).setRefreshPolicy(refreshPolicy), listener);
     }
 
     /**

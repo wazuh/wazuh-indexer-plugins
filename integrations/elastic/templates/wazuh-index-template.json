@@ -2475,6 +2475,14 @@
           }
         },
         {
+          "wcs_event_ingested": {
+            "path_match": "event.ingested",
+            "mapping": {
+              "type": "date"
+            }
+          }
+        },
+        {
           "wcs_event_kind": {
             "path_match": "event.kind",
             "mapping": {
@@ -20686,14 +20694,6 @@
             "mapping": {
               "ignore_above": 4096,
               "type": "keyword"
-            }
-          }
-        },
-        {
-          "wcs_event_ingested": {
-            "path_match": "event.ingested",
-            "mapping": {
-              "type": "date"
             }
           }
         }

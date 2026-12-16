@@ -49,6 +49,8 @@ public class Constants {
     public static final String S_201_ACCESS_TOKEN_RECEIVED = "Access token received successfully.";
     public static final String S_200_PERMISSION_CHECK_ALLOWED =
             "Permission check passed: security plugin disabled.";
+    public static final String S_200_CREDENTIALS_REMOVED = "Credentials removed";
+    public static final String S_200_NO_CREDENTIALS_TO_REMOVE = "No credentials to remove";
     public static final String E_400_INVALID_REQUEST_BODY = "Invalid request body.";
     public static final String E_400_MISSING_FIELD = "Missing [%s] field.";
     public static final String E_400_INVALID_FIELD_FORMAT = "Invalid '%s' format.";
@@ -108,6 +110,22 @@ public class Constants {
     public static final String E_400_PROMOTION_EMPTIES_DETECTORS =
             "This promotion would leave %d detectors without enabled rules: %s. "
                     + "Disable or delete them, or keep one of their rules enabled.";
+
+    public static final String E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE =
+            "Integration [%s] cannot be promoted with the title [%s] because %s in the '%s' space still "
+                    + "use its current title [%s]. %s, or keep the title.";
+
+    public static final String E_400_PROMOTION_RENAMES_LOG_TYPES_IN_USE =
+            "This promotion would change the title of %d integrations whose current title is still in "
+                    + "use in the '%s' space: %s. %s, or keep the titles.";
+
+    public static final String PROMOTION_RENAME_ADVICE_DETECTORS = "Delete those detectors";
+
+    public static final String PROMOTION_RENAME_ADVICE_RULES =
+            "Include the removal of those rules in the promotion";
+
+    public static final String PROMOTION_RENAME_ADVICE_BOTH =
+            "Delete those detectors, include the removal of those rules in the promotion";
     public static final String E_PROMOTION_SAP_REFUSED =
             "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
 
@@ -198,7 +216,9 @@ public class Constants {
             "The promotion was not applied: could not verify that it leaves every running detector "
                     + "with enabled rules (cause: %s).";
     public static final String E_DETECTOR_LOOKUP_TRUNCATED =
-            "Found %d enabled detectors, more than the %d that can be checked in one search.";
+            "Found %d detectors, more than the %d that can be checked in one search.";
+    public static final String E_RULE_LOOKUP_TRUNCATED =
+            "Found %d rules, more than the %d that can be checked in one search.";
     public static final String E_502_CTI_PLAN_UNAVAILABLE =
             "Unable to retrieve the subscription plan from the CTI Console. "
                     + "The registration is unchanged; try again later.";
@@ -238,6 +258,8 @@ public class Constants {
             "Resource {} [{}] not found in external service, continuing deletion.";
     public static final String W_LOG_DETECTOR_LOOKUP_FAILED =
             "Could not read detectors while validating promotion: {}";
+    public static final String W_LOG_RULE_LOOKUP_FAILED =
+            "Could not read Security Analytics rules while validating promotion: {}";
     public static final String E_LOG_DETECTOR_GUARD_FAILED =
             "Detector guard failed while validating promotion ({}): {}";
     public static final String D_LOG_SAP_SEND = "Sending {} [{}] with ID [{}] to Security Analytics.";
@@ -249,6 +271,8 @@ public class Constants {
             "{} {} could not be sent to Security Analytics for space [{}]: {}";
     public static final String I_LOG_ACCESS_TOKEN_REMOVED =
             "Access token removed successfully. Environment is now unregistered.";
+    public static final String I_LOG_NO_ACCESS_TOKEN_TO_REMOVE =
+            "No access token was stored, so there was nothing to remove.";
     public static final String I_LOG_ACCESS_TOKEN_SET =
             "Access token stored successfully. Registration will be confirmed on next plan retrieval.";
     public static final String I_LOG_ACCESS_TOKEN_EXPIRED_OR_INVALID =
@@ -745,6 +769,12 @@ public class Constants {
                     + " not be applied. The current content is kept.";
     public static final String I_LOG_CONTENT_RELOADED_FROM_SNAPSHOT =
             "Content of consumer [{}] rebuilt from the snapshot at offset [{}].";
+    public static final String W_LOG_UPDATE_SKIPPED_MISSING_DOCUMENT =
+            "Skipping offset [{}] of consumer [{}] (type={}, resource={}): the document was not found.";
+    public static final String W_LOG_UPDATE_SKIPPED_MISSING_DOCUMENTS_SUMMARY =
+            "Skipped [{}] changes of consumer [{}] whose document was not found ([{}] since the last"
+                    + " snapshot load). The newest offsets are listed in the skipped_changes field of"
+                    + " its .wazuh-cti-consumers document.";
     public static final String D_LOG_UPDATE_CHANGE_ALREADY_APPLIED =
             "Skipping offset [{}] for [{}]: the document is already at offset [{}].";
     public static final String W_LOG_UPDATE_NO_INDEX_FOR_TYPE = "No index mapped for type [{}]";
@@ -1138,6 +1168,9 @@ public class Constants {
     public static final String KEY_REMOTE_OFFSET = "remote_offset";
     public static final String KEY_UPDATED_AT = "updated_at";
     public static final String KEY_LAST_CHECKED_AT = "last_checked_at";
+    public static final String KEY_SKIPPED_CHANGES = "skipped_changes";
+    public static final String KEY_COUNT = "count";
+    public static final String KEY_OFFSETS = "offsets";
 
     // API request content fields
     public static final String KEY_TYPE = "type";

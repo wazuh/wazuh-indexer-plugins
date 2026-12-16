@@ -19,8 +19,10 @@ package com.wazuh.contentmanager.transport;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchStatusException;
+import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.tasks.Task;
@@ -248,28 +250,7 @@ public abstract class AbstractTransportDeleteAction
                 id,
                 integrationService,
                 ActionListener.wrap(
-                        v ->
-                                // 5. Delete from Index, gone from searches before the response
-                                index.delete(
-                                        id,
-                                        ActionListener.wrap(
-                                                deleted ->
-                                                        // 6. Hash Update (async)
-                                                        spaceService.calculateAndUpdate(
-                                                                List.of(Space.DRAFT.toString()),
-                                                                ActionListener.wrap(
-                                                                        changed -> {
-                                                                            log.info(
-                                                                                    Constants.I_LOG_SUCCESS,
-                                                                                    "Deleted",
-                                                                                    this.getResourceType(),
-                                                                                    id);
-                                                                            respond(
-                                                                                    listener,
-                                                                                    new RestResponse(id, RestStatus.OK.getStatus()));
-                                                                        },
-                                                                        e -> respondWithError(listener, id, e))),
-                                                e -> respondWithError(listener, id, e))),
+                        v -> deleteFromIndexStep(id, index, spaceService, listener),
                         e -> {
                             RestResponse classified = TransportActionHelper.classifyException(e);
                             if (classified != null) {
@@ -293,6 +274,101 @@ public abstract class AbstractTransportDeleteAction
                                     new RestResponse(
                                             Constants.E_500_INTERNAL_SERVER_ERROR,
                                             RestStatus.INTERNAL_SERVER_ERROR.getStatus()));
+                        }));
+    }
+
+    private void deleteFromIndexStep(
+            String id,
+            ContentIndex index,
+            SpaceService spaceService,
+            ActionListener<ContentResponse> listener) {
+        // 5. Delete from Index (async). Refreshed and awaited, so once the request is answered a
+        // search no longer finds the resource: the duplicate-title check of a create with the same
+        // title, for one. notifyOnce: the hash step must not run twice if a callback throws.
+        ActionListener<DeleteResponse> deleted =
+                ActionListener.notifyOnce(
+                        new ActionListener<>() {
+                            @Override
+                            public void onResponse(DeleteResponse response) {
+                                // A NOT_FOUND result means a concurrent request deleted it first: it is gone.
+                                this.hash(null);
+                            }
+
+                            @Override
+                            public void onFailure(Exception e) {
+                                this.hash(indexDeleteFailure(id, e));
+                            }
+
+                            private void hash(RestResponse deleteFailure) {
+                                try {
+                                    hashStep(id, spaceService, deleteFailure, listener);
+                                } catch (Exception e) {
+                                    if (deleteFailure != null) {
+                                        respond(listener, deleteFailure);
+                                    } else {
+                                        respondWithError(listener, id, e);
+                                    }
+                                }
+                            }
+                        });
+        try {
+            index.delete(id, deleted, WriteRequest.RefreshPolicy.IMMEDIATE);
+        } catch (Exception e) {
+            deleted.onFailure(e);
+        }
+    }
+
+    /**
+     * Logs an index delete failure and builds the response for it.
+     *
+     * <p>The external delete and the unlink from the parent have already been applied, so the
+     * resource is left in the index without its links. Repeating the DELETE completes it.
+     */
+    private RestResponse indexDeleteFailure(String id, Exception e) {
+        RestResponse classified = TransportActionHelper.classifyException(e);
+        if (classified != null) {
+            log.warn(
+                    Constants.E_LOG_FAILED_TO,
+                    "delete",
+                    this.getResourceType(),
+                    id,
+                    "from index: " + classified.getMessage());
+            return classified;
+        }
+        log.error(
+                Constants.E_LOG_FAILED_TO,
+                "delete",
+                this.getResourceType(),
+                id,
+                "from index: " + e.getMessage());
+        return new RestResponse(
+                Constants.E_500_INTERNAL_SERVER_ERROR, RestStatus.INTERNAL_SERVER_ERROR.getStatus());
+    }
+
+    private void hashStep(
+            String id,
+            SpaceService spaceService,
+            RestResponse deleteFailure,
+            ActionListener<ContentResponse> listener) {
+        // 6. Hash Update (async). Also after a failed index delete: the unlink from the parent has
+        // already changed the space.
+        spaceService.calculateAndUpdate(
+                List.of(Space.DRAFT.toString()),
+                ActionListener.wrap(
+                        changed -> {
+                            if (deleteFailure != null) {
+                                respond(listener, deleteFailure);
+                                return;
+                            }
+                            log.info(Constants.I_LOG_SUCCESS, "Deleted", this.getResourceType(), id);
+                            respond(listener, new RestResponse(id, RestStatus.OK.getStatus()));
+                        },
+                        e -> {
+                            if (deleteFailure != null) {
+                                respond(listener, deleteFailure);
+                                return;
+                            }
+                            respondWithError(listener, id, e);
                         }));
     }
 

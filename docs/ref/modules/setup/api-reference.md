@@ -20,6 +20,8 @@ Persists configuration settings to the `.wazuh-settings` index. Currently, it su
 - **`engine`** (Object, required) — Engine settings object.
 - **`engine.index_raw_events`** (Boolean, required) — whether the Engine indexes raw events into the `wazuh-events-raw-v5` data stream.
 
+Any other field, at the top level or inside `engine`, is rejected with a `400`.
+
 #### Example request
 
 ```bash
@@ -60,6 +62,15 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X PUT \
 }
 ```
 
+#### Example response (unknown field)
+
+```json
+{
+  "message": "Unknown field: 'engine.extra'.",
+  "status": 400
+}
+```
+
 #### Example response (settings updates disabled)
 
 ```json
@@ -72,7 +83,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X PUT \
 #### Status codes
 
 - **200** — settings updated successfully.
-- **400** — invalid request body, missing required fields, or wrong field type.
+- **400** — invalid request body, missing required fields, wrong field type, or unknown field.
 - **403** — settings updates are disabled on the node (`plugins.setup.settings_update.enabled` is `false`), which applies to every caller regardless of role, or the caller lacks the `plugin:wazuh/settings/write` cluster permission. See [Configuration](configuration.md).
 - **500** — internal server error (e.g., failed to persist settings to the index).
 

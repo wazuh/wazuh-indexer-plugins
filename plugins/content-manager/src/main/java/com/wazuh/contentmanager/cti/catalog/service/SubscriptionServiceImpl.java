@@ -18,6 +18,7 @@ package com.wazuh.contentmanager.cti.catalog.service;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.action.DocWriteResponse;
 import org.opensearch.core.action.ActionListener;
 
 import com.wazuh.contentmanager.cti.catalog.index.CredentialsIndex;
@@ -83,19 +84,24 @@ public class SubscriptionServiceImpl implements SubscriptionService {
     /**
      * Deletes the credentials document and clears the in-memory token after the CTI Console rejected
      * the token, then answers with the public plan.
+     *
+     * <p>The registration has just changed, so a failed public plan lookup is answered without a plan
+     * instead of as an outage: the answer must still tell that the instance is unregistered.
      */
     private void clearCredentialsAndGetPublicPlan(ActionListener<Plan> listener) {
         log.info(Constants.I_LOG_ACCESS_TOKEN_EXPIRED_OR_INVALID);
+        ActionListener<Plan> publicPlanListener =
+                ActionListener.wrap(listener::onResponse, e -> listener.onResponse(null));
         this.credentialsIndex.deleteDocument(
                 ActionListener.wrap(
                         deleteResponse -> {
                             PluginSettings.getInstance().setAccessToken(null);
-                            this.plansService.getPlan(listener);
+                            this.plansService.getPlan(publicPlanListener);
                         },
                         e -> {
                             log.warn("Failed to delete invalid credentials document: {}", e.getMessage());
                             PluginSettings.getInstance().setAccessToken(null);
-                            this.plansService.getPlan(listener);
+                            this.plansService.getPlan(publicPlanListener);
                         }));
     }
 
@@ -151,14 +157,27 @@ public class SubscriptionServiceImpl implements SubscriptionService {
                         listener::onFailure));
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Credentials count as removed only when the credentials document existed and was deleted. A
+     * missing credentials index, or an index without the document, means the environment was never
+     * registered, or was already unregistered. The in-memory token is cleared in every case.
+     */
     @Override
-    public void unregister(ActionListener<Void> listener) {
+    public void unregister(ActionListener<Boolean> listener) {
         this.credentialsIndex.deleteDocument(
                 ActionListener.wrap(
                         deleteResponse -> {
                             PluginSettings.getInstance().setAccessToken(null);
-                            log.info(Constants.I_LOG_ACCESS_TOKEN_REMOVED);
-                            listener.onResponse(null);
+                            boolean removed =
+                                    deleteResponse != null
+                                            && deleteResponse.getResult() == DocWriteResponse.Result.DELETED;
+                            log.info(
+                                    removed
+                                            ? Constants.I_LOG_ACCESS_TOKEN_REMOVED
+                                            : Constants.I_LOG_NO_ACCESS_TOKEN_TO_REMOVE);
+                            listener.onResponse(removed);
                         },
                         listener::onFailure));
     }

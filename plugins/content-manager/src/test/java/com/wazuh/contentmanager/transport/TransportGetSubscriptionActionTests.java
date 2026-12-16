@@ -318,6 +318,40 @@ public class TransportGetSubscriptionActionTests extends OpenSearchTestCase {
     }
 
     /**
+     * An unregistered instance that can't reach the CTI Console, such as an installation without
+     * Internet access, gets the same 502 as a registered one, not an answer without a plan that can't
+     * be told apart from a catalog that lists no public plan.
+     */
+    @SuppressWarnings("unchecked")
+    public void testUnregisteredInstanceThatCannotReachTheConsoleGets502() {
+        ApiClient client = mock(ApiClient.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<SimpleHttpResponse>>getArgument(0)
+                                    .onFailure(new java.net.SocketTimeoutException("Connect timed out"));
+                            return null;
+                        })
+                .when(client)
+                .getCatalogPlans(any(ActionListener.class));
+        CredentialsIndex credentialsIndex = mock(CredentialsIndex.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<Boolean>>getArgument(0).onResponse(false);
+                            return null;
+                        })
+                .when(credentialsIndex)
+                .exists(any(ActionListener.class));
+
+        String json =
+                TransportGetSubscriptionActionTests.execute(
+                        this.actionOverConsole(client, credentialsIndex));
+
+        Assert.assertEquals(
+                "{\"message\":\"" + Constants.E_502_CTI_PLAN_UNAVAILABLE + "\",\"status\":502}", json);
+    }
+
+    /**
      * A rejected token is cleared and the public plan is reported as before, without the environment
      * of the rejected registration.
      */

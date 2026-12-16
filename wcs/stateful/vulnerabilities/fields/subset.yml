@@ -48,6 +48,8 @@ fields:
     fields:
       agent:
         fields: "*"
+      case:
+        fields: "*"
       cluster:
         fields: "*"
       schema:

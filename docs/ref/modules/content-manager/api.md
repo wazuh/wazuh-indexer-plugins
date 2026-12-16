@@ -200,6 +200,8 @@ The response fields are produced by the security plugin and are therefore camelC
 
 Returns the current subscription status and active plan. For registered instances the plan comes from the authenticated CTI endpoint; for unregistered instances, the public plan is returned.
 
+If the public plan of an unregistered instance can't be fetched from the CTI Console, the response is a `502`, as for a registered instance. This is the answer of an installation without Internet access. The plan lookup waits at most `plugins.content_manager.cti.console.timeout` seconds to connect to each address of the CTI host, so a network that drops the packets gets this answer within that time per address.
+
 For registered instances, `message.environment` holds the whole answer of the CTI Console to `GET /api/v1/platform/environments/me`, such as the environment name, its registration date (`registered_at`), its plans and its subscriptions. It is passed through as received: fields are not renamed, filtered or reordered, `null` values are kept, and fields the CTI Console adds later appear without a plugin change. Values are kept as parsed JSON: strings, booleans, integers and `null` are returned exactly as received, while a decimal number is re-emitted from its parsed value, so `1.50` is returned as `1.5`. It comes from the same CTI Console request as the plan, is not stored, and is omitted for unregistered instances.
 
 > If the CTI Console rejects the stored token with `401` (expired or revoked), the credentials document is deleted automatically, the in-memory token is cleared, and the response falls back to the public plan as if the instance were unregistered.
@@ -290,7 +292,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X GET \
 
 - **200** — subscription status returned successfully.
 - **500** — internal error.
-- **502** — the instance is registered but its plan could not be fetched from the CTI Console. The stored token is kept; retry later.
+- **502** — the plan could not be fetched from the CTI Console. A registered instance keeps its stored token; retry later.
 
 ---
 
@@ -321,9 +323,11 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 }
 ```
 
+If no credentials are stored, for example because the environment was never registered, the deletion also answers `200`, with the message `No credentials to remove`.
+
 #### Status codes
 
-- **200** — credentials removed successfully.
+- **200** — credentials removed successfully, or there were none to remove.
 - **500** — internal error.
 
 ---
@@ -2475,7 +2479,19 @@ This check comes before the `409`: an `add` of an id the target space already ho
 
 Two rejections are answered on their own, before this check, so the missing ids are not listed with them: a policy `id` that does not match the source space policy (the policy is not part of this check), and a promotion into `custom` that would leave a detector without enabled rules. If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
 
-A preview requested right after a resource is deleted from the `draft` space can still list it until the index refreshes, and promoting that preview answers this `400`. Requesting the preview again a moment later fixes it.
+A promotion that changes the title of an integration while its current title is still in use in the target space is also refused with a `400`, once this check has passed and before anything is written. An integration's title is the name of its Security Analytics log type, and Security Analytics renames a log type only while no rule and no detector of that space use it:
+
+- **Rules:** rules of the target space filed under the current title (their `logsource.product`) block the rename, unless the same promotion removes them. The removals are applied before the rename. Include the removal of those rules in the promotion. Rule additions and updates are applied after the rename, so a rule this promotion moves to the new title still counts.
+- **Detectors:** in `custom`, a detector that runs on the current title blocks the rename, enabled or not. Delete it before promoting the new title.
+
+The message names the integration, both titles and what uses the current one:
+
+```json
+{
+  "message": "Integration [9e7a2f4c-1b3d-4e5f-8a6b-7c8d9e0f1a2b] cannot be promoted with the title [web-access-v2] because detectors [web-access-detector] in the 'custom' space still use its current title [web-access]. Delete those detectors, or keep the title.",
+  "status": 400
+}
+```
 
 #### Example request
 
