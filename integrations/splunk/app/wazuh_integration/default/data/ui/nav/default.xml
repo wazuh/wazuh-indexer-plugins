@@ -86,7 +86,7 @@
       <view name="wazuh_tsc_overview_dashboard_tab" />
       <view name="wazuh_tsc_pinned_agent_dashboard_tab" />
     </collection>
-    <view name="wazuh_events_overview" />
+    <view name="wazuh_events_overview" default="true" />
   </collection>
   <view name="search" />
   <view name="dashboards" />

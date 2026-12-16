@@ -369,13 +369,14 @@ def view(dash: Dashboard) -> str:
 
 def navigation() -> str:
     """Navigation menu of the app: the dashboards of every module of the Wazuh dashboard, the
-    events overview, then search."""
+    events overview, then search. The app opens on the events overview, which shows data for any
+    deployment: without a default view, Splunk opens the first one of the menu."""
     menus = {}
     for name, key, dash in WAZUH:
         menus.setdefault(dash.title.split(" - ")[1], []).append(name)
     items = "\n".join(f'    <collection label="{escape(label)}">\n' + "\n".join(f'      <view name="{n}" />' for n in names)
                       + "\n    </collection>" for label, names in menus.items())
-    return (f'<nav search_view="search">\n  <collection label="Dashboards">\n{items}\n    <view name="wazuh_events_overview" />\n'
+    return (f'<nav search_view="search">\n  <collection label="Dashboards">\n{items}\n    <view name="wazuh_events_overview" default="true" />\n'
             f'  </collection>\n  <view name="search" />\n  <view name="dashboards" />\n</nav>\n')
 
 
