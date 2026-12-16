@@ -25,7 +25,14 @@ The API takes the same fields as JSON, inside a `resource` object: see [Create S
 
 ## How a filter applies
 
-- **The filter's condition is added to the rule's condition.** The rule matches when `(<rule condition>) and (<filter condition>)` is true, as in pySigma. The filter author writes the negation: `condition: not selection`.
+- **The filter's condition is added to the rule's condition, as written.** The rule matches when `(<rule condition>) and (<filter condition>)` is true, as in pySigma, so the condition decides the effect:
+
+  | Filter condition | The rule matches |
+  |---|---|
+  | `not selection` | every event it matched before, except those that match the selection |
+  | `selection` | only the events it matched before that also match the selection |
+
+  The example above excludes the scanner with `not selection`. With `condition: selection` the same filter would keep only the scanner's requests.
 - **The rule is not modified.** It keeps its content, its hash and its CTI updates; the filter is applied again to each new version.
 - **Several filters can target one rule.** All of them apply.
 - **Deleting a filter restores the rule's original matching.**
@@ -52,7 +59,7 @@ A filter has the following fields:
 - **`logsource`** (Object, required) — the log source the filter applies to. Each key the filter sets (`product`, `category`, `service`) must have the same value in the rules it targets. An empty object fits any rule.
 - **`filter.rules`** (List of strings, required) — the ids of the rules the filter applies to, each listed once. A filter of a space can target the Standard rules and the rules of its own space. `rules: any` is not supported.
 - **Selections** (at least one) — named like rule selections, under `filter`, with the same fields, modifiers and forms as in a rule: an object of fields, or a list of keywords; a `null` value matches an event without the field. Names use letters, digits and underscores, and do not start with a digit. A filter has no `timeframe`: it applies to each event its rules match.
-- **`filter.condition`** (String, required) — a single `not` over the filter's selections, with no other `not` inside: `not selection`, `not 1 of sel*`, `not all of them` or `not (sel_a or sel_b)`. To exclude events that match either of two selections, write `not (a or b)`, not `not a and not b`. A condition without the `not` (`condition: selection`, the convention of the Sigma specification example) is rejected rather than applied inverted. As in a rule, `them` and a pattern that does not start with an underscore skip the selections whose name starts with one.
+- **`filter.condition`** (String, required) — a condition over the filter's selections, with the same grammar as a rule's condition and no aggregation (`|`): selections and selectors (`1 of sel*`, `all of them`) joined by `and` and `or`, negated with `not` and grouped with parentheses. It is applied as written (see [How a filter applies](#how-a-filter-applies)): for example, `not selection` or `not (sel_a or sel_b)` exclude events, and `selection` or `1 of sel*` keep only the events that match. As in a rule, `not` binds tighter than `and` and `or`, so `not a and b` negates `a` alone; and `them` and a pattern that does not start with an underscore skip the selections whose name starts with one.
 - **`enabled`** (Boolean, optional) — a disabled filter is not applied. Defaults to `true`.
 
 ## Validation
@@ -61,7 +68,7 @@ A filter is checked against every rule it targets when it is created or updated.
 
 - a target rule does not exist in the Standard space or in the filter's space, or is listed twice;
 - the filter's log source does not match a target rule;
-- the condition is not a single `not`, or refers to a selection the filter does not define;
+- the condition is not a valid condition (for example `selection and`, an unbalanced parenthesis or an aggregation), or refers to a selection the filter does not define;
 - the filter sets a `timeframe`;
 - a field is not part of the Wazuh Common Schema (WCS);
 - a target rule aggregates events (a `|` in its condition, or a `timeframe`);

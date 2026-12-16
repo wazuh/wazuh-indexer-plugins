@@ -130,6 +130,41 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
                 condition(SigmaFilterComposer.compose(rule, List.of(group))));
     }
 
+    /**
+     * The filter's condition is appended as written, as pySigma does: without a {@code not} the
+     * filter keeps only the events that match its selections.
+     */
+    public void testAConditionWithoutNotRestrictsTheRule() throws Exception {
+        JsonNode rule = rule(GIT);
+        JsonNode f = filter(F1, LS, "'selection':{'user.name':'adm'},'condition':'selection'");
+
+        assertEquals(
+                "(selection) and (" + P1 + "selection)",
+                condition(SigmaFilterComposer.compose(rule, List.of(f))));
+    }
+
+    /** Any well-formed condition over the filter's selections is accepted and kept as written. */
+    public void testAnyWellFormedConditionIsAppendedAsWritten() throws Exception {
+        JsonNode rule = rule(GIT);
+        String ab = "'a':{'user.name':'a'},'b':{'host.name':'b'},";
+        String[][] cases = {
+            {"not a and not b", "not " + P1 + "a and not " + P1 + "b"},
+            {"not a and b", "not " + P1 + "a and " + P1 + "b"},
+            {"not (a and not b)", "not (" + P1 + "a and not " + P1 + "b)"},
+            {"a or b", P1 + "a or " + P1 + "b"},
+            {"1 of them", "1 of " + P1 + "*"},
+            {"not not a", "not not " + P1 + "a"},
+            {"((a) and (b))", "((" + P1 + "a) and (" + P1 + "b))"},
+        };
+        for (String[] c : cases) {
+            JsonNode f = filter(F1, LS, ab + "'condition':'" + c[0] + "'");
+            assertEquals(
+                    c[0],
+                    "(selection) and (" + c[1] + ")",
+                    condition(SigmaFilterComposer.compose(rule, List.of(f))));
+        }
+    }
+
     public void testFilterSelectorsSkipUnderscoreSelectionsAsSigmaDoes() throws Exception {
         JsonNode rule = rule(GIT);
         JsonNode mixed =
@@ -193,12 +228,15 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
     public void testFilterRejections() throws Exception {
         JsonNode rule = rule(GIT);
         String[][] bad = {
-            // The other convention: applying it would silently invert the filter.
-            {LS, "'selection':{'user.name':'a'},'condition':'selection'"},
-            // `not` binds tighter than `and`: only `a` would be negated.
-            {LS, "'a':{'user.name':'a'},'b':{'host.name':'b'},'condition':'not a and b'"},
-            // Only one top-level negation in this version.
-            {LS, "'a':{'user.name':'a'},'b':{'host.name':'b'},'condition':'not (a and not b)'"},
+            // Not a well-formed condition.
+            {LS, "'selection':{'user.name':'a'},'condition':'selection and'"},
+            {LS, "'selection':{'user.name':'a'},'condition':'and selection'"},
+            {LS, "'selection':{'user.name':'a'},'condition':'not'"},
+            {LS, "'selection':{'user.name':'a'},'condition':'(selection'"},
+            {LS, "'selection':{'user.name':'a'},'condition':'selection)'"},
+            {LS, "'selection':{'user.name':'a'},'condition':'()'"},
+            {LS, "'selection':{'user.name':'a'},'condition':'selection selection'"},
+            {LS, "'selection':{'user.name':'a'},'condition':''"},
             // A logsource key the filter sets differs from the rule's.
             {"{'product':'windows'}", "'selection':{'user.name':'a'},'condition':'not selection'"},
             // The condition refers to a selection the filter does not define.

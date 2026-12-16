@@ -822,8 +822,9 @@ paths:
         and Security Analytics must accept the rule with the filter applied (WCS fields, a query
         that parses). The filter is linked to the draft policy's `sigma_filters` list.
 
-        A filter is applied as `(<rule condition>) and (<filter condition>)`, so its condition must
-        be a single top-level `not`; any other condition is rejected rather than applied inverted.
+        A filter is applied as `(<rule condition>) and (<filter condition>)`, with its condition as
+        written: `not selection` excludes the events that match the selection, and `selection`
+        keeps only those.
         Only filters promoted to the custom space reach the detectors.
       operationId: createSigmaFilter
       requestBody:
@@ -2675,8 +2676,9 @@ components:
             condition:
               type: string
               description: |
-                A single top-level `not` over the filter's selections, e.g. `not selection`,
-                `not 1 of sel*` or `not (sel_a or sel_b)`.
+                A condition over the filter's selections, with the grammar of a rule condition and
+                no aggregation, applied as written: e.g. `not selection`, `not (sel_a or sel_b)`
+                (exclude) or `selection`, `1 of sel*` (keep only those).
               example: "not selection"
           additionalProperties:
             type: object

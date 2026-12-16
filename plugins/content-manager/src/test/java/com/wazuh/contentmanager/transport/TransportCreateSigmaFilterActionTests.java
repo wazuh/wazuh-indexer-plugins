@@ -71,15 +71,23 @@ public class TransportCreateSigmaFilterActionTests extends OpenSearchTestCase {
         assertTrue(response.getMessage(), response.getMessage().contains("metadata"));
     }
 
-    public void testTheOtherConventionIsRejectedWithItsReason() throws Exception {
+    public void testAConditionWithoutNotIsAccepted() throws Exception {
+        assertNull(
+                validate(
+                        payload(
+                                "draft",
+                                filter(TITLE, "'selection':{'user.name':'adm'},'condition':'selection'"))));
+    }
+
+    public void testAMalformedConditionIsRejectedWithItsReason() throws Exception {
         RestResponse response =
                 validate(
                         payload(
-                                "draft", filter(TITLE, "'selection':{'user.name':'adm'},'condition':'selection'")));
+                                "draft",
+                                filter(TITLE, "'selection':{'user.name':'adm'},'condition':'not selection and'")));
 
         assertEquals(400, response.getStatus());
         assertTrue(
-                response.getMessage(),
-                response.getMessage().contains("must be a single 'not' over the filter's selections"));
+                response.getMessage(), response.getMessage().contains("is not a valid Sigma condition"));
     }
 }

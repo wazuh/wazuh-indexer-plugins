@@ -137,10 +137,6 @@ public class Constants {
                     + " starting with a digit.";
     public static final String E_400_SIGMA_FILTER_CONDITION_SYNTAX =
             "Filter condition [%s] is not a valid Sigma condition.";
-    public static final String E_400_SIGMA_FILTER_CONDITION_NOT_NEGATION =
-            "Filter condition [%s] must be a single 'not' over the filter's selections, with no other"
-                    + " 'not' inside, such as 'not selection' or 'not (a or b)': a filter is applied as"
-                    + " (<rule condition>) and (<filter condition>).";
     public static final String E_400_SIGMA_FILTER_UNDEFINED_SELECTION =
             "Filter condition [%s] refers to [%s], which matches none of the filter's selections.";
     public static final String E_400_SIGMA_FILTER_LOGSOURCE_MISMATCH =

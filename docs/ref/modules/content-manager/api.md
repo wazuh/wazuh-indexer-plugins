@@ -1729,7 +1729,7 @@ Fields within `resource`:
 
 - **`metadata`** (Object, required) — filter metadata: **`title`** (String, required), **`author`** and **`description`** (String, optional), and **`date`**, **`modified`** (see [Timestamps on create and update](#timestamps-on-create-and-update)).
 - **`logsource`** (Object, required) — `product`, `category` and `service`; each key set must match the target rules.
-- **`filter`** (Object, required) — `rules` (list of target rule ids, each listed once), one or more named selections and `condition`, a single `not` over those selections. See [Filter format](../ruleset-management/sigma-filters.md#filter-format).
+- **`filter`** (Object, required) — `rules` (list of target rule ids, each listed once), one or more named selections and `condition`, a condition over those selections, applied as written (`not selection` excludes the events that match, `selection` keeps only those). See [Filter format](../ruleset-management/sigma-filters.md#filter-format).
 - **`enabled`** (Boolean, optional) — whether the filter applies. Defaults to `true`.
 
 #### Example request
@@ -1774,7 +1774,7 @@ The `message` field contains the UUID of the created Sigma filter.
 
 ```json
 {
-  "message": "Filter condition [selection] must be a single 'not' over the filter's selections, with no other 'not' inside, such as 'not selection' or 'not (a or b)': a filter is applied as (<rule condition>) and (<filter condition>).",
+  "message": "Filter condition [not selection and] is not a valid Sigma condition.",
   "status": 400
 }
 ```

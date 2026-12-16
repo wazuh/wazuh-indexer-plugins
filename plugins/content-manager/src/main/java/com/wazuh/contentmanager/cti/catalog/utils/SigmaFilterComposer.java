@@ -38,8 +38,9 @@ import com.wazuh.contentmanager.utils.Constants;
 
 /**
  * Applies Sigma filters to a rule, the way pySigma does: each filter's selections are added to the
- * rule's detection under a prefix, and its condition is appended as {@code (<rule condition>) and
- * (<filter condition>)}. The filter author writes the negation ({@code not selection}).
+ * rule's detection under a prefix, and its condition is appended as written, as {@code (<rule
+ * condition>) and (<filter condition>)}. The filter's condition decides the effect: {@code not
+ * selection} excludes the events that match the selection, and {@code selection} keeps only those.
  *
  * <p>The prefix is {@code _filt_} and the first ten hexadecimal digits of the filter id, so the
  * composed rule is the same every time and each composed selection can be traced to its filter. A
@@ -115,12 +116,12 @@ public final class SigmaFilterComposer {
     }
 
     /**
-     * Checks a filter on its own: its structure and its condition, which must be a single top-level
-     * negation over its selections.
+     * Checks a filter on its own: its structure and its condition, which must be a well-formed Sigma
+     * condition over its selections, without aggregations.
      *
      * @param filter the filter document ({@code logsource}, {@code filter}).
      * @return the names of the filter's selections.
-     * @throws ComposeException if the filter is malformed or follows the other convention.
+     * @throws ComposeException if the filter is malformed.
      */
     public static List<String> validateFilter(JsonNode filter) throws ComposeException {
         if (!filter.path(KEY_LOGSOURCE).isObject()) {
@@ -167,7 +168,7 @@ public final class SigmaFilterComposer {
             throw new ComposeException(Constants.E_400_SIGMA_FILTER_NO_SELECTION);
         }
         List<Token> tokens = tokenize(condition.asText());
-        requireSingleTopLevelNot(condition.asText(), tokens);
+        requireWellFormed(condition.asText(), tokens);
         renameCondition(condition.asText(), tokens, selections, "");
         return selections;
     }
@@ -326,49 +327,56 @@ public final class SigmaFilterComposer {
     }
 
     /**
-     * Requires the condition to be one {@code not} over one operand: a selection, a selector or a
-     * parenthesized group. {@code not} binds tighter than {@code and} and {@code or}, so {@code not a
-     * and b} negates {@code a} alone and is rejected.
+     * Requires the condition to follow Security Analytics' condition grammar: operands (a selection
+     * or a selector) joined by {@code and} and {@code or}, each optionally negated with {@code not},
+     * grouped with balanced parentheses.
      */
-    private static void requireSingleTopLevelNot(String condition, List<Token> tokens)
+    private static void requireWellFormed(String condition, List<Token> tokens)
             throws ComposeException {
         List<Token> significant = tokens.stream().filter(t -> !"space".equals(t.kind())).toList();
-        long negations = significant.stream().filter(t -> NOT.equals(t.text())).count();
-        boolean valid =
-                negations == 1 && significant.size() >= 2 && NOT.equals(significant.get(0).text());
-        if (valid) {
-            List<Token> operand = significant.subList(1, significant.size());
-            if (operand.size() == 1) {
-                Token only = operand.get(0);
-                valid =
-                        "selector".equals(only.kind())
-                                || ("identifier".equals(only.kind()) && !OPERATORS.contains(only.text()));
-            } else {
-                valid = "(".equals(operand.get(0).text()) && closingParen(operand) == operand.size() - 1;
-            }
-        }
-        if (!valid) {
+        int end = parseExpression(significant, 0);
+        if (end != significant.size()) {
             throw new ComposeException(
-                    String.format(
-                            Locale.ROOT, Constants.E_400_SIGMA_FILTER_CONDITION_NOT_NEGATION, condition));
+                    String.format(Locale.ROOT, Constants.E_400_SIGMA_FILTER_CONDITION_SYNTAX, condition));
         }
     }
 
-    /** Index of the parenthesis closing the one the tokens start with, or -1. */
-    private static int closingParen(List<Token> tokens) {
-        int depth = 0;
-        for (int i = 0; i < tokens.size(); i++) {
-            String text = tokens.get(i).text();
-            if ("(".equals(text)) {
-                depth++;
-            } else if (")".equals(text)) {
-                depth--;
-                if (depth == 0) {
-                    return i;
-                }
-            }
+    /**
+     * Parses {@code term (('and' | 'or') term)*} from {@code idx}.
+     *
+     * @return the index after the expression, or -1 when there is none.
+     */
+    private static int parseExpression(List<Token> tokens, int idx) {
+        int next = parseTerm(tokens, idx);
+        while (next > 0
+                && next < tokens.size()
+                && ("and".equals(tokens.get(next).text()) || "or".equals(tokens.get(next).text()))) {
+            next = parseTerm(tokens, next + 1);
         }
-        return -1;
+        return next;
+    }
+
+    /**
+     * Parses {@code 'not' term | '(' expression ')' | operand} from {@code idx}.
+     *
+     * @return the index after the term, or -1 when there is none.
+     */
+    private static int parseTerm(List<Token> tokens, int idx) {
+        if (idx < 0 || idx >= tokens.size()) {
+            return -1;
+        }
+        Token token = tokens.get(idx);
+        if (NOT.equals(token.text())) {
+            return parseTerm(tokens, idx + 1);
+        }
+        if ("(".equals(token.text())) {
+            int end = parseExpression(tokens, idx + 1);
+            return end > 0 && end < tokens.size() && ")".equals(tokens.get(end).text()) ? end + 1 : -1;
+        }
+        boolean operand =
+                "selector".equals(token.kind())
+                        || ("identifier".equals(token.kind()) && !OPERATORS.contains(token.text()));
+        return operand ? idx + 1 : -1;
     }
 
     /**
