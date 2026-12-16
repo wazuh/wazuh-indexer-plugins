@@ -381,12 +381,10 @@ public class LogtestIT extends ContentManagerRestTestCase {
                     condition.contains(" AND "));
         }
 
-        // 2. The reported case: the rule says UNION SELECT, the event says UNION sElect. String
-        // comparison is case-sensitive, so a deployed detector produces no finding for this event —
-        // and this is the assertion that pins logtest to that answer. Before this change logtest
-        // reported a match here, which is what made it untrustworthy. Making `contains`
-        // case-insensitive is tracked separately; if that lands, this expectation flips to 1 in the
-        // same commit that changes the analyzer, and the detector flips with it.
+        // 2. The reported case: the rule says UNION SELECT, the event says UNION sElect. Values
+        // match whatever their case, as in Sigma, so a deployed detector produces a finding for this
+        // event, and logtest must report the same match. Both come from the query index analysis,
+        // which lowercases the field and the compiled value alike.
         JsonNode differentCase =
                 this.detect(
                         integrationId,
@@ -395,8 +393,8 @@ public class LogtestIT extends ContentManagerRestTestCase {
                          "url": {"original": "/item.php?id=-1 UNION sElect username,password FROM users--"}}
                         """);
         assertEquals(
-                "logtest must not claim a match a detector would not produce: " + differentCase,
-                0,
+                "logtest must report the match a detector produces whatever the case: " + differentCase,
+                1,
                 differentCase.path("rules_matched").asInt());
 
         // 3. An event without the pattern at all, so the comparison has not become match-nothing
