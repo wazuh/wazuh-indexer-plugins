@@ -121,8 +121,8 @@ public class TransportUpdatePolicyAction
                 return;
             }
 
-            // Validate "resource"
-            if (!jsonContent.has(Constants.KEY_RESOURCE)) {
+            // Validate "resource". A JSON null counts as missing: it would parse into a null Policy.
+            if (!jsonContent.hasNonNull(Constants.KEY_RESOURCE)) {
                 listener.onResponse(
                         new MessageStatusResponse(
                                 String.format(Locale.ROOT, Constants.E_400_MISSING_FIELD, Constants.KEY_RESOURCE),
