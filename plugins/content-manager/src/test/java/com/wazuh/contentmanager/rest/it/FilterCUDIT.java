@@ -397,6 +397,50 @@ public class FilterCUDIT extends ContentManagerRestTestCase {
     }
 
     /**
+     * Update a draft filter with the space name in upper case.
+     *
+     * <p>Verifies:
+     *
+     * <ul>
+     *   <li>Response status code is 200 OK.
+     *   <li>The filter is still stored under the lowercase space name "draft".
+     * </ul>
+     *
+     * @throws IOException On failure to communicate with OpenSearch or parse responses.
+     */
+    public void testPutFilter_upperCaseSpaceStaysInItsSpace() throws IOException {
+        String filterId = this.createFilter("draft");
+
+        // spotless:off
+        String payload = """
+                {
+                    "type": "filter",
+                    "space" : "DRAFT",
+                    "resource": {
+                        "name": "filter/test-filter-updated/0",
+                        "enabled": false,
+                        "metadata": {
+                            "title": "Updated Filter Title",
+                            "description": "Updated filter description",
+                            "author": "Updated Author"
+                        },
+                        "check": "$host.os.platform == 'windows'",
+                        "type": "post-filter"
+                    }
+                }
+                """;
+        // spotless:on
+
+        Response response =
+                this.makeRequest("PUT", PluginSettings.FILTERS_URI + "/" + filterId, payload);
+        Assert.assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(response));
+
+        Assert.assertNotNull(
+                "Filter should still be stored in the draft space",
+                this.getResourceByDocumentId(Constants.INDEX_FILTERS, filterId, "draft"));
+    }
+
+    /**
      * Successfully update a filter in standard space.
      *
      * <p>Verifies:
