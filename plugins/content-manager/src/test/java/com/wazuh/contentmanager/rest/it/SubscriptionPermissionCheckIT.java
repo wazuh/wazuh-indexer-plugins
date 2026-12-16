@@ -37,6 +37,7 @@ import java.util.Map;
 
 import com.wazuh.contentmanager.ContentManagerRestTestCase;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.Constants;
 
 /**
  * Integration tests for {@code DELETE /_plugins/_content_manager/subscription} with {@code
@@ -127,8 +128,23 @@ public class SubscriptionPermissionCheckIT extends ContentManagerRestTestCase {
         Response response = this.check(this.nodeClient, "false");
 
         assertEquals(200, this.getStatusCode(response));
-        assertEquals("Credentials removed", this.parseResponseAsMap(response).get("message"));
+        assertEquals(
+                Constants.S_200_CREDENTIALS_REMOVED, this.parseResponseAsMap(response).get("message"));
         assertFalse("The deletion kept the stored token", this.isTokenStored());
+    }
+
+    /**
+     * A deletion with no stored credentials, as on an environment that was never registered, answers
+     * 200 and says there was nothing to remove.
+     */
+    public void testDelete_withNothingStored_saysThereWasNothingToRemove() throws IOException {
+        assertFalse("A token is stored before the test", this.isTokenStored());
+
+        Response response = this.check(this.nodeClient, "false");
+
+        assertEquals(200, this.getStatusCode(response));
+        assertEquals(
+                Constants.S_200_NO_CREDENTIALS_TO_REMOVE, this.parseResponseAsMap(response).get("message"));
     }
 
     public void testPermissionCheck_userWithoutDeletePermission_isDenied() throws IOException {

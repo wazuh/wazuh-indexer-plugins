@@ -40,7 +40,7 @@ import static org.opensearch.rest.RestRequest.Method.DELETE;
  * <p>Possible HTTP responses:
  *
  * <ul>
- *   <li>200 OK: Credentials removed successfully.
+ *   <li>200 OK: Credentials removed successfully, or there were no stored credentials to remove.
  *   <li>500 Internal Server Error: Unexpected error during processing.
  * </ul>
  *

@@ -324,10 +324,14 @@ public class SetupConfigFilesTests extends OpenSearchTestCase {
 
         SetupConfig config = this.load(COMMENTED_KEY.matcher(this.examples).replaceAll("$1"));
 
-        // Three data nodes.
+        // Three data nodes: the events and the findings streams, with the same number of shards.
         Settings events = config.templateOverrides("templates/streams/events");
         Assert.assertEquals("3", events.get("index.number_of_shards"));
         Assert.assertEquals("0-2", events.get("index.auto_expand_replicas"));
+        Settings findings = config.templateOverrides("templates/streams/findings");
+        Assert.assertEquals(
+                events.get("index.number_of_shards"), findings.get("index.number_of_shards"));
+        Assert.assertEquals("0-2", findings.get("index.auto_expand_replicas"));
         // A fixed number of replicas for every index: the key of the events example is more specific.
         Settings rules = config.templateOverrides("templates/content/rules");
         Assert.assertEquals("false", rules.get("index.auto_expand_replicas"));
