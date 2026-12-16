@@ -54,6 +54,7 @@ import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.SendRequestTransportException;
@@ -65,6 +66,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -983,14 +985,74 @@ public class ContentIndexTests extends OpenSearchTestCase {
                         this.mapper.readTree(
                                 "{\"type\":\"CVE\",\"offset\":1001,\"document\":{\"dataType\":\"CVE_RECORD\"}}");
         ((ObjectNode) payload.get(Constants.KEY_DOCUMENT)).put("description", LONG_DESCRIPTION);
+        PlainActionFuture<IndexResponse> indexFuture = PlainActionFuture.newFuture();
+        indexFuture.onResponse(this.indexResponse);
+        when(this.client.index(any(IndexRequest.class))).thenReturn(indexFuture);
 
-        cveIndex.create("CVE-2026-0003", payload, ActionListener.wrap(r -> {}, e -> {}));
+        cveIndex.create("CVE-2026-0003", payload);
 
         ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
-        verify(this.client).index(captor.capture(), any());
+        verify(this.client).index(captor.capture());
         assertExactlySized(captor.getValue());
         JsonNode indexed = this.mapper.readTree(captor.getValue().source().utf8ToString());
         Assert.assertEquals(LONG_DESCRIPTION, indexed.at("/document/description").asText());
+    }
+
+    /** An IoC as the catalog sync creates it. */
+    private static final String CREATED_IOC =
+            "{\"type\":\"ioc\",\"document\":{\"id\":\"ioc-a\",\"name\":\"203.0.113.7\"}}";
+
+    /**
+     * The write of a document the catalog sync creates is waited for again when it has not answered
+     * in time, and sent once, without a refresh.
+     */
+    public void testCreate_WaitsAgainForAWriteThatHasNotAnswered() throws Exception {
+        ActionFuture<IndexResponse> indexFuture = ContentIndexTests.lateFuture(1, this.indexResponse);
+        when(this.client.index(any(IndexRequest.class))).thenReturn(indexFuture);
+
+        this.contentIndex.create("ioc-a", this.mapper.readTree(CREATED_IOC));
+
+        ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(this.client).index(captor.capture());
+        IndexRequest request = captor.getValue();
+        Assert.assertEquals(INDEX_NAME, request.index());
+        Assert.assertEquals("ioc-a", request.id());
+        Assert.assertEquals(WriteRequest.RefreshPolicy.NONE, request.getRefreshPolicy());
+        verify(indexFuture, times(2)).get(anyLong(), any(TimeUnit.class));
+    }
+
+    /**
+     * A create the cluster shed under load is re-submitted, as an update is, with a request built for
+     * the new attempt.
+     */
+    public void testCreate_ResubmitsAWriteTheClusterShed() throws Exception {
+        PlainActionFuture<IndexResponse> shed = PlainActionFuture.newFuture();
+        shed.onFailure(ContentIndexTests.parentBreakerTrip());
+        PlainActionFuture<IndexResponse> indexed = PlainActionFuture.newFuture();
+        indexed.onResponse(this.indexResponse);
+        when(this.client.index(any(IndexRequest.class))).thenReturn(shed).thenReturn(indexed);
+
+        this.contentIndex.create("ioc-a", this.mapper.readTree(CREATED_IOC));
+
+        ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(this.client, times(2)).index(captor.capture());
+        Assert.assertNotSame(captor.getAllValues().get(0), captor.getAllValues().get(1));
+        Assert.assertEquals("ioc-a", captor.getAllValues().get(1).id());
+    }
+
+    /** A create the cluster rejects for its content fails at once: sending it again cannot help. */
+    public void testCreate_DoesNotRetryAFailureOfTheRequestItself() throws Exception {
+        PlainActionFuture<IndexResponse> rejected = PlainActionFuture.newFuture();
+        rejected.onFailure(new MapperParsingException("failed to parse field [document.name]"));
+        when(this.client.index(any(IndexRequest.class))).thenReturn(rejected);
+        JsonNode payload = this.mapper.readTree(CREATED_IOC);
+
+        ExecutionException e =
+                LuceneTestCase.expectThrows(
+                        ExecutionException.class, () -> this.contentIndex.create("ioc-a", payload));
+
+        Assert.assertTrue(e.getCause() instanceof MapperParsingException);
+        verify(this.client).index(any(IndexRequest.class));
     }
 
     /**

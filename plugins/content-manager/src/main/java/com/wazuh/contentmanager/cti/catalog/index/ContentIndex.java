@@ -577,6 +577,54 @@ public class ContentIndex {
             JsonNode payload,
             ActionListener<IndexResponse> listener,
             WriteRequest.RefreshPolicy refreshPolicy) {
+        IndexRequest request;
+        try {
+            request =
+                    new IndexRequest(this.getWriteIndex())
+                            .id(id)
+                            .source(this.createSource(payload), XContentType.JSON)
+                            .setRefreshPolicy(refreshPolicy);
+        } catch (JsonProcessingException e) {
+            listener.onFailure(e);
+            return;
+        }
+        this.client.index(request, listener);
+    }
+
+    /**
+     * Indexes a new document or overwrites an existing one with {@link
+     * WriteRequest.RefreshPolicy#NONE}, and waits for the result. A write the cluster shed or
+     * deferred is re-submitted, as an update is.
+     *
+     * <p>Used by the catalog sync.
+     *
+     * @param id The unique identifier for the document.
+     * @param payload The JSON object representing the document content.
+     * @throws Exception If the payload cannot be serialized, or if indexing fails.
+     */
+    public void create(String id, JsonNode payload) throws Exception {
+        byte[] source = this.createSource(payload);
+        String description = "creation of document [" + id + "]";
+        this.retryTransient(
+                description,
+                () ->
+                        ContentIndex.awaitResponse(
+                                description,
+                                this.client.index(
+                                        new IndexRequest(this.getWriteIndex())
+                                                .id(id)
+                                                .source(source, XContentType.JSON)
+                                                .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE))));
+    }
+
+    /**
+     * Processes the payload of a document to create and serializes it for indexing.
+     *
+     * @param payload The JSON object representing the document content.
+     * @return The processed document, serialized as UTF-8 JSON.
+     * @throws JsonProcessingException If the processed document cannot be serialized.
+     */
+    private byte[] createSource(JsonNode payload) throws JsonProcessingException {
         ObjectNode processedPayload;
         if (payload.isObject()
                 && payload.has(Constants.KEY_DOCUMENT)
@@ -591,18 +639,7 @@ public class ContentIndex {
             YamlUtils.fixDecimalScale(processedPayload.get(Constants.KEY_DOCUMENT));
         }
 
-        IndexRequest request;
-        try {
-            request =
-                    new IndexRequest(this.getWriteIndex())
-                            .id(id)
-                            .source(MAPPER.writeValueAsBytes(processedPayload), XContentType.JSON)
-                            .setRefreshPolicy(refreshPolicy);
-        } catch (JsonProcessingException e) {
-            listener.onFailure(e);
-            return;
-        }
-        this.client.index(request, listener);
+        return MAPPER.writeValueAsBytes(processedPayload);
     }
 
     /**
