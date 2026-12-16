@@ -751,4 +751,44 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
         verify(this.spaceService)
                 .calculateAndUpdate(eq(List.of("standard")), any(ActionListener.class));
     }
+
+    /** Runs an update with the given body and returns the single response it answers with. */
+    @SuppressWarnings("unchecked")
+    private MessageStatusResponse respondTo(String space, String body) {
+        ActionListener<MessageStatusResponse> listener = mock(ActionListener.class);
+        this.action.doExecute(mock(Task.class), new UpdatePolicyRequest(space, body), listener);
+        ArgumentCaptor<MessageStatusResponse> captor =
+                ArgumentCaptor.forClass(MessageStatusResponse.class);
+        verify(listener).onResponse(captor.capture());
+        return captor.getValue();
+    }
+
+    /**
+     * A JSON {@code null} resource is refused as a missing field on both spaces, before anything is
+     * read or written.
+     */
+    @SuppressWarnings("unchecked")
+    public void testNullResourceIsAMissingField() {
+        for (String space : List.of("draft", "standard")) {
+            MessageStatusResponse response = this.respondTo(space, "{\"resource\": null}");
+            Assert.assertEquals(space, RestStatus.BAD_REQUEST, response.getStatus());
+            Assert.assertEquals(space, "Missing [resource] field.", response.getMessage());
+        }
+        verify(this.spaceService, never()).getKnownEnrichmentTypes();
+        verify(this.spaceService, never()).getPolicy(any(), any(ActionListener.class));
+        verify(this.client, never()).index(any(IndexRequest.class), any(ActionListener.class));
+    }
+
+    /** A missing resource and a resource that is not an object keep their own answers. */
+    public void testOtherResourceChecksKeepTheirAnswers() {
+        MessageStatusResponse missing = this.respondTo("draft", "{\"type\": \"policy\"}");
+        Assert.assertEquals(RestStatus.BAD_REQUEST, missing.getStatus());
+        Assert.assertEquals("Missing [resource] field.", missing.getMessage());
+
+        for (String resource : List.of("7", "\"x\"", "\"\"")) {
+            MessageStatusResponse response = this.respondTo("draft", "{\"resource\": " + resource + "}");
+            Assert.assertEquals(resource, RestStatus.BAD_REQUEST, response.getStatus());
+            Assert.assertEquals(resource, "Invalid request body.", response.getMessage());
+        }
+    }
 }
