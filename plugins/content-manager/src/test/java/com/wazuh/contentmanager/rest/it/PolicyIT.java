@@ -18,9 +18,11 @@ package com.wazuh.contentmanager.rest.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.core.rest.RestStatus;
+import org.junit.Assert;
 
 import java.io.IOException;
 import java.util.List;
@@ -427,6 +429,29 @@ public class PolicyIT extends ContentManagerRestTestCase {
                         () -> this.makeRequest("PUT", PluginSettings.POLICY_URI + "/draft", payload));
         assertEquals(
                 RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+    }
+
+    /**
+     * Update policy with a null resource, in the draft and the standard space.
+     *
+     * <p>Verifies: Response status code is 400 and the message names the missing resource field.
+     *
+     * @throws IOException On parsing or request error.
+     */
+    public void testPutPolicy_nullResource() throws IOException {
+        for (String space : List.of("draft", "standard")) {
+            ResponseException e =
+                    LuceneTestCase.expectThrows(
+                            ResponseException.class,
+                            () ->
+                                    this.makeRequest(
+                                            "PUT", PluginSettings.POLICY_URI + "/" + space, "{\"resource\": null}"));
+            Assert.assertEquals(
+                    RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+            Assert.assertEquals(
+                    "Missing [resource] field.",
+                    this.responseAsJson(e.getResponse()).path("message").asText());
+        }
     }
 
     /**
