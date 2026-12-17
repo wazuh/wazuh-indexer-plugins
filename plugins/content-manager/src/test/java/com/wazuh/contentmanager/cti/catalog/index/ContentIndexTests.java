@@ -65,6 +65,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.wazuh.contentmanager.cti.catalog.model.Operation;
 import com.wazuh.contentmanager.settings.PluginSettings;
@@ -400,6 +401,53 @@ public class ContentIndexTests extends OpenSearchTestCase {
             Assert.assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, request.getRefreshPolicy());
         }
         Assert.assertEquals(List.of(deleted, failure), outcomes);
+    }
+
+    /**
+     * A delete with a listener refreshes the index and calls the listener only once the document is
+     * deleted, so that a promotion preview requested after it no longer finds the document.
+     */
+    public void testDeleteWithListener_WaitsForTheVisibleDeletion() {
+        AtomicReference<ActionListener<DeleteResponse>> pending = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            pending.set(invocation.getArgument(1));
+                            return null;
+                        })
+                .when(this.client)
+                .delete(any(DeleteRequest.class), any());
+        AtomicInteger calls = new AtomicInteger();
+
+        this.contentIndex.delete(
+                "test-id", ActionListener.wrap(v -> calls.incrementAndGet(), e -> fail(e.getMessage())));
+
+        ArgumentCaptor<DeleteRequest> captor = ArgumentCaptor.forClass(DeleteRequest.class);
+        verify(this.client).delete(captor.capture(), any());
+        Assert.assertEquals(INDEX_NAME, captor.getValue().index());
+        Assert.assertEquals("test-id", captor.getValue().id());
+        Assert.assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, captor.getValue().getRefreshPolicy());
+        Assert.assertEquals("not called before the deletion", 0, calls.get());
+
+        pending.get().onResponse(mock(DeleteResponse.class));
+        Assert.assertEquals(1, calls.get());
+    }
+
+    /** A failed delete with a listener is logged, and the listener is still called once. */
+    public void testDeleteWithListener_FailureStillCallsTheListener() {
+        doAnswer(
+                        invocation -> {
+                            ActionListener<DeleteResponse> listener = invocation.getArgument(1);
+                            listener.onFailure(new IndexNotFoundException(INDEX_NAME));
+                            return null;
+                        })
+                .when(this.client)
+                .delete(any(DeleteRequest.class), any());
+        AtomicInteger calls = new AtomicInteger();
+
+        this.contentIndex.delete(
+                "test-id", ActionListener.wrap(v -> calls.incrementAndGet(), e -> fail(e.getMessage())));
+
+        Assert.assertEquals(1, calls.get());
     }
 
     /** Test exists method when document exists. */
