@@ -2233,6 +2233,8 @@ New resources (add operations) use `POST` to create these documents; existing re
 
 This ensures that the same CTI resource can exist in multiple spaces with independent Ruleset Management documents.
 
+A promotion to `custom` may disable or delete the last enabled rule of a running detector. The detector keeps running and produces no findings until one of its rules is enabled again. Meanwhile it can be stopped or deleted, see [Ruleset Management — Combining Standard and Custom rules](../ruleset-management/index.md#combining-standard-and-custom-rules).
+
 #### Rollback on failure
 
 If any Content Manager index mutation fails during the consolidation phase, the endpoint automatically performs a **LIFO rollback** to restore the system to its pre-promotion state:
@@ -2285,7 +2287,7 @@ If any change does not fit, usually because the preview is stale, nothing is pro
 
 This check comes before the `409`: an `add` of an id the target space already holds answers `409` only when no change is missing from its space, and the `409` names the first such resource in processing order (`integrations`, `kvdbs`, `decoders`, `filters`, `rules`, then the order of the request).
 
-Two rejections are answered on their own, before this check, so the missing ids are not listed with them: a policy `id` that does not match the source space policy (the policy is not part of this check), and a promotion into `custom` that would leave a detector without enabled rules. If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
+A policy `id` that does not match the source space policy is answered on its own, before this check, so the missing ids are not listed with it (the policy is not part of this check). If a lookup fails during the check (an index that cannot be read in full, for example because a shard is unavailable), the promotion answers an error instead of the `400` or `409`, usually `500`, and nothing is promoted: neither is answered from a partial read. The check reflects the spaces as they were read; a change made to them while the promotion runs is not detected.
 
 A promotion that changes the title of an integration while its current title is still in use in the target space is also refused with a `400`, once this check has passed and before anything is written. An integration's title is the name of its Security Analytics log type, and Security Analytics renames a log type only while no rule and no detector of that space use it:
 
