@@ -16,6 +16,10 @@
  */
 package com.wazuh.contentmanager.transport;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.ActionType;
@@ -50,20 +54,32 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 import com.wazuh.contentmanager.action.ContentResponse;
 import com.wazuh.contentmanager.action.ContentUpdateRequest;
+import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
+import com.wazuh.contentmanager.cti.catalog.model.Space;
+import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
+import com.wazuh.contentmanager.cti.catalog.service.UserOverridesService;
 import com.wazuh.contentmanager.engine.service.EngineService;
+import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.securityanalytics.action.WIndexCustomRuleRequest;
+import com.wazuh.securityanalytics.action.WIndexRuleRequest;
+import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Unit tests for {@link TransportUpdateRuleAction}. */
@@ -107,7 +123,11 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
         when(transportService.getThreadPool()).thenReturn(threadPool);
         this.action =
                 new TransportUpdateRuleAction(
-                        transportService, mock(ActionFilters.class), this.client, mock(EngineService.class));
+                        transportService,
+                        mock(ActionFilters.class),
+                        this.client,
+                        mock(EngineService.class),
+                        mock(UserOverridesService.class));
     }
 
     @After
@@ -240,5 +260,255 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
                         "cluster:admin/wazuh/securityanalytics/rule/custom/write PUT 'Stored rule' as null"),
                 sentToSecurityAnalytics);
         Assert.assertEquals("the-caller", this.threadContext.getTransient("caller"));
+    }
+
+    // --- Standard rules: enabled only ---------------------------------------------------------
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final String STANDARD_RULE_SOURCE =
+            "{\"space\":{\"name\":\"standard\"},\"offset\":42,\"hash\":{\"sha256\":\"cti\"},"
+                    + "\"document\":{\"id\":\""
+                    + RULE_ID
+                    + "\",\"enabled\":true,\"level\":\"high\","
+                    + "\"metadata\":{\"title\":\"CTI rule\",\"author\":\"Wazuh\",\"modified\":\"2026-01-01\"},"
+                    + "\"logsource\":{\"product\":\"test-product\"},"
+                    + "\"detection\":{\"condition\":\"selection\"}}}";
+
+    private static JsonNode json(String text) throws Exception {
+        return MAPPER.readTree(text);
+    }
+
+    /** A Standard rule takes {@code enabled} and nothing else; the refusal names what was extra. */
+    public void testAStandardRuleRefusesAnyFieldButEnabled() throws Exception {
+        RestResponse refused =
+                TransportUpdateRuleAction.validateStandardToggle(
+                        RULE_ID, json("{\"id\":\"x\",\"enabled\":false,\"level\":\"low\",\"metadata\":{}}"));
+
+        Assert.assertEquals(400, refused.getStatus());
+        Assert.assertTrue(refused.getMessage(), refused.getMessage().contains("[level, metadata]"));
+    }
+
+    /** {@code enabled} must be a boolean, not a string that looks like one. */
+    public void testAStandardRuleNeedsABooleanEnabled() throws Exception {
+        RestResponse refused =
+                TransportUpdateRuleAction.validateStandardToggle(
+                        RULE_ID, json("{\"id\":\"x\",\"enabled\":\"false\"}"));
+
+        Assert.assertEquals(400, refused.getStatus());
+    }
+
+    /** A plain toggle passes. */
+    public void testAPlainToggleOfAStandardRuleIsAccepted() throws Exception {
+        Assert.assertNull(
+                TransportUpdateRuleAction.validateStandardToggle(
+                        RULE_ID, json("{\"id\":\"x\",\"enabled\":false}")));
+    }
+
+    /**
+     * The update of a Standard rule keeps the stored rule as CTI published it, timestamps included,
+     * and changes {@code enabled} only.
+     */
+    public void testAStandardRuleKeepsItsStoredContent() throws Exception {
+        ContentIndex index = mock(ContentIndex.class);
+        when(index.getDocument(RULE_ID)).thenReturn(json(STANDARD_RULE_SOURCE));
+        ObjectNode resource = (ObjectNode) json("{\"id\":\"" + RULE_ID + "\",\"enabled\":false}");
+        resource.putObject("metadata").put("modified", "2026-12-03T00:00:00Z");
+
+        Assert.assertNull(this.action.preserveMetadata(index, RULE_ID, resource, Space.STANDARD));
+
+        ObjectNode expected = (ObjectNode) json(STANDARD_RULE_SOURCE).get("document").deepCopy();
+        expected.put("enabled", false);
+        Assert.assertEquals(expected, resource);
+    }
+
+    /** Builds an action that records what it hands to a mocked registry. */
+    private TransportUpdateRuleAction actionWithRegistry(UserOverridesService registry) {
+        return new TransportUpdateRuleAction(
+                mock(TransportService.class),
+                mock(ActionFilters.class),
+                this.client,
+                mock(EngineService.class),
+                registry);
+    }
+
+    @SuppressWarnings("unchecked")
+    private UserOverrides recordedFor(String spaceName, String wrapper) throws Exception {
+        UserOverridesService registry = mock(UserOverridesService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<Void>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(registry)
+                .update(any(), any(), any());
+        AtomicInteger answered = new AtomicInteger();
+
+        this.actionWithRegistry(registry)
+                .afterResourceCommitted(
+                        RULE_ID, spaceName, (ObjectNode) json(wrapper), answered::incrementAndGet);
+
+        Assert.assertEquals("the request must be answered", 1, answered.get());
+        ArgumentCaptor<UnaryOperator<UserOverrides>> captor =
+                ArgumentCaptor.forClass(UnaryOperator.class);
+        verify(registry).update(any(), captor.capture(), any());
+        return captor
+                .getValue()
+                .apply(
+                        new UserOverrides(
+                                null,
+                                null,
+                                null,
+                                new ArrayList<>(List.of(new UserOverrides.RuleOverride(RULE_ID, 1L)))));
+    }
+
+    /** Disabling a Standard rule records it with the CTI offset it has. */
+    public void testDisablingAStandardRuleIsRecordedWithItsOffset() throws Exception {
+        UserOverrides recorded =
+                this.recordedFor(
+                        "standard",
+                        "{\"offset\":42,\"document\":{\"id\":\"" + RULE_ID + "\",\"enabled\":false}}");
+
+        Assert.assertEquals(1, recorded.getRules().size());
+        Assert.assertEquals(Long.valueOf(42L), recorded.getRules().get(0).getOffset());
+    }
+
+    /** Enabling it removes its entry. */
+    public void testEnablingAStandardRuleRemovesItsEntry() throws Exception {
+        UserOverrides recorded =
+                this.recordedFor(
+                        "standard",
+                        "{\"offset\":42,\"document\":{\"id\":\"" + RULE_ID + "\",\"enabled\":true}}");
+
+        Assert.assertTrue(recorded.getRules().isEmpty());
+    }
+
+    /** A draft rule is never rebuilt from CTI, so nothing about it is recorded. */
+    public void testADraftRuleIsNotRecorded() throws Exception {
+        UserOverridesService registry = mock(UserOverridesService.class);
+        AtomicInteger answered = new AtomicInteger();
+
+        this.actionWithRegistry(registry)
+                .afterResourceCommitted(
+                        RULE_ID,
+                        "draft",
+                        (ObjectNode) json("{\"document\":{\"id\":\"" + RULE_ID + "\",\"enabled\":false}}"),
+                        answered::incrementAndGet);
+
+        verifyNoInteractions(registry);
+        Assert.assertEquals(1, answered.get());
+    }
+
+    private GetResponse storedResponse(String source) throws Exception {
+        GetResponse stored = mock(GetResponse.class);
+        when(stored.isExists()).thenReturn(true);
+        when(stored.getSourceAsString()).thenReturn(source);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> map = MAPPER.convertValue(json(source), Map.class);
+        when(stored.getSourceAsMap()).thenReturn(map);
+        return stored;
+    }
+
+    private ContentResponse update(TransportUpdateRuleAction target, String body) {
+        AtomicReference<ContentResponse> response = new AtomicReference<>();
+        target.doExecute(
+                mock(Task.class),
+                new ContentUpdateRequest(
+                        RestRequest.Method.PUT, RULE_ID, body.getBytes(StandardCharsets.UTF_8), "json"),
+                ActionListener.wrap(response::set, e -> Assert.fail(e.getMessage())));
+        return response.get();
+    }
+
+    /** A Standard rule sent with any other field is refused before anything is written. */
+    @SuppressWarnings("unchecked")
+    public void testAStandardRuleEditIsRefusedBeforeAnyWrite() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+
+        ContentResponse response =
+                this.update(
+                        this.action, "{\"type\":\"rule\",\"resource\":{\"enabled\":false,\"level\":\"low\"}}");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        verify(this.client, never()).execute(any(ActionType.class), any(), any());
+        verify(this.client, never()).index(any(IndexRequest.class), any(ActionListener.class));
+    }
+
+    /** Test and Custom rules keep the answer they had before Standard rules could be toggled. */
+    public void testARuleOutsideDraftAndStandardKeepsItsAnswer() throws Exception {
+        this.stubRuleUpdateReads(
+                this.storedResponse(STANDARD_RULE_SOURCE.replace("\"standard\"", "\"custom\"")));
+
+        ContentResponse response =
+                this.update(this.action, "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        Assert.assertEquals(
+                "Rule with ID '" + RULE_ID + "' is not in draft space.", response.getMessage());
+    }
+
+    /**
+     * Disabling a Standard rule sends it to Security Analytics as a Standard rule, and writes it with
+     * its CTI offset and the rest of its content unchanged. When that write is refused, Security
+     * Analytics gets the stored rule back. No detector is read: disabling the last enabled rule of a
+     * running detector is the user's choice, and is not refused.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDisablingAStandardRuleSendsItAndKeepsItsOffset() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        ArgumentCaptor<IndexRequest> indexed = ArgumentCaptor.forClass(IndexRequest.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onFailure(
+                                            new OpenSearchSecurityException(
+                                                    "no permissions for [indices:data/write/index]", RestStatus.FORBIDDEN));
+                            return null;
+                        })
+                .when(this.client)
+                .index(indexed.capture(), any(ActionListener.class));
+        List<String> sent = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            ActionType<?> type = invocation.getArgument(0);
+                            WIndexRuleRequest request = invocation.getArgument(1);
+                            sent.add(
+                                    type.name()
+                                            + " enabled="
+                                            + MAPPER.readTree(request.getRule()).path("enabled").asBoolean());
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), argThat(r -> r instanceof WIndexRuleRequest), any());
+        TransportUpdateRuleAction target =
+                new TransportUpdateRuleAction(
+                        mock(TransportService.class),
+                        mock(ActionFilters.class),
+                        this.client,
+                        mock(EngineService.class),
+                        mock(UserOverridesService.class));
+
+        ContentResponse response =
+                this.update(target, "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "cluster:admin/wazuh/securityanalytics/rule/write enabled=false",
+                        "cluster:admin/wazuh/securityanalytics/rule/write enabled=true"),
+                sent);
+        JsonNode written = MAPPER.readTree(indexed.getValue().source().utf8ToString());
+        Assert.assertEquals(42L, written.path("offset").asLong());
+        Assert.assertEquals("standard", written.path("space").path("name").asText());
+        ObjectNode expected = (ObjectNode) json(STANDARD_RULE_SOURCE).get("document").deepCopy();
+        expected.put("enabled", false);
+        Assert.assertEquals(expected, written.get("document"));
+        verify(this.client, never())
+                .search(
+                        argThat(
+                                (SearchRequest r) ->
+                                        List.of(r.indices()).contains(".opensearch-sap-detectors-config")),
+                        any(ActionListener.class));
     }
 }

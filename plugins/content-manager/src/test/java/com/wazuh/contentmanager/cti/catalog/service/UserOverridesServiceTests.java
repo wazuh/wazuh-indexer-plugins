@@ -20,6 +20,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
@@ -27,11 +28,16 @@ import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.engine.VersionConflictEngineException;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchHits;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.client.Client;
 import org.junit.Before;
@@ -118,7 +124,8 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         return new UserOverrides(
                 new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
                 current.getFilters(),
-                current.getIntegrations());
+                current.getIntegrations(),
+                current.getRules());
     }
 
     /** A cluster that has never stored an override reads as empty, not as an error. */
@@ -300,7 +307,8 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                     return new UserOverrides(
                             new UserOverrides.PolicySettings(null, null, null, List.of("geo")),
                             current.getFilters(),
-                            current.getIntegrations());
+                            current.getIntegrations(),
+                            current.getRules());
                 },
                 future);
         future.actionGet();
@@ -316,6 +324,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         UserOverrides current =
                 new UserOverrides(
                         new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
+                        new ArrayList<>(),
                         new ArrayList<>(),
                         new ArrayList<>());
 
@@ -338,6 +347,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new UserOverrides(
                         null,
                         new ArrayList<>(List.of(new UserOverrides.StoredFilter("f1", "{\"old\":true}"))),
+                        new ArrayList<>(),
                         new ArrayList<>());
 
         UserOverrides result = UserOverridesService.storeFilter("f1", "{\"new\":true}").apply(current);
@@ -352,6 +362,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new UserOverrides(
                         null,
                         new ArrayList<>(List.of(new UserOverrides.StoredFilter("f1", "{}"))),
+                        new ArrayList<>(),
                         new ArrayList<>());
 
         UserOverrides result = UserOverridesService.storeFilter("f2", "{}").apply(current);
@@ -368,6 +379,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                                 List.of(
                                         new UserOverrides.StoredFilter("f1", "{}"),
                                         new UserOverrides.StoredFilter("f2", "{}"))),
+                        new ArrayList<>(),
                         new ArrayList<>());
 
         UserOverrides result = UserOverridesService.removeFilter("f1").apply(current);
@@ -383,6 +395,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new UserOverrides(
                         null,
                         new ArrayList<>(List.of(new UserOverrides.StoredFilter("f1", "{}"))),
+                        new ArrayList<>(),
                         new ArrayList<>());
 
         UserOverrides result = UserOverridesService.removeFilter("nope").apply(current);
@@ -394,7 +407,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
     public void testFilterMutatorsDoNotMutateTheirInput() {
         List<UserOverrides.StoredFilter> original =
                 new ArrayList<>(List.of(new UserOverrides.StoredFilter("f1", "{}")));
-        UserOverrides current = new UserOverrides(null, original, new ArrayList<>());
+        UserOverrides current = new UserOverrides(null, original, new ArrayList<>(), new ArrayList<>());
 
         UserOverridesService.storeFilter("f2", "{}").apply(current);
         UserOverridesService.removeFilter("f1").apply(current);
@@ -411,6 +424,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new UserOverrides(
                         new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null),
                         new ArrayList<>(List.of(new UserOverrides.StoredFilter("f1", "{}"))),
+                        new ArrayList<>(),
                         new ArrayList<>());
 
         UserOverrides result = UserOverridesService.setIntegrationEnabled("i1", false).apply(current);
@@ -427,7 +441,8 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new UserOverrides(
                         null,
                         new ArrayList<>(),
-                        new ArrayList<>(List.of(new UserOverrides.IntegrationOverride("i1", false, null))));
+                        new ArrayList<>(List.of(new UserOverrides.IntegrationOverride("i1", false, null))),
+                        new ArrayList<>());
 
         UserOverrides result = UserOverridesService.setIntegrationEnabled("i1", true).apply(current);
 
@@ -441,7 +456,8 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new UserOverrides(
                         null,
                         new ArrayList<>(),
-                        new ArrayList<>(List.of(new UserOverrides.IntegrationOverride("i1", false, null))));
+                        new ArrayList<>(List.of(new UserOverrides.IntegrationOverride("i1", false, null))),
+                        new ArrayList<>());
 
         assertEquals(
                 2,
@@ -461,7 +477,8 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                         null,
                         new ArrayList<>(),
                         new ArrayList<>(
-                                List.of(new UserOverrides.IntegrationOverride("i1", Boolean.TRUE, Boolean.FALSE))));
+                                List.of(new UserOverrides.IntegrationOverride("i1", Boolean.TRUE, Boolean.FALSE))),
+                        new ArrayList<>());
 
         UserOverrides result = UserOverridesService.setIntegrationEnabled("i1", true).apply(current);
 
@@ -477,7 +494,7 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
                 new ArrayList<>(List.of(new UserOverrides.IntegrationOverride("i1", false, null)));
 
         UserOverridesService.setIntegrationEnabled("i2", true)
-                .apply(new UserOverrides(null, new ArrayList<>(), original));
+                .apply(new UserOverrides(null, new ArrayList<>(), original, new ArrayList<>()));
 
         assertEquals("the input list must be untouched", 1, original.size());
     }
@@ -1021,6 +1038,216 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         this.service.apply("standard", future);
 
         assertFalse("apply resolved before the integration write landed", future.isDone());
+        pending.get(0).onResponse(mock(BulkResponse.class));
+        assertTrue(future.isDone());
+    }
+
+    // --- Rules --------------------------------------------------------------------------------
+
+    /** Disabling a rule records it under its id, with the offset it had. */
+    public void testSetRuleEnabledFalseRecordsTheRuleWithItsOffset() {
+        UserOverrides updated =
+                UserOverridesService.setRuleEnabled("r1", false, 42L)
+                        .apply(new UserOverrides(null, null, null, null));
+
+        assertEquals(1, updated.getRules().size());
+        assertEquals("r1", updated.getRules().get(0).getId());
+        assertEquals(Long.valueOf(42L), updated.getRules().get(0).getOffset());
+    }
+
+    /**
+     * Enabling a rule removes its entry: only disabled rules are recorded, so CTI decides again. The
+     * other disabled rules stay.
+     */
+    public void testSetRuleEnabledTrueRemovesOnlyThatEntry() {
+        UserOverrides current =
+                new UserOverrides(
+                        null,
+                        null,
+                        null,
+                        new ArrayList<>(
+                                List.of(
+                                        new UserOverrides.RuleOverride("r1", 1L),
+                                        new UserOverrides.RuleOverride("r2", 2L))));
+
+        UserOverrides updated = UserOverridesService.setRuleEnabled("r1", true, 9L).apply(current);
+
+        assertEquals(1, updated.getRules().size());
+        assertEquals("r2", updated.getRules().get(0).getId());
+        assertEquals("the input must not be mutated", 2, current.getRules().size());
+    }
+
+    /** Disabling a rule again records the offset it has now, once. */
+    public void testSetRuleEnabledFalseReplacesAnExistingEntry() {
+        UserOverrides current =
+                new UserOverrides(
+                        null, null, null, new ArrayList<>(List.of(new UserOverrides.RuleOverride("r1", 1L))));
+
+        UserOverrides updated = UserOverridesService.setRuleEnabled("r1", false, 5L).apply(current);
+
+        assertEquals(1, updated.getRules().size());
+        assertEquals(Long.valueOf(5L), updated.getRules().get(0).getOffset());
+    }
+
+    /** A rule decision leaves the policy, the filters and the integrations as they were. */
+    public void testSetRuleEnabledKeepsTheOtherSections() {
+        UserOverrides.PolicySettings policy =
+                new UserOverrides.PolicySettings(Boolean.FALSE, null, null, null);
+        List<UserOverrides.StoredFilter> filters =
+                List.of(new UserOverrides.StoredFilter("f1", "{\"id\":\"f1\"}"));
+        List<UserOverrides.IntegrationOverride> integrations =
+                List.of(new UserOverrides.IntegrationOverride("i1", Boolean.FALSE, null));
+
+        UserOverrides updated =
+                UserOverridesService.setRuleEnabled("r1", false, null)
+                        .apply(new UserOverrides(policy, filters, integrations, null));
+
+        assertSame(policy, updated.getPolicy());
+        assertEquals(filters, updated.getFilters());
+        assertEquals(integrations, updated.getIntegrations());
+    }
+
+    /** The other mutators keep the disabled rules: every section shares one registry document. */
+    public void testOtherMutatorsKeepTheDisabledRules() {
+        UserOverrides current =
+                new UserOverrides(
+                        null, null, null, new ArrayList<>(List.of(new UserOverrides.RuleOverride("r1", 1L))));
+
+        assertEquals(1, UserOverridesService.storeFilter("f1", "{}").apply(current).getRules().size());
+        assertEquals(1, UserOverridesService.removeFilter("f1").apply(current).getRules().size());
+        assertEquals(
+                1,
+                UserOverridesService.setIntegrationEnabled("i1", false).apply(current).getRules().size());
+    }
+
+    private static String ruleSource(String id, boolean enabled) {
+        return "{\"document\":{\"id\":\""
+                + id
+                + "\",\"enabled\":"
+                + enabled
+                + ",\"detection\":{\"condition\":\"selection\"}},"
+                + "\"offset\":42,\"hash\":{\"sha256\":\"stale\"},\"space\":{\"name\":\"standard\"}}";
+    }
+
+    /**
+     * Stubs the rules search of {@code apply} with the given stored rules, keyed by their logical id,
+     * each stored under {@code real-<id>}. Returns the captor of the search request.
+     */
+    private ArgumentCaptor<SearchRequest> stubRules(Map<String, String> sourcesByLogicalId) {
+        SearchHit[] hits =
+                sourcesByLogicalId.entrySet().stream()
+                        .map(
+                                entry -> {
+                                    SearchHit hit = new SearchHit(0, "real-" + entry.getKey(), null, null);
+                                    hit.sourceRef(new BytesArray(entry.getValue()));
+                                    return hit;
+                                })
+                        .toArray(SearchHit[]::new);
+        SearchResponse response = mock(SearchResponse.class);
+        when(response.getHits())
+                .thenReturn(
+                        new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 1.0f));
+        ArgumentCaptor<SearchRequest> captor = ArgumentCaptor.forClass(SearchRequest.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onResponse(response);
+                            return null;
+                        })
+                .when(this.client)
+                .search(captor.capture(), any());
+        return captor;
+    }
+
+    private static final String REGISTRY_WITH_DISABLED_RULE =
+            "{\"user_overrides\":{\"standard\":{\"rules\":{\"r1\":{\"enabled\":false,\"offset\":7}}}}}";
+
+    /**
+     * A recorded rule is disabled again on the document the rebuild wrote, under its real _id. The
+     * rest of the stored document, its CTI offset included, passes through, and its hash is
+     * recomputed.
+     */
+    public void testApplyDisablesARecordedRule() throws Exception {
+        stubRegistryPresent(REGISTRY_WITH_DISABLED_RULE, 1L, 1L);
+        stubRebuiltPolicy(REBUILT_POLICY);
+        ArgumentCaptor<SearchRequest> search = stubRules(Map.of("r1", ruleSource("r1", true)));
+        ArgumentCaptor<BulkRequest> bulkCaptor = ArgumentCaptor.forClass(BulkRequest.class);
+        stubBulkSucceeding(bulkCaptor);
+
+        applyAndCaptureWrittenPolicy();
+
+        assertEquals(Constants.INDEX_RULES, search.getValue().indices()[0]);
+        String query = search.getValue().source().query().toString();
+        assertTrue("the search must be scoped to the space", query.contains("standard"));
+        assertTrue(query.contains("r1"));
+
+        IndexRequest write = (IndexRequest) bulkCaptor.getValue().requests().get(0);
+        assertEquals(Constants.INDEX_RULES, write.index());
+        assertEquals("real-r1", write.id());
+        JsonNode written = MAPPER.readTree(write.source().utf8ToString());
+        assertFalse(written.path("document").path("enabled").asBoolean(true));
+        assertEquals(
+                "selection", written.path("document").path("detection").path("condition").asText());
+        assertEquals("the CTI offset of the rule must be kept", 42L, written.path("offset").asLong());
+        assertEquals("standard", written.path("space").path("name").asText());
+        assertNotEquals("stale", written.path("hash").path("sha256").asText());
+    }
+
+    /** A rule whose document already says disabled needs no write. */
+    public void testApplyLeavesARuleAlreadyDisabledAlone() throws Exception {
+        stubRegistryPresent(REGISTRY_WITH_DISABLED_RULE, 1L, 1L);
+        stubRebuiltPolicy(REBUILT_POLICY);
+        stubRules(Map.of("r1", ruleSource("r1", false)));
+
+        applyAndCaptureWrittenPolicy();
+
+        verify(this.client, never()).bulk(any(BulkRequest.class), any());
+    }
+
+    /**
+     * A recorded rule CTI no longer publishes is skipped, and its entry stays in the registry, so it
+     * is disabled again if the rule comes back.
+     */
+    public void testApplyKeepsTheEntryOfARuleCtiNoLongerPublishes() throws Exception {
+        stubRegistryPresent(REGISTRY_WITH_DISABLED_RULE, 1L, 1L);
+        stubRebuiltPolicy(REBUILT_POLICY);
+        stubRules(Map.of());
+        ArgumentCaptor<IndexRequest> indexCaptor = ArgumentCaptor.forClass(IndexRequest.class);
+        stubIndexSucceeding(indexCaptor);
+
+        PlainActionFuture<Void> future = PlainActionFuture.newFuture();
+        this.service.apply("standard", future);
+        future.actionGet();
+
+        verify(this.client, never()).bulk(any(BulkRequest.class), any());
+        for (IndexRequest write : indexCaptor.getAllValues()) {
+            assertNotEquals(
+                    "the registry must not be rewritten", Constants.USER_OVERRIDES_DOC_ID, write.id());
+        }
+    }
+
+    /**
+     * Apply must not resolve until the rule writes have landed: the sync sends the rules to Security
+     * Analytics right after it, and a rule read before the write would reach the detectors enabled.
+     */
+    public void testApplyDoesNotResolveUntilTheRulesAreWritten() throws Exception {
+        stubRegistryPresent(REGISTRY_WITH_DISABLED_RULE, 1L, 1L);
+        stubRebuiltPolicy(REBUILT_POLICY);
+        stubRules(Map.of("r1", ruleSource("r1", true)));
+        stubIndexSucceeding(ArgumentCaptor.forClass(IndexRequest.class));
+
+        List<ActionListener<BulkResponse>> pending = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            pending.add(invocation.getArgument(1));
+                            return null;
+                        })
+                .when(this.client)
+                .bulk(any(BulkRequest.class), any());
+
+        PlainActionFuture<Void> future = PlainActionFuture.newFuture();
+        this.service.apply("standard", future);
+
+        assertFalse("apply resolved before the rule write landed", future.isDone());
         pending.get(0).onResponse(mock(BulkResponse.class));
         assertTrue(future.isDone());
     }
