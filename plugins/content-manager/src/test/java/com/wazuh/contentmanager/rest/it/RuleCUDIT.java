@@ -24,6 +24,7 @@ import org.opensearch.core.rest.RestStatus;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.Map;
 
 import com.wazuh.contentmanager.ContentManagerRestTestCase;
 import com.wazuh.contentmanager.settings.PluginSettings;
@@ -368,7 +369,7 @@ public class RuleCUDIT extends ContentManagerRestTestCase {
                         },
                         "status": "experimental",
                         "logsource": {
-                            "product": "system",
+                            "product": "%s",
                             "category": "system"
                         },
                         "detection": {
@@ -382,6 +383,7 @@ public class RuleCUDIT extends ContentManagerRestTestCase {
                     }
                 }
                 """;
+        payload = String.format(Locale.ROOT, payload, integrationTitle);
         // spotless:on
 
         Response response = this.makeRequest("PUT", PluginSettings.RULES_URI + "/" + ruleId, payload);
@@ -400,6 +402,136 @@ public class RuleCUDIT extends ContentManagerRestTestCase {
         String policyHashAfter = this.getDraftPolicySpaceHash();
         assertNotEquals(
                 "Draft policy space hash should have been updated", policyHashBefore, policyHashAfter);
+    }
+
+    /**
+     * Update a rule with the title of another integration as {@code logsource.product}.
+     *
+     * <p>Verifies:
+     *
+     * <ul>
+     *   <li>Response status code is 400, with the same message as on create.
+     *   <li>The stored rule keeps its product and its hash.
+     * </ul>
+     *
+     * @throws IOException On failure to create the fixtures or to read the stored rule.
+     */
+    public void testPutRule_productOfAnotherIntegration() throws IOException {
+        String integrationTitle = "test-rule-put-own-int";
+        String otherTitle = "test-rule-put-other-int";
+        String integrationId = this.createIntegration(integrationTitle);
+        this.createIntegration(otherTitle);
+        String ruleId = this.createRule(integrationId, integrationTitle);
+        JsonNode sourceBefore = this.getResourceByDocumentId(Constants.INDEX_RULES, ruleId, "draft");
+
+        ResponseException e =
+                expectThrows(
+                        ResponseException.class,
+                        () ->
+                                this.makeRequest(
+                                        "PUT",
+                                        PluginSettings.RULES_URI + "/" + ruleId,
+                                        RuleCUDIT.ruleUpdate(
+                                                "Test Rule other product",
+                                                "\"logsource\": {\"product\": \"" + otherTitle + "\"},")));
+        assertEquals(
+                RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+        assertEquals(
+                "Rule logsource.product ('"
+                        + otherTitle
+                        + "') must match the integration's metadata.title ('"
+                        + integrationTitle
+                        + "').",
+                this.parseResponseAsMap(e.getResponse()).get("message"));
+
+        this.assertRuleUnchanged(ruleId, sourceBefore);
+    }
+
+    /**
+     * Update a rule without {@code logsource}, or with a {@code logsource.product} that is null or
+     * not a string.
+     *
+     * <p>Verifies: Response status code is 400 for each body, with the same message as on create, and
+     * the stored rule keeps its product and its hash.
+     *
+     * @throws IOException On failure to create the fixtures or to read the stored rule.
+     */
+    public void testPutRule_missingProduct() throws IOException {
+        String integrationTitle = "test-rule-put-noproduct";
+        String integrationId = this.createIntegration(integrationTitle);
+        String ruleId = this.createRule(integrationId, integrationTitle);
+        JsonNode sourceBefore = this.getResourceByDocumentId(Constants.INDEX_RULES, ruleId, "draft");
+
+        Map<String, String> productShownByLogsource =
+                Map.of(
+                        "", "null",
+                        "\"logsource\": {\"product\": null},", "null",
+                        "\"logsource\": {\"product\": []},", "");
+        for (Map.Entry<String, String> entry : productShownByLogsource.entrySet()) {
+            ResponseException e =
+                    expectThrows(
+                            ResponseException.class,
+                            () ->
+                                    this.makeRequest(
+                                            "PUT",
+                                            PluginSettings.RULES_URI + "/" + ruleId,
+                                            RuleCUDIT.ruleUpdate("Test Rule missing product", entry.getKey())));
+            assertEquals(
+                    entry.getKey(),
+                    RestStatus.BAD_REQUEST.getStatus(),
+                    e.getResponse().getStatusLine().getStatusCode());
+            assertEquals(
+                    entry.getKey(),
+                    "Rule logsource.product ('"
+                            + entry.getValue()
+                            + "') must match the integration's metadata.title ('"
+                            + integrationTitle
+                            + "').",
+                    this.parseResponseAsMap(e.getResponse()).get("message"));
+        }
+
+        this.assertRuleUnchanged(ruleId, sourceBefore);
+    }
+
+    /**
+     * A rule update body with the given title and {@code logsource} member (with its trailing comma).
+     */
+    private static String ruleUpdate(String title, String logsource) {
+        // spotless:off
+        String payload = """
+                {
+                    "type": "rule",
+                    "resource": {
+                        "metadata": {
+                            "title": "%s",
+                            "author": "Tester"
+                        },
+                        "status": "experimental",
+                        %s
+                        "detection": {
+                            "condition": "selection",
+                            "selection": {
+                                "event.action": ["updated_event"]
+                            }
+                        },
+                        "level": "medium",
+                        "enabled": true
+                    }
+                }
+                """;
+        // spotless:on
+        return String.format(Locale.ROOT, payload, title, logsource);
+    }
+
+    /** Asserts that the stored rule still has the product and the hash it had before. */
+    private void assertRuleUnchanged(String ruleId, JsonNode sourceBefore) throws IOException {
+        JsonNode sourceAfter = this.getResourceByDocumentId(Constants.INDEX_RULES, ruleId, "draft");
+        assertEquals(
+                sourceBefore.path(Constants.KEY_DOCUMENT).path(Constants.KEY_LOGSOURCE),
+                sourceAfter.path(Constants.KEY_DOCUMENT).path(Constants.KEY_LOGSOURCE));
+        assertEquals(
+                sourceBefore.path(Constants.KEY_HASH).path(Constants.KEY_SHA256).asText(),
+                sourceAfter.path(Constants.KEY_HASH).path(Constants.KEY_SHA256).asText());
     }
 
     /**

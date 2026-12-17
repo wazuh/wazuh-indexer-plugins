@@ -20,15 +20,20 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchSecurityException;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.rest.RestRequest.Method;
+import org.opensearch.search.SearchHit;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 import com.wazuh.contentmanager.action.UpdateRuleAction;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
@@ -74,8 +79,47 @@ public class TransportUpdateRuleAction extends AbstractTransportUpdateAction {
         String title = resource.get(Constants.KEY_METADATA).get(Constants.KEY_TITLE).asText();
         String id = resource.get(Constants.KEY_ID).asText();
 
-        return this.documentValidations.validateDuplicateTitle(
-                client, Constants.INDEX_RULES, Space.DRAFT.toString(), title, id, Constants.KEY_RULE);
+        RestResponse duplicateValidation =
+                this.documentValidations.validateDuplicateTitle(
+                        client, Constants.INDEX_RULES, Space.DRAFT.toString(), title, id, Constants.KEY_RULE);
+        if (duplicateValidation != null) return duplicateValidation;
+
+        return this.validateLogsourceProduct(client, id, resource);
+    }
+
+    /**
+     * Checks the rule's {@code logsource.product} against the title of the draft integration that
+     * lists the rule, as the create does against the integration it is created in.
+     */
+    @SuppressWarnings("unchecked")
+    private RestResponse validateLogsourceProduct(Client client, String id, JsonNode resource) {
+        SearchRequest searchRequest = new SearchRequest(Constants.INDEX_INTEGRATIONS);
+        searchRequest
+                .source()
+                .query(
+                        QueryBuilders.boolQuery()
+                                .must(
+                                        QueryBuilders.termQuery(Constants.KEY_DOCUMENT + "." + Constants.KEY_RULES, id))
+                                .filter(QueryBuilders.termQuery(Constants.Q_SPACE_NAME, Space.DRAFT.toString())))
+                .size(1)
+                .fetchSource(Constants.Q_DOCUMENT_TITLE, null);
+        SearchHit[] hits = client.search(searchRequest).actionGet().getHits().getHits();
+        if (hits.length == 0) {
+            return new RestResponse(
+                    String.format(Locale.ROOT, Constants.E_400_RULE_WITHOUT_INTEGRATION, id),
+                    RestStatus.BAD_REQUEST.getStatus());
+        }
+
+        String integrationTitle = null;
+        Map<String, Object> source = hits[0].getSourceAsMap();
+        Map<String, Object> document =
+                source != null ? (Map<String, Object>) source.get(Constants.KEY_DOCUMENT) : null;
+        Map<String, Object> metadata =
+                document != null ? (Map<String, Object>) document.get(Constants.KEY_METADATA) : null;
+        if (metadata != null) {
+            integrationTitle = (String) metadata.get(Constants.KEY_TITLE);
+        }
+        return this.documentValidations.validateRuleProduct(resource, integrationTitle);
     }
 
     /** Sends back to Security Analytics the rule the content still holds. */

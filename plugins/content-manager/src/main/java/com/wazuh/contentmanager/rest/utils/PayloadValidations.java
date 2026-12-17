@@ -559,6 +559,29 @@ public class PayloadValidations {
     }
 
     /**
+     * Validates that a rule's {@code logsource.product} is the {@code metadata.title} of its parent
+     * integration.
+     *
+     * @param resource The rule resource JSON node.
+     * @param integrationTitle The parent integration's title, or null if it has none.
+     * @return A 400 RestResponse if the product is missing or does not match, or null if valid.
+     */
+    public RestResponse validateRuleProduct(JsonNode resource, String integrationTitle) {
+        String ruleProduct = null;
+        if (resource.has(Constants.KEY_LOGSOURCE)
+                && resource.get(Constants.KEY_LOGSOURCE).has(Constants.KEY_PRODUCT)) {
+            ruleProduct = resource.get(Constants.KEY_LOGSOURCE).get(Constants.KEY_PRODUCT).asText();
+        }
+        if (integrationTitle == null || !integrationTitle.equals(ruleProduct)) {
+            return new RestResponse(
+                    String.format(
+                            Locale.ROOT, Constants.E_400_RULE_PRODUCT_MISMATCH, ruleProduct, integrationTitle),
+                    RestStatus.BAD_REQUEST.getStatus());
+        }
+        return null;
+    }
+
+    /**
      * Extracts a list of strings from a JSON node.
      *
      * @param parentNode The parent JSON node containing the list.
