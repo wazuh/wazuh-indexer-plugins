@@ -20,6 +20,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#1895](https://github.com/wazuh/wazuh-indexer-plugins/issues/1895) | Fix the policy update answering 500 instead of 400 to a null `resource` |
+| [#1898](https://github.com/wazuh/wazuh-indexer-plugins/issues/1898) | Fix the AI assistant settings and provider endpoints answering 500 instead of 400 to a JSON `null` body |
 | [#1897](https://github.com/wazuh/wazuh-indexer-plugins/issues/1897) | Fix Content Manager requests with a space name in upper or mixed case failing with 500 or moving the filter out of its space |
 
 ## Prior versions
