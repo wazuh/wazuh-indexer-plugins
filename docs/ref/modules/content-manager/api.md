@@ -1168,6 +1168,8 @@ The `message` field contains the UUID of the created rule.
 
 Updates an existing rule in the draft space. Unlike on create, `detection` and `logsource` are required on update, in addition to `metadata`.
 
+`logsource.product` must exactly match the `metadata.title` of the rule's parent integration. If it does not, or if no draft integration lists the rule, the update answers `400`.
+
 #### Request
 
 - Method: `PUT`
@@ -1225,7 +1227,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X PUT \
 #### Status codes
 
 - **200** — rule updated.
-- **400** — invalid request, not in draft space, or validation failure.
+- **400** — invalid request, not in draft space, or validation failure (including a `logsource.product` that does not match the parent integration, or a rule without a parent integration).
 - **404** — rule not found.
 - **409** — the new title is already used by another rule in the space.
 - **500** — internal error.
