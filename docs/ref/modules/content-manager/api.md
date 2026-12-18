@@ -475,6 +475,8 @@ Sends a log event to the Wazuh Engine for analysis. If an `integration` ID is pr
 - **`metadata`** (Object, optional) — optional metadata passed to the Engine.
 - **`trace_level`** (String, optional) — trace verbosity: `NONE`, `ASSET_ONLY`, or `ALL`. Defaults to `NONE`.
 
+> **Note**: The Content Manager plugin checks only `space`; `queue`, `location` and `event` are required by the Engine. A missing or invalid value does not answer `400`: the response is `200`, with the Engine's error in `normalization` (`status: "error"`) and `detection.status: "skipped"`. When `integration` is given it is looked up first, so an integration that is not in the requested space answers `400` before the Engine is called.
+
 #### Example request
 
 ```bash
@@ -641,13 +643,13 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 
 #### Status codes
 
-- **200** — logtest executed (check inner status fields).
-- **400** — missing/invalid fields or integration not found.
+- **200** — logtest executed (check inner status fields), also when the Engine rejects the event.
+- **400** — invalid JSON body, missing or invalid `space`, or integration not found.
 - **413** — request body exceeds `plugins.content_manager.logtest.max_body_bytes` (default 1 MiB); rejected before processing.
 - **429** — the logtest thread pool is saturated; too many concurrent requests. Retry later. The pool is
   sized by `plugins.content_manager.thread_pool.logtest.size` (default: half the allocated processors, at
   least one) with a queue of `plugins.content_manager.thread_pool.logtest.queue_size` (default 100).
-- **500** — Engine socket communication error or internal error.
+- **500** — internal error, such as a failed integration lookup (an Engine socket communication error answers `200` with `normalization.status: "error"` instead).
 
 ---
 
@@ -665,11 +667,13 @@ Sends a log event to the Wazuh Engine for decoding and normalization without per
 #### Request body
 
 - **`space`** (String, required) — `"test"`, `"standard"`, or `"custom"`.
-- **`queue`** (Integer, optional) — queue number for logtest execution.
-- **`location`** (String, optional) — log file path or logical source location.
-- **`event`** (String, optional) — raw log event to normalize.
+- **`queue`** (Integer, required) — queue number for logtest execution.
+- **`location`** (String, required) — log file path or logical source location.
+- **`event`** (String, required) — raw log event to normalize.
 - **`metadata`** (Object, optional) — optional metadata passed to the Engine.
 - **`trace_level`** (String, optional) — trace verbosity: `NONE`, `ASSET_ONLY`, or `ALL`. Defaults to `NONE`.
+
+> **Note**: The Content Manager plugin checks only `space`; `queue`, `location` and `event` are required by the Engine, which rejects a missing or invalid value with its own `400` and message.
 
 #### Example request
 
@@ -1166,7 +1170,7 @@ The `message` field contains the UUID of the created rule.
 
 ### Update rule
 
-Updates an existing rule in the draft space. Unlike on create, `detection` and `logsource` are required on update, in addition to `metadata`.
+Updates an existing rule in the draft space. As on create, `detection` and `logsource` are required, in addition to `metadata`.
 
 `logsource.product` must exactly match the `metadata.title` of the rule's parent integration. If it does not, or if no draft integration lists the rule, the update answers `400`.
 
@@ -1181,7 +1185,7 @@ Updates an existing rule in the draft space. Unlike on create, `detection` and `
 
 #### Request body
 
-- **`resource`** (Object, required) — updated rule definition (same fields as create, except `metadata.date`, which is read-only on update; see [Timestamps on create and update](#timestamps-on-create-and-update)).
+- **`resource`** (Object, required) — updated rule definition (same fields as create, except `metadata.date`, which is read-only on update; see [Timestamps on create and update](#timestamps-on-create-and-update)). `enabled` and `metadata.author` are required here: unlike on create, `enabled` is not defaulted and `metadata.author` is not optional.
 
 #### Example request
 
@@ -1928,7 +1932,7 @@ Creates a new key-value database in the draft space, linked to the specified int
 Fields within `resource`:
 
 - **`metadata`** (Object, required) — KVDB metadata (see below).
-- **`content`** (Object, required) — key-value data (at least one entry required).
+- **`content`** (Object, required) — key-value data.
 - **`enabled`** (Boolean, optional) — whether the KVDB is enabled. Defaults to `true`.
 
 Fields within `resource.metadata`:

@@ -6,7 +6,9 @@ a FAIL event (must not) through ``POST /logtest`` for each modifier.
 
 Validation tests also pin two openapi drifts: ``/logtest/normalization`` requires
 ``event`` (not ``input``), and the valid ``trace_level`` values are
-NONE / ASSET_ONLY / ALL.
+NONE / ASSET_ONLY / ALL. A missing ``queue`` is left to the Engine on both
+endpoints: ``/logtest`` reports it inside a 200 (``normalization.status:
+"error"``), ``/logtest/normalization`` with the Engine's own 400.
 
 Like promotion, the modifier setup permanently mutates the test space, so it
 names its resources uniquely per run.
@@ -44,6 +46,32 @@ class TestLogtestValidation:
         resp = client.post(C.LOGTEST_NORMALIZATION, json=body)
         assert resp.status_code == 400, resp.text
         assert "event" in resp.text.lower()
+
+    def test_logtest_missing_queue_is_engine_error(self, client):
+        body = {
+            "space": C.SPACE_TEST,
+            "location": "/var/log/test.log",
+            "event": "some raw event",
+            "trace_level": "NONE",
+        }
+        resp = client.post(C.LOGTEST, json=body)
+        assert resp.status_code == 200, resp.text
+        message = resp.json()["message"]
+        assert message["normalization"]["status"] == "error", resp.text
+        assert message["normalization"]["error"]["code"] == "ENGINE_ERROR", resp.text
+        assert "queue" in message["normalization"]["error"]["message"].lower(), resp.text
+        assert message["detection"]["status"] == "skipped", resp.text
+
+    def test_normalization_missing_queue_rejected(self, client):
+        body = {
+            "space": C.SPACE_TEST,
+            "location": "/var/log/test.log",
+            "event": "some raw event",
+            "trace_level": "NONE",
+        }
+        resp = client.post(C.LOGTEST_NORMALIZATION, json=body)
+        assert resp.status_code == 400, resp.text
+        assert "queue" in resp.json()["message"].lower(), resp.text
 
     def test_invalid_trace_level_rejected(self, client, reset_draft):
         body = {
