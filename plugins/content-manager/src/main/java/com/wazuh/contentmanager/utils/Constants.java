@@ -101,6 +101,10 @@ public class Constants {
             "Logtest is only supported for the 'test', 'custom' and 'standard' spaces. Received space: '%s'.";
     public static final String E_400_INTEGRATION_NOT_FOUND =
             "Integration [%s] not found in the '%s' space.";
+    public static final String E_400_RULE_PRODUCT_MISMATCH =
+            "Rule logsource.product ('%s') must match the integration's metadata.title ('%s').";
+    public static final String E_400_RULE_WITHOUT_INTEGRATION =
+            "Rule [%s] has no parent integration in the draft space.";
     public static final String E_400_PROMOTION_EMPTIES_DETECTOR =
             "Rule [%s] cannot be promoted because it would leave detector [%s] without enabled rules. "
                     + "Disable or delete the detector, or keep one of its rules enabled.";

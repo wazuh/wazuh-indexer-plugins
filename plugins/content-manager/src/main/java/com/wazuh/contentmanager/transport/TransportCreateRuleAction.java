@@ -144,24 +144,10 @@ public class TransportCreateRuleAction extends AbstractTransportCreateAction {
                                         String integrationTitle =
                                                 metadata != null ? (String) metadata.get(Constants.KEY_TITLE) : null;
 
-                                        String ruleProduct = null;
-                                        if (resource.has(Constants.KEY_LOGSOURCE)
-                                                && resource.get(Constants.KEY_LOGSOURCE).has(Constants.KEY_PRODUCT)) {
-                                            ruleProduct =
-                                                    resource.get(Constants.KEY_LOGSOURCE).get(Constants.KEY_PRODUCT).asText();
-                                        }
-
-                                        if (integrationTitle == null || !integrationTitle.equals(ruleProduct)) {
-                                            listener.onResponse(
-                                                    new RestResponse(
-                                                            "Rule logsource.product ('"
-                                                                    + ruleProduct
-                                                                    + "') must match the"
-                                                                    + " integration's"
-                                                                    + " metadata.title ('"
-                                                                    + integrationTitle
-                                                                    + "').",
-                                                            RestStatus.BAD_REQUEST.getStatus()));
+                                        RestResponse productError =
+                                                this.documentValidations.validateRuleProduct(resource, integrationTitle);
+                                        if (productError != null) {
+                                            listener.onResponse(productError);
                                             return;
                                         }
                                     }

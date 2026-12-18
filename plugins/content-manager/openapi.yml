@@ -902,6 +902,8 @@ paths:
       description: |
         Updates an existing rule in the draft space and returns its identifier.
         The rule is validated against the Wazuh engine before being stored.
+
+        **Validation Note:** The `logsource.product` field in the rule payload MUST exactly match the `metadata.title` of the rule's parent integration.
       operationId: updateRule
       parameters:
         - $ref: "#/components/parameters/id"
