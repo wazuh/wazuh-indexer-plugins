@@ -24,11 +24,9 @@ import org.apache.hc.core5.http.ContentType;
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.opensearch.action.get.GetResponse;
-import org.opensearch.action.index.IndexResponse;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
-import org.opensearch.core.action.ActionListener;
 import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.junit.annotations.TestLogging;
@@ -42,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
 import com.wazuh.contentmanager.cti.catalog.client.ApiClient;
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
@@ -57,9 +56,8 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -115,29 +113,6 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
                         this.apiClient,
                         this.consumersIndex,
                         indices);
-
-        // ContentIndex.create is now asynchronous; make the mocks complete their listener so the
-        // service's blocking bridge does not time out.
-        for (ContentIndex index : indices.values()) {
-            lenient()
-                    .doAnswer(
-                            invocation -> {
-                                ActionListener<IndexResponse> listener = invocation.getArgument(2);
-                                listener.onResponse(null);
-                                return null;
-                            })
-                    .when(index)
-                    .create(anyString(), any(JsonNode.class), any());
-            lenient()
-                    .doAnswer(
-                            invocation -> {
-                                ActionListener<IndexResponse> listener = invocation.getArgument(2);
-                                listener.onResponse(null);
-                                return null;
-                            })
-                    .when(index)
-                    .create(anyString(), any(JsonNode.class), any(), any());
-        }
     }
 
     @After
@@ -210,7 +185,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
         // Assert
         Assert.assertTrue("update() should return true on success", result);
         // Verify CREATE
-        verify(this.ruleIndex).create(eq("rule-1"), any(JsonNode.class), any(), any());
+        verify(this.ruleIndex).create(eq("rule-1"), any(JsonNode.class));
 
         // Verify UPDATE (offset is now passed as the third argument)
         verify(this.ruleIndex).update(eq("rule-2"), any(List.class), any());
@@ -263,7 +238,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
 
         doThrow(new RuntimeException("Simulated Indexing Failure"))
                 .when(this.ruleIndex)
-                .create(anyString(), any(JsonNode.class), any(), any());
+                .create(anyString(), any(JsonNode.class));
 
         when(this.consumersIndex.getConsumer(CONSUMER_TYPE)).thenReturn(this.getResponse);
         when(this.getResponse.isExists()).thenReturn(true);
@@ -318,8 +293,8 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
 
         // Assert
         Assert.assertTrue("update() should return true on success", result);
-        verify(this.ruleIndex, never()).create(anyString(), any(JsonNode.class), any(), any());
-        verify(this.decoderIndex, never()).create(anyString(), any(JsonNode.class), any(), any());
+        verify(this.ruleIndex, never()).create(anyString(), any(JsonNode.class));
+        verify(this.decoderIndex, never()).create(anyString(), any(JsonNode.class));
 
         ArgumentCaptor<LocalConsumer> consumerCaptor = ArgumentCaptor.forClass(LocalConsumer.class);
         verify(this.consumersIndex).setConsumer(consumerCaptor.capture(), eq(true));
@@ -340,7 +315,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
         LuceneTestCase.expectThrows(RuntimeException.class, () -> this.updateService.update(1, 5));
 
         // Assert — no checkpoint written because no batch completed
-        verify(this.ruleIndex, never()).create(anyString(), any(JsonNode.class), any(), any());
+        verify(this.ruleIndex, never()).create(anyString(), any(JsonNode.class));
         verify(this.consumersIndex, never()).setConsumer(any(LocalConsumer.class), anyBoolean());
     }
 
@@ -375,7 +350,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
 
         doThrow(new RuntimeException("Simulated Indexing Failure"))
                 .when(this.ruleIndex)
-                .create(anyString(), any(JsonNode.class), any(), any());
+                .create(anyString(), any(JsonNode.class));
 
         // Act
         LuceneTestCase.expectThrows(RuntimeException.class, () -> this.updateService.update(29, 30));
@@ -464,8 +439,8 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
 
         // Assert
         Assert.assertTrue("update() should return true on success", result);
-        verify(this.ruleIndex, never()).create(anyString(), any(JsonNode.class), any(), any());
-        verify(this.decoderIndex, never()).create(anyString(), any(JsonNode.class), any(), any());
+        verify(this.ruleIndex, never()).create(anyString(), any(JsonNode.class));
+        verify(this.decoderIndex, never()).create(anyString(), any(JsonNode.class));
 
         ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
         verify(this.consumersIndex).setConsumer(captor.capture(), eq(true));
@@ -594,21 +569,11 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
                                 200, changesJson.getBytes(StandardCharsets.UTF_8), ContentType.APPLICATION_JSON));
 
         // First two creates succeed, third throws
-        doAnswer(
-                        invocation -> {
-                            ActionListener<IndexResponse> listener = invocation.getArgument(2);
-                            listener.onResponse(null);
-                            return null;
-                        })
-                .doAnswer(
-                        invocation -> {
-                            ActionListener<IndexResponse> listener = invocation.getArgument(2);
-                            listener.onResponse(null);
-                            return null;
-                        })
+        doNothing()
+                .doNothing()
                 .doThrow(new RuntimeException("Simulated circuit breaker"))
                 .when(this.ruleIndex)
-                .create(anyString(), any(JsonNode.class), any(), any());
+                .create(anyString(), any(JsonNode.class));
 
         when(this.consumersIndex.getConsumer(CONSUMER_TYPE)).thenReturn(this.getResponse);
         when(this.getResponse.isExists()).thenReturn(true);
@@ -662,7 +627,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
 
         Assert.assertTrue("update() should return true on success", result);
         ArgumentCaptor<JsonNode> payloadCaptor = ArgumentCaptor.forClass(JsonNode.class);
-        verify(this.cveIndex).create(eq("TID-123"), payloadCaptor.capture(), any(), any());
+        verify(this.cveIndex).create(eq("TID-123"), payloadCaptor.capture());
         Assert.assertEquals("TID", payloadCaptor.getValue().get("type").asText());
         Assert.assertEquals(70L, payloadCaptor.getValue().get("offset").asLong());
     }
@@ -862,20 +827,7 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
     private UpdateLogs logsOfFailedUpdate(Exception applyFailure, Exception checkpointFailure)
             throws Exception {
         this.mockChanges(CREATE_THEN_FAIL_CHANGES);
-        doAnswer(
-                        invocation -> {
-                            ActionListener<IndexResponse> listener = invocation.getArgument(2);
-                            listener.onResponse(null);
-                            return null;
-                        })
-                .doAnswer(
-                        invocation -> {
-                            ActionListener<IndexResponse> listener = invocation.getArgument(2);
-                            listener.onFailure(applyFailure);
-                            return null;
-                        })
-                .when(this.ruleIndex)
-                .create(anyString(), any(JsonNode.class), any(), any());
+        doNothing().doThrow(applyFailure).when(this.ruleIndex).create(anyString(), any(JsonNode.class));
         doThrow(checkpointFailure).when(this.consumersIndex).setConsumer(any(LocalConsumer.class), eq(true));
 
         try (CapturingAppender logs = CapturingAppender.attach(UpdateServiceImpl.class)) {
@@ -972,6 +924,25 @@ public class UpdateServiceImplTests extends OpenSearchTestCase {
                                 message ->
                                         message.startsWith("Failed to")
                                                 || message.startsWith("Error during")));
+    }
+
+    /**
+     * A failure without a message, such as a wait for the cluster that ran out, is logged with its
+     * class, so the lines do not end in {@code null}.
+     */
+    public void testUpdate_FailureWithoutAMessageIsLoggedWithItsClass() throws Exception {
+        UpdateLogs logs = this.logsOfFailedUpdate(new TimeoutException(), new TimeoutException());
+
+        Assert.assertEquals(logs.errors().toString(), 3, logs.errors().size());
+        UpdateServiceImplTests.assertEachLoggedOnce(
+                logs.errors(),
+                "Failed to apply offset [102]",
+                "Failed to persist failure checkpoint at offset [101]",
+                "Error during content update");
+        for (String error : logs.errors()) {
+            Assert.assertTrue(error, error.endsWith(": java.util.concurrent.TimeoutException"));
+            Assert.assertFalse(error, error.endsWith(": null"));
+        }
     }
 
     /** Unwraps the chain update() wraps a failure in, so a test can assert on the original message. */

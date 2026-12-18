@@ -25,16 +25,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.get.GetResponse;
-import org.opensearch.action.support.WriteRequest;
-import org.opensearch.core.action.ActionListener;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 
 import com.wazuh.contentmanager.cti.catalog.client.ApiClient;
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
@@ -240,7 +235,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
             log.info(Constants.I_LOG_UPDATE_CONSUMER_SUCCESS, this.consumerType, lastAppliedOffset);
             return true;
         } catch (Exception e) {
-            log.log(NodeShutdown.levelFor(e, Level.ERROR), Constants.E_LOG_UPDATE_FAILED, e.getMessage());
+            log.log(NodeShutdown.levelFor(e, Level.ERROR), Constants.E_LOG_UPDATE_FAILED, e.toString());
             throw new RuntimeException("Update failed for consumer [" + this.consumerType + "]", e);
         }
     }
@@ -282,18 +277,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                     if (type != null) {
                         index = this.indices.get(type);
                         if (index != null) {
-                            CompletableFuture<Void> future = new CompletableFuture<>();
-                            index.create(
-                                    id,
-                                    payload,
-                                    ActionListener.wrap(r -> future.complete(null), future::completeExceptionally),
-                                    WriteRequest.RefreshPolicy.NONE);
-                            try {
-                                future.get(PluginSettings.getInstance().getClientTimeout(), TimeUnit.SECONDS);
-                            } catch (ExecutionException e) {
-                                Throwable cause = e.getCause();
-                                throw (cause instanceof Exception ex) ? ex : e;
-                            }
+                            index.create(id, payload);
                         } else {
                             log.warn(Constants.W_LOG_UPDATE_NO_INDEX_FOR_TYPE, type);
                         }
@@ -424,15 +408,10 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                     patchException.getOffset(),
                     Offset.Type.UPDATE,
                     patchException.getId(),
-                    e.getMessage());
+                    e.toString());
         } else {
             log.log(
-                    level,
-                    Constants.E_LOG_UPDATE_APPLY_OFFSET_FAILED,
-                    offset,
-                    type,
-                    resource,
-                    e.getMessage());
+                    level, Constants.E_LOG_UPDATE_APPLY_OFFSET_FAILED, offset, type, resource, e.toString());
         }
     }
 
@@ -469,7 +448,7 @@ public class UpdateServiceImpl extends AbstractService implements UpdateService 
                         NodeShutdown.levelFor(ce, Level.ERROR),
                         "Failed to persist failure checkpoint at offset [{}]: {}",
                         lastAppliedOffset,
-                        ce.getMessage());
+                        ce.toString());
             }
         }
     }

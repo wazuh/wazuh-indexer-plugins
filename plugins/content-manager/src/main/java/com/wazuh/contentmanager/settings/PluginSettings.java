@@ -509,8 +509,9 @@ public class PluginSettings {
     /**
      * Maximum number of times a bulk operation the cluster shed under load (circuit breaker trip,
      * indexing-pressure rejection, 429/503) is re-submitted before its documents are counted as
-     * dropped. Dynamic: pressure that outlasts the default budget is discovered during an incident,
-     * not at configuration time.
+     * dropped. It is also the number of additional times the content update waits the client timeout
+     * for a request to the cluster that has not answered yet. Dynamic: pressure that outlasts the
+     * default budget is discovered during an incident, not at configuration time.
      */
     public static final Setting<Integer> BULK_SHED_MAX_RETRIES =
             Setting.intSetting(
