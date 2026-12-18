@@ -26,11 +26,15 @@ import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
+import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.rest.OpenSearchRestTestCase;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.UUID;
 
 import static org.hamcrest.Matchers.containsString;
 
@@ -388,5 +392,33 @@ public class AiAssistantSettingsAdminIT extends OpenSearchRestTestCase {
         ResponseException exception =
                 expectThrows(ResponseException.class, () -> client().performRequest(create));
         assertEquals(400, exception.getResponse().getStatusLine().getStatusCode());
+    }
+
+    /**
+     * Verifies that the settings write, the provider creation and the provider update answer {@code
+     * 400 Invalid request body.} to a body that is the JSON literal {@code null}.
+     *
+     * @throws IOException if there is an issue with the HTTP request
+     * @throws ParseException if there is an issue parsing the response
+     */
+    public void testWriteRoutesRejectJsonNullBody() throws IOException, ParseException {
+        for (Request request :
+                List.of(
+                        new Request("PUT", SETTINGS_URI),
+                        new Request("POST", PROVIDERS_URI),
+                        new Request("PUT", PROVIDERS_URI + "/" + UUID.randomUUID()))) {
+            request.setJsonEntity("null");
+            ResponseException exception =
+                    OpenSearchTestCase.expectThrows(
+                            ResponseException.class,
+                            () -> OpenSearchRestTestCase.client().performRequest(request));
+            String body =
+                    EntityUtils.toString(exception.getResponse().getEntity(), StandardCharsets.UTF_8);
+            Assert.assertEquals(
+                    request.getMethod() + " " + request.getEndpoint() + " -> " + body,
+                    400,
+                    exception.getResponse().getStatusLine().getStatusCode());
+            Assert.assertEquals("Invalid request body.", MAPPER.readTree(body).path("message").asText());
+        }
     }
 }

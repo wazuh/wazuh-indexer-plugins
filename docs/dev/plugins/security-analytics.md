@@ -55,9 +55,23 @@ On a cache miss, the service issues a `MultiGetRequest` against both the pre-pac
 Index requests are accumulated in a `ConcurrentLinkedQueue<IndexRequest>`. Two flush paths drain this queue:
 
 - **Batch trigger**: every time the pending count reaches a multiple of `enriched_findings_bulk_size` (default `100`, range 10–1000, dynamic), the thread that incremented the counter calls `drainAndFlush()` immediately.
-- **Periodic flush**: a fixed-delay scheduler fires `drainAndFlush()` every `enriched_findings_flush_interval` (default `5` seconds, range 1–60, dynamic) to drain any remainder that has not yet reached the batch threshold. Changing this setting at runtime cancels and reschedules the flush job (`setFlushInterval()`).
+- **Periodic flush**: a fixed-delay scheduler fires `periodicFlush()` every `enriched_findings_flush_interval` (default `5` seconds, range 1–60, dynamic), which starts the resend of the writes waiting for a retry, one bulk first, and then calls `drainAndFlush()` to drain any remainder that has not yet reached the batch threshold. Changing this setting at runtime cancels and reschedules the flush job (`setFlushInterval()`).
 
-`drainAndFlush()` polls all pending requests into a single `BulkRequest` and calls `client.bulk()`. The call is wrapped in `threadPool.getThreadContext().stashContext()` so the security plugin accepts the request regardless of which thread pool the flush runs on.
+`drainAndFlush()` polls all pending requests into a single `BulkRequest` and calls `client.bulk()`. It sends nothing while the writes are paused (see below), and the requests stay queued. The call is wrapped in `threadPool.getThreadContext().stashContext()` so the security plugin accepts the request regardless of which thread pool the flush runs on.
+
+A write that fails for a transient reason (a rejection, an unavailable or timed-out shard, a cluster block that lifts on its own, a closing or disconnected node) goes on a retry queue. Only the periodic flush resends it, in bulks of at most `enriched_findings_bulk_size`, so the flush interval is the backoff. A flush resends one bulk first, and the rest of the queue waits for its answer. If no node rejected it, the rest of the queue follows at once. If a node rejected it, whether the answer came back at once, from the node that sends the bulk, or later in the bulk response, from the node that holds the shard, the flush resends nothing else: the writes not sent stay queued without spending an attempt, and the next flush asks again with one bulk. While that first bulk is not answered, the following flushes resend nothing. A write is resent at most `enriched_findings_max_retries` times, and at most `enriched_findings_max_pending_retries` writes wait.
+
+A rejection is a node refusing a write to shed load: an indexing-pressure limit or a full `write` thread pool, on the node that sends the bulk or on the one that holds the shard. A rejection after which the retry queue is still under half full pauses nothing. A write rejected with the queue at least half full pauses the writes and the reads: `drainAndFlush()` sends no bulk and `processQueue()` starts no batch, so findings wait in `findingsQueue`, bounded by `enriched_findings_max_pending`. The pause lasts until a flush resends a bulk and no node rejects it, or finds no write to resend. While the rejections go on, each flush sends at most that one bulk and nothing else: no new write goes out and no batch starts, so the pause can last flush after flush. The batches in flight when the writes are paused still finish, and their documents (one per triggering event and matched rule) leave in one bulk once the pause ends.
+
+Only a rejection pauses. Any other transient failure is retried without a pause, because it can be tied to one index, such as the flood-stage block of one findings index, and would otherwise hold the findings of every category flush after flush.
+
+A write is dropped and counted (`getDroppedCount()`) when it fails for a permanent reason, runs out of attempts or finds the retry queue full. Each `ERROR` line says which limit ran out for the writes dropped for a limit, and names no limit for a permanent failure:
+
+| Line | Meaning |
+| --- | --- |
+| `Bulk indexing of enriched findings failed, dropped N of M findings: A out of attempts (limit of R resends), F with the retry queue full (limit of Q writes)` | A bulk that failed as a whole. |
+| `Bulk indexing of enriched findings dropped N findings: [<id>: <failure> (out of attempts), <id>: <failure> (retry queue full), <id>: <failure>]` | Items of a bulk response. An entry with no limit is a permanent failure. |
+| `Bulk indexing of enriched findings failed, dropped N findings` | A bulk that failed as a whole for a permanent reason. |
 
 ### Document build offloading
 
@@ -136,7 +150,7 @@ sequenceDiagram
 - **`plugins.security_analytics.enriched_findings_max_pending`** (default `100000`, range 1–1000000, dynamic) — maximum number of findings waiting in `findingsQueue`; past it, findings are refused and lost.
 - **`plugins.security_analytics.enriched_findings_flush_interval`** (default `5` seconds, range 1–60, dynamic) — interval between periodic flush runs.
 - **`plugins.security_analytics.enriched_findings_enrich_batch_size`** (default `100`, range 1–1000, dynamic) — number of findings drained from the queue per in-flight permit.
-- **`plugins.security_analytics.enriched_findings_max_retries`** (default `5`, range 0–20, dynamic) — maximum number of times a write that failed for a transient reason is resent, and a triggering event not read is read again, one attempt per periodic flush. `0` disables both.
+- **`plugins.security_analytics.enriched_findings_max_retries`** (default `5`, range 0–20, dynamic) — maximum number of times a write that failed for a transient reason is resent, and a triggering event not read is read again, at most one attempt per periodic flush. `0` disables both.
 - **`plugins.security_analytics.enriched_findings_max_pending_retries`** (default `10000`, range 0–1000000, dynamic) — maximum number of writes waiting for a retry, and, separately, of findings waiting to read their triggering events again.
 - **`plugins.security_analytics.enriched_findings_rule_cache_max_size`** (default `10000`, minimum `0`, **static — requires a node restart**) — maximum number of rule-metadata entries cached in memory.
 - **Index operation type** (`CREATE`, not configurable) — prevents overwriting existing enriched findings.

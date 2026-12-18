@@ -32,7 +32,10 @@ import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -48,7 +51,9 @@ import org.junit.Before;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -82,10 +87,18 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
                     Constants.KEY_LOGSOURCE,
                     Map.of(Constants.KEY_PRODUCT, "test-product"));
 
+    private static final String PARENT_TITLE = "test-product";
+
     private static final String UPDATE_PAYLOAD =
-            "{\"type\":\"rule\",\"resource\":{\"enabled\":true,"
-                    + "\"metadata\":{\"title\":\"Updated rule\",\"author\":\"Tester\"},"
-                    + "\"logsource\":{\"product\":\"test-product\"}}}";
+            TransportUpdateRuleActionTests.updatePayload("\"logsource\":{\"product\":\"test-product\"}");
+
+    /** An update body with the given {@code logsource} member, or none if it is empty. */
+    private static String updatePayload(String logsource) {
+        return "{\"type\":\"rule\",\"resource\":{\"enabled\":true,"
+                + "\"metadata\":{\"title\":\"Updated rule\",\"author\":\"Tester\"}"
+                + (logsource.isEmpty() ? "" : "," + logsource)
+                + "}}";
+    }
 
     private Client client;
     private ThreadContext threadContext;
@@ -133,12 +146,33 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
         return response;
     }
 
+    /** The stored rule every read of it answers: in draft, with the parent's product. */
+    private static GetResponse storedRule() {
+        GetResponse stored = mock(GetResponse.class);
+        when(stored.isExists()).thenReturn(true);
+        Map<String, Object> source =
+                Map.of(
+                        Constants.KEY_SPACE,
+                        Map.of(Constants.KEY_NAME, "draft"),
+                        Constants.KEY_DOCUMENT,
+                        STORED_RULE);
+        when(stored.getSourceAsMap()).thenReturn(source);
+        when(stored.getSourceAsString())
+                .thenReturn(
+                        "{\"space\":{\"name\":\"draft\"},\"document\":{\"id\":\""
+                                + RULE_ID
+                                + "\",\"metadata\":{\"title\":\"Stored rule\",\"author\":\"Tester\"}}}");
+        return stored;
+    }
+
     /**
      * Stubs what a rule update reads before it writes: the draft policy, the stored rule (in draft),
-     * and no other rule with the new title. Every read of the stored rule answers {@code stored}.
+     * no other rule with the new title, and the draft integration that lists the rule, titled {@code
+     * parentTitle} ({@code null} for no such integration). Every read of the stored rule answers
+     * {@code stored}.
      */
     @SuppressWarnings("unchecked")
-    private void stubRuleUpdateReads(GetResponse stored) {
+    private void stubRuleUpdateReads(GetResponse stored, String parentTitle) {
         SearchResponse draftPolicy = TransportUpdateRuleActionTests.searchResponse(1);
         SearchResponse noRules = TransportUpdateRuleActionTests.searchResponse(0);
         doAnswer(
@@ -151,6 +185,32 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
         ActionFuture<SearchResponse> noDuplicate = mock(ActionFuture.class);
         when(noDuplicate.actionGet()).thenReturn(noRules);
         when(this.client.search(any(SearchRequest.class))).thenReturn(noDuplicate);
+        SearchHit[] parents = new SearchHit[0];
+        if (parentTitle != null) {
+            SearchHit parent = new SearchHit(0, "parent-integration", Map.of(), Map.of());
+            parent.sourceRef(
+                    new BytesArray("{\"document\":{\"metadata\":{\"title\":\"" + parentTitle + "\"}}}"));
+            parents = new SearchHit[] {parent};
+        }
+        SearchResponse parentResponse = mock(SearchResponse.class);
+        when(parentResponse.getHits())
+                .thenReturn(
+                        new SearchHits(
+                                parents, new TotalHits(parents.length, TotalHits.Relation.EQUAL_TO), 0.0f));
+        ActionFuture<SearchResponse> parentSearch = mock(ActionFuture.class);
+        when(parentSearch.actionGet()).thenReturn(parentResponse);
+        // Only the lookup of the draft integration that lists the rule gets the parent.
+        QueryBuilder parentQuery =
+                QueryBuilders.boolQuery()
+                        .must(QueryBuilders.termQuery("document.rules", RULE_ID))
+                        .filter(QueryBuilders.termQuery("space.name", "draft"));
+        when(this.client.search(
+                        argThat(
+                                (SearchRequest r) ->
+                                        r != null
+                                                && Arrays.asList(r.indices()).equals(List.of(Constants.INDEX_INTEGRATIONS))
+                                                && parentQuery.equals(r.source().query()))))
+                .thenReturn(parentSearch);
 
         GetRequestBuilder getBuilder = mock(GetRequestBuilder.class);
         when(getBuilder.setFetchSource(false)).thenReturn(getBuilder);
@@ -175,21 +235,7 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
      */
     @SuppressWarnings("unchecked")
     public void testRefusedContentWriteRestoresTheStoredRuleAsThePlugin() throws Exception {
-        GetResponse stored = mock(GetResponse.class);
-        when(stored.isExists()).thenReturn(true);
-        Map<String, Object> source =
-                Map.of(
-                        Constants.KEY_SPACE,
-                        Map.of(Constants.KEY_NAME, "draft"),
-                        Constants.KEY_DOCUMENT,
-                        STORED_RULE);
-        when(stored.getSourceAsMap()).thenReturn(source);
-        when(stored.getSourceAsString())
-                .thenReturn(
-                        "{\"space\":{\"name\":\"draft\"},\"document\":{\"id\":\""
-                                + RULE_ID
-                                + "\",\"metadata\":{\"title\":\"Stored rule\",\"author\":\"Tester\"}}}");
-        this.stubRuleUpdateReads(stored);
+        this.stubRuleUpdateReads(TransportUpdateRuleActionTests.storedRule(), PARENT_TITLE);
         doAnswer(
                         invocation -> {
                             invocation
@@ -240,5 +286,141 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
                         "cluster:admin/wazuh/securityanalytics/rule/custom/write PUT 'Stored rule' as null"),
                 sentToSecurityAnalytics);
         Assert.assertEquals("the-caller", this.threadContext.getTransient("caller"));
+    }
+
+    /** Sends {@code payload} as an update of the rule and returns the answer. */
+    private ContentResponse update(String payload) {
+        AtomicReference<ContentResponse> response = new AtomicReference<>();
+        this.action.doExecute(
+                mock(Task.class),
+                new ContentUpdateRequest(
+                        RestRequest.Method.PUT, RULE_ID, payload.getBytes(StandardCharsets.UTF_8), "json"),
+                ActionListener.wrap(response::set, e -> Assert.fail(e.getMessage())));
+        return response.get();
+    }
+
+    /**
+     * Stubs the writes of an update so that they succeed: what is sent to Security Analytics (method
+     * and whether it carries the parent's product) goes to {@code sentToSecurityAnalytics}, the ids
+     * written to the content to {@code written}.
+     */
+    @SuppressWarnings("unchecked")
+    private void stubWrites(List<String> sentToSecurityAnalytics, List<String> written) {
+        doAnswer(
+                        invocation -> {
+                            WIndexCustomRuleRequest request = invocation.getArgument(1);
+                            sentToSecurityAnalytics.add(
+                                    request.getMethod()
+                                            + " "
+                                            + request.getRule().contains("\"" + PARENT_TITLE + "\""));
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), argThat(r -> r instanceof WIndexCustomRuleRequest), any());
+        doAnswer(
+                        invocation -> {
+                            written.add(invocation.<IndexRequest>getArgument(0).id());
+                            invocation.<ActionListener<IndexResponse>>getArgument(1).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any(ActionListener.class));
+    }
+
+    /**
+     * An update whose {@code logsource.product} is another integration's title is refused with the
+     * create's message, and nothing is sent to Security Analytics or written.
+     */
+    public void testUpdateWithAnotherIntegrationsProductIsRefused() {
+        this.stubRuleUpdateReads(TransportUpdateRuleActionTests.storedRule(), PARENT_TITLE);
+        List<String> sentToSecurityAnalytics = new ArrayList<>();
+        List<String> written = new ArrayList<>();
+        this.stubWrites(sentToSecurityAnalytics, written);
+
+        ContentResponse response =
+                this.update(
+                        TransportUpdateRuleActionTests.updatePayload(
+                                "\"logsource\":{\"product\":\"other-integration\"}"));
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        Assert.assertEquals(
+                "Rule logsource.product ('other-integration') must match the integration's"
+                        + " metadata.title ('test-product').",
+                response.getMessage());
+        Assert.assertEquals(List.of(), sentToSecurityAnalytics);
+        Assert.assertEquals(List.of(), written);
+    }
+
+    /**
+     * An update with no {@code logsource}, or with a {@code product} that is missing, not a string or
+     * empty, is refused with a 400 before Security Analytics is called, and nothing is written.
+     */
+    public void testUpdateWithoutAProductIsRefused() {
+        this.stubRuleUpdateReads(TransportUpdateRuleActionTests.storedRule(), PARENT_TITLE);
+        List<String> sentToSecurityAnalytics = new ArrayList<>();
+        List<String> written = new ArrayList<>();
+        this.stubWrites(sentToSecurityAnalytics, written);
+        Map<String, String> productShownByLogsource =
+                Map.of(
+                        "", "null",
+                        "\"logsource\":null", "null",
+                        "\"logsource\":{}", "null",
+                        "\"logsource\":{\"product\":null}", "null",
+                        "\"logsource\":{\"product\":[]}", "",
+                        "\"logsource\":{\"product\":{}}", "",
+                        "\"logsource\":{\"product\":\"\"}", "");
+
+        for (Map.Entry<String, String> entry : productShownByLogsource.entrySet()) {
+            ContentResponse response =
+                    this.update(TransportUpdateRuleActionTests.updatePayload(entry.getKey()));
+
+            Assert.assertEquals(entry.getKey(), RestStatus.BAD_REQUEST, response.getStatus());
+            Assert.assertEquals(
+                    entry.getKey(),
+                    "Rule logsource.product ('"
+                            + entry.getValue()
+                            + "') must match the integration's metadata.title ('test-product').",
+                    response.getMessage());
+        }
+        Assert.assertEquals(List.of(), sentToSecurityAnalytics);
+        Assert.assertEquals(List.of(), written);
+    }
+
+    /**
+     * An update of a rule that no draft integration lists is refused, and nothing is sent to Security
+     * Analytics or written.
+     */
+    public void testUpdateOfARuleWithoutParentIntegrationIsRefused() {
+        this.stubRuleUpdateReads(TransportUpdateRuleActionTests.storedRule(), null);
+        List<String> sentToSecurityAnalytics = new ArrayList<>();
+        List<String> written = new ArrayList<>();
+        this.stubWrites(sentToSecurityAnalytics, written);
+
+        ContentResponse response = this.update(UPDATE_PAYLOAD);
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        Assert.assertEquals(
+                String.format(Locale.ROOT, Constants.E_400_RULE_WITHOUT_INTEGRATION, RULE_ID),
+                response.getMessage());
+        Assert.assertEquals(List.of(), sentToSecurityAnalytics);
+        Assert.assertEquals(List.of(), written);
+    }
+
+    /**
+     * An update whose product is its parent integration's title is sent to Security Analytics and
+     * written, and answers 200.
+     */
+    public void testUpdateWithTheParentsProductIsSyncedAndWritten() {
+        this.stubRuleUpdateReads(TransportUpdateRuleActionTests.storedRule(), PARENT_TITLE);
+        List<String> sentToSecurityAnalytics = new ArrayList<>();
+        List<String> written = new ArrayList<>();
+        this.stubWrites(sentToSecurityAnalytics, written);
+
+        ContentResponse response = this.update(UPDATE_PAYLOAD);
+
+        Assert.assertEquals(response.getMessage(), RestStatus.OK, response.getStatus());
+        Assert.assertEquals(List.of("PUT true"), sentToSecurityAnalytics);
+        Assert.assertEquals(List.of(RULE_ID), written);
     }
 }

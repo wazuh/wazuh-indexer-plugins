@@ -902,6 +902,8 @@ paths:
       description: |
         Updates an existing rule in the draft space and returns its identifier.
         The rule is validated against the Wazuh engine before being stored.
+
+        **Validation Note:** The `logsource.product` field in the rule payload MUST exactly match the `metadata.title` of the rule's parent integration.
       operationId: updateRule
       parameters:
         - $ref: "#/components/parameters/id"
@@ -1845,10 +1847,14 @@ components:
       description: |
         Only `space` is validated by the Content Manager plugin itself, and a missing
         or null `trace_level` defaults to `NONE`; `queue`, `location`, `event`, and
-        `trace_level` are forwarded as-is to the Wazuh Engine,
-        which rejects missing/invalid values (e.g. an unknown `trace_level`) with its own
-        `400 Bad Request` message format, not the plugin's standard `"Missing [x] field."`
-        format. Fields not listed below are also forwarded to the Engine rather than
+        `trace_level` are forwarded as-is to the Wazuh Engine. On this endpoint the
+        Engine's rejection of a missing/invalid value (e.g. an unknown `trace_level`)
+        is not an HTTP error: the response is `200 OK`, with the Engine's message in
+        `message.normalization.error.message` (`message.normalization.status: "error"`)
+        and `message.detection.status: "skipped"`. When `integration` is given it is looked up
+        first, and one that is not in the requested space answers `400` before the
+        Engine is called.
+        Fields not listed below are also forwarded to the Engine rather than
         rejected by the plugin.
       required:
         - space
@@ -1875,7 +1881,8 @@ components:
 
         queue:
           type: integer
-          minimum: 0
+          minimum: 1
+          maximum: 127
           description: Queue number used for logtest execution
           example: 1
 
@@ -1919,6 +1926,7 @@ components:
       required:
         - space
         - queue
+        - location
         - event
       properties:
         space:
@@ -1932,7 +1940,8 @@ components:
 
         queue:
           type: integer
-          minimum: 0
+          minimum: 1
+          maximum: 127
           description: Queue number used for logtest execution
           example: 1
 

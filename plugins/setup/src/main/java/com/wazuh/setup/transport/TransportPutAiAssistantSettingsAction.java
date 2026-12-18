@@ -200,6 +200,9 @@ public class TransportPutAiAssistantSettingsAction
     @SuppressWarnings("unchecked")
     private static Map<String, Object> parseBody(String payload) throws Exception {
         JsonNode root = MAPPER.readTree(payload);
+        if (root == null || !root.isObject()) {
+            throw new IllegalArgumentException("request body must be a JSON object");
+        }
         return MAPPER.convertValue(root, Map.class);
     }
 }
