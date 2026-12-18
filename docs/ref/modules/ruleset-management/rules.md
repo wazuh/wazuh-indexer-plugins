@@ -297,7 +297,7 @@ process.command_line|base64offset|contains: "/bin/bash"
 
 #### `wide`
 
-Transforms the value to a UTF-16 (wide-character) byte sequence before comparison. Must be chained with an encoding modifier such as `base64` or `base64offset` — it cannot be the final modifier in the chain because the intermediate representation contains null bytes.
+Transforms the value to a UTF-16 (wide-character) byte sequence before comparison. It must be followed in the chain by an encoding modifier, `base64` or `base64offset`, because the intermediate representation contains null bytes. A rule where neither comes after `wide` is rejected when it is created or updated.
 
 ```yaml
 process.command_line|wide|base64offset|contains: "ping"
@@ -357,7 +357,7 @@ source.ip|exists: true
 
 #### `all`
 
-By default, list values are combined with `OR`. The `all` modifier changes the logic to `AND`, requiring every value in the list to match. Cannot be applied to single-item lists.
+By default, list values are combined with `OR`. The `all` modifier changes the logic to `AND`, requiring every value in the list to match. With a single value it has no effect.
 
 ```yaml
 event.category|contains|all:
