@@ -339,7 +339,7 @@ public class SigmaFilterService {
             JsonNode stored = rules.get(ruleId);
             JsonNode rule = stored.path(Constants.KEY_DOCUMENT);
             try {
-                SigmaFilterComposer.compose(rule, List.of(filter));
+                JsonNode withFilterOnly = SigmaFilterComposer.compose(rule, List.of(filter));
                 // The filters already stored that the detector would apply along with this one: an
                 // update replaces its own stored copy, and a filter that does not apply is skipped.
                 List<JsonNode> others = new ArrayList<>();
@@ -361,6 +361,7 @@ public class SigmaFilterService {
                         new Target(
                                 Space.fromValue(stored.at("/space/name").asText()),
                                 rule,
+                                withFilterOnly,
                                 SigmaFilterComposer.compose(rule, applied),
                                 filterIds(others)));
             } catch (SigmaFilterComposer.ComposeException e) {
@@ -372,10 +373,16 @@ public class SigmaFilterService {
     }
 
     /**
-     * A rule a filter targets: the space it is stored in, the rule, the rule with the filter and the
-     * other filters of the space applied, and the ids of those other filters.
+     * A rule a filter targets: the space it is stored in, the rule, the rule with the filter only,
+     * the rule with the filter and the other filters of the space applied, and the ids of those other
+     * filters.
      */
-    private record Target(Space space, JsonNode rule, JsonNode composed, List<String> others) {}
+    private record Target(
+            Space space,
+            JsonNode rule,
+            JsonNode withFilterOnly,
+            JsonNode composed,
+            List<String> others) {}
 
     /**
      * Has Security Analytics validate each composed rule in turn, as it would compile it, without
@@ -387,7 +394,6 @@ public class SigmaFilterService {
             return;
         }
         Target target = targets.get(idx);
-        String ruleId = target.rule().path(Constants.KEY_ID).asText();
         this.validate(
                 target.composed(),
                 target.space(),
@@ -397,31 +403,56 @@ public class SigmaFilterService {
                                 this.validateComposed(targets, idx + 1, listener);
                                 return;
                             }
-                            // Tell a filter that breaks its rule from a rule that was already invalid.
+                            this.explainRejection(target, rejection, listener);
+                        },
+                        listener::onFailure));
+    }
+
+    /**
+     * Names what makes a composed rule invalid: the rule itself, when it is invalid without any
+     * filter; the filter, when the rule with it alone is already invalid; or else the combination
+     * with the other filters that target the rule.
+     */
+    private void explainRejection(Target target, String rejection, ActionListener<String> listener) {
+        String ruleId = target.rule().path(Constants.KEY_ID).asText();
+        this.validate(
+                target.rule(),
+                target.space(),
+                ActionListener.wrap(
+                        alone -> {
+                            if (alone != null) {
+                                listener.onResponse(
+                                        String.format(
+                                                Locale.ROOT,
+                                                Constants.E_400_SIGMA_FILTER_RULE_INVALID_ALONE,
+                                                ruleId,
+                                                alone));
+                                return;
+                            }
+                            if (target.others().isEmpty()) {
+                                listener.onResponse(
+                                        String.format(
+                                                Locale.ROOT, Constants.E_400_SIGMA_FILTER_RULE_INVALID, ruleId, rejection));
+                                return;
+                            }
                             this.validate(
-                                    target.rule(),
+                                    target.withFilterOnly(),
                                     target.space(),
                                     ActionListener.wrap(
-                                            alone ->
+                                            filterOnly ->
                                                     listener.onResponse(
-                                                            alone == null
-                                                                    ? target.others().isEmpty()
-                                                                            ? String.format(
-                                                                                    Locale.ROOT,
-                                                                                    Constants.E_400_SIGMA_FILTER_RULE_INVALID,
-                                                                                    ruleId,
-                                                                                    rejection)
-                                                                            : String.format(
-                                                                                    Locale.ROOT,
-                                                                                    Constants.E_400_SIGMA_FILTER_RULE_INVALID_COMBINED,
-                                                                                    target.others(),
-                                                                                    ruleId,
-                                                                                    rejection)
+                                                            filterOnly != null
+                                                                    ? String.format(
+                                                                            Locale.ROOT,
+                                                                            Constants.E_400_SIGMA_FILTER_RULE_INVALID,
+                                                                            ruleId,
+                                                                            filterOnly)
                                                                     : String.format(
                                                                             Locale.ROOT,
-                                                                            Constants.E_400_SIGMA_FILTER_RULE_INVALID_ALONE,
+                                                                            Constants.E_400_SIGMA_FILTER_RULE_INVALID_COMBINED,
+                                                                            target.others(),
                                                                             ruleId,
-                                                                            alone)),
+                                                                            rejection)),
                                             listener::onFailure));
                         },
                         listener::onFailure));

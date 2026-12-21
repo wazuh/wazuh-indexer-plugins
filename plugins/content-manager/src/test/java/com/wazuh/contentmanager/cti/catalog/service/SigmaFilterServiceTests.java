@@ -37,6 +37,7 @@ import org.junit.Before;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.utils.Constants;
@@ -244,14 +245,23 @@ public class SigmaFilterServiceTests extends OpenSearchTestCase {
      */
     private SigmaFilterService validatingService(
             Exception failure, List<JsonNode> validated, boolean ruleAloneInvalid) {
+        return validatingService(
+                failure, validated, condition -> ruleAloneInvalid || condition.contains("_filt_"));
+    }
+
+    /**
+     * A service whose Security Analytics answers validateRule with the given failure for every rule
+     * whose condition {@code refuses}, and accepts the others.
+     */
+    private SigmaFilterService validatingService(
+            Exception failure, List<JsonNode> validated, Predicate<String> refuses) {
         SecurityAnalyticsService sap = mock(SecurityAnalyticsService.class);
         doAnswer(
                         invocation -> {
                             JsonNode rule = invocation.getArgument(0);
                             validated.add(rule);
                             ActionListener<ActionResponse> l = invocation.getArgument(2);
-                            boolean composed = rule.at("/detection/condition").asText().contains("_filt_");
-                            if (failure == null || (!composed && !ruleAloneInvalid)) {
+                            if (failure == null || !refuses.test(rule.at("/detection/condition").asText())) {
                                 l.onResponse(null);
                             } else {
                                 l.onFailure(failure);
@@ -437,7 +447,9 @@ public class SigmaFilterServiceTests extends OpenSearchTestCase {
                         new OpenSearchStatusException(
                                 "{\"error\":\"The rule compiles to a query that is too long\"}",
                                 RestStatus.BAD_REQUEST),
-                        new java.util.ArrayList<>())
+                        new java.util.ArrayList<>(),
+                        condition ->
+                                condition.contains("_filt_a177600000") && condition.contains("_filt_b177600000"))
                 .checkTargets(
                         filter("apache-http"),
                         Space.DRAFT,
@@ -447,6 +459,37 @@ public class SigmaFilterServiceTests extends OpenSearchTestCase {
                 "With the filter applied together with the Sigma filters ["
                         + OTHER_FILTER_ID
                         + "] that already target it, rule ["
+                        + RULE_ID
+                        + "] is not valid: The rule compiles to a query that is too long",
+                error.get());
+    }
+
+    public void testCheckTargetsBlamesTheFilterWhenItIsInvalidWithoutTheOtherFilters()
+            throws Exception {
+        stubSearchByIndex(
+                new String[] {rule("standard", "apache-http", "standard")},
+                new String[] {storedFilter(OTHER_FILTER_ID, "svc", true)});
+        List<JsonNode> validated = new java.util.ArrayList<>();
+        AtomicReference<String> error = new AtomicReference<>();
+
+        validatingService(
+                        new OpenSearchStatusException(
+                                "{\"error\":\"The rule compiles to a query that is too long\"}",
+                                RestStatus.BAD_REQUEST),
+                        validated,
+                        condition -> condition.contains("_filt_a177600000"))
+                .checkTargets(
+                        filter("apache-http"),
+                        Space.DRAFT,
+                        ActionListener.wrap(error::set, e -> fail(e.getMessage())));
+
+        // The combination, the rule alone, then the rule with the new filter only.
+        assertEquals(3, validated.size());
+        assertEquals(
+                "(selection) and (not _filt_a177600000_selection)",
+                validated.get(2).at("/detection/condition").asText());
+        assertEquals(
+                "With the filter applied, rule ["
                         + RULE_ID
                         + "] is not valid: The rule compiles to a query that is too long",
                 error.get());
