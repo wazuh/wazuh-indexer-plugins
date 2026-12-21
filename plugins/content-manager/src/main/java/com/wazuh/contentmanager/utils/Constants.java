@@ -816,6 +816,8 @@ public class Constants {
             "Cluster shed the {} under load; retry {}/{} in {}ms.";
     public static final String W_LOG_TRANSIENT_CALL_RETRY_SCHEDULED =
             "Deferred the {} after a cluster-topology change; retry {}/{} in {}ms.";
+    public static final String W_LOG_CALL_NOT_ANSWERED_WAITING_AGAIN =
+            "The {} has not answered after {}s; waiting again ({}/{}).";
     public static final String E_LOG_SEMAPHORE_INTERRUPTED =
             "Interrupted while waiting for semaphore: {}";
     public static final String E_LOG_CLEAR_INDEX_NO_MAPPINGS =
