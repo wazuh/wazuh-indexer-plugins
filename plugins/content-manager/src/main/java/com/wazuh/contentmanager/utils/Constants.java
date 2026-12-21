@@ -177,6 +177,8 @@ public class Constants {
             "Rule [%s] is not valid even without the filter, so no filter can be applied to it: %s";
     public static final String E_400_INVALID_SIGMA_FILTERS =
             "Invalid 'sigma_filters' value [%s]. Must be one of: test, custom, none.";
+    public static final String E_400_INVALID_EFFECTIVE_RULE_SPACE =
+            "Invalid 'space' value [%s]. Must be one of: standard, custom, test, draft.";
     public static final String E_400_RULE_HAS_SIGMA_FILTERS =
             "Cannot delete rule [%s] because the Sigma filters %s target it. Remove the rule from those"
                     + " filters, or delete them, first.";
@@ -191,6 +193,8 @@ public class Constants {
                     + " directory, on every node, before requesting an offline update.";
 
     public static final String E_404_RESOURCE_NOT_FOUND = "Resource not found.";
+    public static final String E_404_RULE_NOT_FOUND_IN_SPACE =
+            "Rule [%s] not found for the %s space.";
     public static final String E_412_UNPROTECTED_CREDENTIALS_INDEX =
             "Registration is disabled because the '"
                     + CredentialsIndex.INDEX_NAME

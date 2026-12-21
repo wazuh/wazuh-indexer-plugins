@@ -563,6 +563,7 @@ public class ContentManagerPlugin extends Plugin
                 new RestPostRuleAction(),
                 new RestPutRuleAction(),
                 new RestDeleteRuleAction(),
+                new RestGetEffectiveRuleAction(),
                 new RestPostIntegrationAction(),
                 new RestPutIntegrationAction(),
                 new RestDeleteIntegrationAction(),
@@ -1311,6 +1312,7 @@ public class ContentManagerPlugin extends Plugin
                 new ActionHandler<>(CreateRuleAction.INSTANCE, TransportCreateRuleAction.class),
                 new ActionHandler<>(UpdateRuleAction.INSTANCE, TransportUpdateRuleAction.class),
                 new ActionHandler<>(DeleteRuleAction.INSTANCE, TransportDeleteRuleAction.class),
+                new ActionHandler<>(GetEffectiveRuleAction.INSTANCE, TransportGetEffectiveRuleAction.class),
                 // Phase 2: CRUD - Filters
                 new ActionHandler<>(CreateFilterAction.INSTANCE, TransportCreateFilterAction.class),
                 new ActionHandler<>(UpdateFilterAction.INSTANCE, TransportUpdateFilterAction.class),
