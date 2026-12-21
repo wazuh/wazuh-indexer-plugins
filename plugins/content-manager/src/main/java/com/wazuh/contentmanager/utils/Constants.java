@@ -97,6 +97,8 @@ public class Constants {
     public static final String E_400_ENGINE_VALIDATION_FAILED = "Engine validation failed.";
     public static final String E_400_CANNOT_REMOVE_ROOT_DECODER =
             "Cannot remove decoder [%s] as it is set as root decoder.";
+    public static final String E_400_ROOT_DECODER_NOT_IN_DRAFT =
+            "Root decoder [%s] must be a decoder of the draft space.";
     public static final String E_400_INVALID_SPACE =
             "Logtest is only supported for the 'test', 'custom' and 'standard' spaces. Received space: '%s'.";
     public static final String E_400_INTEGRATION_NOT_FOUND =
