@@ -42,6 +42,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.lang.reflect.Field;
@@ -729,26 +730,34 @@ public class PolicyDocumentWriterTests extends OpenSearchTestCase {
     }
 
     /**
-     * A queued change runs with the thread context of the request that queued it, not with that of
-     * the request whose completion starts it: the policy read and write must be authorized and
-     * audited as the right user.
+     * A queued change reads the policy with the thread context of the request that queued it, not
+     * with that of the request whose completion starts it, so the read is authorized and audited as
+     * the right user. The policy write is sent as the plugin, and each request is answered in its own
+     * context.
      */
     public void testQueuedChangeRunsWithItsOwnCallersContext() {
         Store store = new Store();
         List<Exception> failures = new ArrayList<>();
-        ActionListener<Void> listener = ActionListener.wrap(v -> {}, failures::add);
+        List<String> answered = new ArrayList<>();
 
-        this.linkAs("alice", "a", listener);
-        this.linkAs("bob", "b", listener);
-        assertEquals("bob's change waits behind alice's", 1, store.heldGets.size());
+        this.linkAs(
+                "alice",
+                "a",
+                ActionListener.wrap(v -> answered.add("alice as " + this.currentUser()), failures::add));
+        this.linkAs(
+                "bob",
+                "b",
+                ActionListener.wrap(v -> answered.add("bob as " + this.currentUser()), failures::add));
+        Assert.assertEquals("bob's change waits behind alice's", 1, store.heldGets.size());
 
         // Alice's GET is answered in her context; her write completes and starts bob's change.
         store.releaseGet();
         store.releaseGet();
 
-        assertEquals(List.of(), failures);
-        assertEquals(List.of("alice:get", "alice:index", "bob:get", "bob:index"), store.calls);
-        assertEquals(List.of("a", "b"), store.list(Constants.KEY_FILTERS));
-        assertNull("the test thread's own context is left untouched", this.currentUser());
+        Assert.assertEquals(List.of(), failures);
+        Assert.assertEquals(List.of("alice:get", "null:index", "bob:get", "null:index"), store.calls);
+        Assert.assertEquals(List.of("alice as alice", "bob as bob"), answered);
+        Assert.assertEquals(List.of("a", "b"), store.list(Constants.KEY_FILTERS));
+        Assert.assertNull("the test thread's own context is left untouched", this.currentUser());
     }
 }

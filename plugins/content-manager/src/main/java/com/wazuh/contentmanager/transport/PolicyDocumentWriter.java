@@ -27,6 +27,7 @@ import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.Randomness;
@@ -53,6 +54,7 @@ import java.util.function.Supplier;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.PluginContext;
 
 /**
  * Adds a resource id to, or removes one from, one of the id lists of a space's policy: {@code
@@ -390,8 +392,9 @@ final class PolicyDocumentWriter {
                         .setIfSeqNo(policy.getSeqNo())
                         .setIfPrimaryTerm(policy.getPrimaryTerm());
 
-        client.index(
-                request,
+        PluginContext.<IndexResponse>run(
+                client,
+                l -> client.index(request, l),
                 ActionListener.wrap(
                         indexed -> listener.onResponse(null),
                         e -> {
