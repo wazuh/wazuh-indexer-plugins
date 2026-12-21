@@ -1272,6 +1272,105 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X DELETE \
 - **404** — rule not found.
 - **500** — internal error.
 
+### Get effective rule
+
+Returns a rule as it runs when seen from a space: with the [Sigma filters](../ruleset-management/sigma-filters.md) that apply to it there, composed into its detection the way the CTI synchronization, the promotion and the log test compose them (see [The filter inside the rule](../ruleset-management/sigma-filters.md#the-filter-inside-the-rule)). Nothing is stored: the view is built on every request, and the rule itself is never changed.
+
+Which filters apply depends on the space:
+
+| `space` | Rule read from | Filters applied |
+|---|---|---|
+| `standard` | Standard | Custom: the ones the detectors run |
+| `custom` | Custom, or Standard when Custom has no rule with that id | Custom |
+| `test` | Test, or Standard | Test: the ones the log test applies by default for `test` |
+| `draft` | Draft, or Standard | Draft |
+
+- A Standard rule seen from `standard` or `custom` is also checked as Security Analytics stores it. When it does not fit with its Custom filters, the CTI synchronization sends it without them, so the view shows the rule alone and lists every filter with `applied: false` and the reason. `draft` and `test` are composed without this check.
+- A disabled filter is listed with `applied: false` and `reason: "The Sigma filter is disabled."`.
+- `enabled` is the rule's own `enabled` value in the space it was read from.
+
+#### Request
+
+- Method: `GET`
+- Path: `/_plugins/_content_manager/rules/{id}/effective`
+
+#### Parameters
+
+- **`id`** (Path, String/UUID, required) — rule document ID.
+- **`space`** (Query, String, required) — `standard`, `custom`, `test` or `draft`.
+- **`include_query`** (Query, Boolean, optional, default `false`) — adds a `query` object:
+  - **`compiled`** — the effective rule compiled. A Custom rule seen from `custom` is compiled as Security Analytics compiles custom rules; any other rule, and every rule seen from `test` or `draft`, as it compiles Standard rules and the log test. `null`, with a `reason`, when the rule does not compile.
+  - **`deployed`** — for `standard` and `custom` only: the query Security Analytics stores for the rule, which is what the detectors run. `null` when it does not hold the rule.
+  - **`in_sync`** — for `standard` and `custom` only: whether `compiled` and `deployed` are equivalent. The same operands of an `AND` or an `OR` in another order count as equal: the CTI synchronization and the promotion may write a rule's selections in a different order. `false` means the detectors do not run what the view shows yet, for example until the next synchronization re-sends a rule.
+
+#### Example request
+
+```bash
+curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD \
+  "https://127.0.0.1:9200/_plugins/_content_manager/rules/26a8d32e-0838-5589-948c-501b5a301cf5/effective?space=standard&include_query=true"
+```
+
+#### Example response
+
+A Standard rule with one Custom filter (rule fields not related to detection omitted):
+
+```json
+{
+  "id": "26a8d32e-0838-5589-948c-501b5a301cf5",
+  "space": "standard",
+  "enabled": true,
+  "rule": {
+    "id": "26a8d32e-0838-5589-948c-501b5a301cf5",
+    "logsource": { "category": "webserver", "product": "apache-http" },
+    "detection": {
+      "condition": "(selection) and (not _filt_7b9b369e61_selection)",
+      "selection": { "url.original|contains": [".git/"] },
+      "_filt_7b9b369e61_selection": { "user_agent.original|startswith": "internal-scanner" }
+    },
+    "enabled": true
+  },
+  "yaml": "---\n...\ndetection:\n  condition: \"(selection) and (not _filt_7b9b369e61_selection)\"\n...",
+  "sigma_filters": [
+    {
+      "id": "7b9b369e-6170-468d-b49d-7dec06a0e15e",
+      "title": "Ignore the internal scanner",
+      "space": "custom",
+      "applied": true
+    }
+  ],
+  "query": {
+    "compiled": "(url.original: *.git\\/*) AND ((NOT user_agent.original: internal\\-scanner*))",
+    "deployed": "(url.original: *.git\\/*) AND ((NOT user_agent.original: internal\\-scanner*))",
+    "in_sync": true
+  },
+  "status": 200
+}
+```
+
+A filter that is not applied carries the reason:
+
+```json
+{
+  "id": "7b9b369e-6170-468d-b49d-7dec06a0e15e",
+  "title": "Ignore the internal scanner",
+  "space": "custom",
+  "applied": false,
+  "reason": "Security Analytics cannot store the rule with its Sigma filters applied, so the detectors run it without them: The rule compiles to a query of about 39332 characters once a detector stores it, more than the 32000 of search.query.max_query_string_length, so it would never match. ..."
+}
+```
+
+#### Permissions
+
+The `plugin:content_manager/effective_rule/get` action group grants the view (`cluster:monitor/content_manager/effective_rule/get`) and the two Security Analytics actions the view runs as the caller: `cluster:admin/wazuh/securityanalytics/rule/validate`, which compiles the rule for `include_query` and also checks that a Standard rule fits with its Custom filters, and `cluster:admin/wazuh/securityanalytics/rule/get`, which reads the stored query for `include_query`. Grant the action group rather than the view action alone: with only the view action, the caller gets `403` with `include_query=true`, and also without it for a Standard rule that has Custom filters. The caller also needs the `read` index privilege on `wazuh-threatintel-*`. See [Permissions](../../security/permissions.md).
+
+#### Status codes
+
+- **200** — the effective rule.
+- **400** — `space` missing or not one of `standard`, `custom`, `test` or `draft`.
+- **403** — the caller lacks the view action, the `read` privilege on the resource indices, or the Security Analytics actions the request runs (see [Permissions](#permissions-1)).
+- **404** — no rule with that id in the space, nor in Standard. A Custom, Test or Draft rule seen from `standard` is not found.
+- **500** — internal error.
+
 ---
 
 ## Decoders

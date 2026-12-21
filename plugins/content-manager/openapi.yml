@@ -1104,6 +1104,149 @@ paths:
           $ref: "#/components/responses/InternalServerError"
 
   # Integration metadata management endpoints
+  /rules/{id}/effective:
+    get:
+      tags: [Rules]
+      summary: Get the effective rule
+      description: |
+        Returns a rule as it runs when seen from a space: with the Sigma filters that apply to it in
+        that space, composed into its detection the same way the CTI synchronization, the promotion
+        and the log test compose them. Nothing is stored: the view is built on every request.
+
+        The filters are those of Custom for the `standard` and `custom` spaces, which are the ones
+        the detectors run, and the space's own for `test` and `draft`. A Standard rule is read from
+        the `draft`, `test` and `custom` spaces too, since a filter of those spaces may target it.
+
+        A Standard rule with Custom filters is also checked as Security Analytics stores it: when the
+        rule does not fit with its filters, the CTI synchronization sends it without them, and the
+        view shows the rule alone and every filter with `applied: false` and the reason. `draft` and
+        `test` are not checked. A disabled filter is listed with `applied: false`.
+
+        With `include_query=true` the effective rule is compiled as its path compiles it: a Custom
+        rule seen from `custom` as a custom rule, any other rule, and every rule seen from `test` or
+        `draft`, as the log test compiles it. For `standard` and `custom`, `deployed` holds the query
+        Security Analytics stores for the rule, which is what the detectors run, and `in_sync`
+        whether both queries are equivalent: the same operands of an `AND` or an `OR` in another
+        order count as equal.
+
+        Requires the `plugin:content_manager/effective_rule/get` action group and the `read` index
+        privilege on `wazuh-threatintel-*`. The group grants
+        `cluster:monitor/content_manager/effective_rule/get` and the two Security Analytics actions
+        the view runs as the caller: `cluster:admin/wazuh/securityanalytics/rule/validate` (the
+        compiled query, and the check that a Standard rule fits with its Custom filters) and
+        `cluster:admin/wazuh/securityanalytics/rule/get` (the stored query).
+      operationId: getEffectiveRule
+      parameters:
+        - $ref: "#/components/parameters/id"
+        - name: space
+          in: query
+          required: true
+          description: The space the rule is seen from.
+          schema:
+            type: string
+            enum: [standard, custom, test, draft]
+        - name: include_query
+          in: query
+          required: false
+          description: Adds the compiled query of the effective rule and, for `standard` and `custom`, the query the detectors run.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: The rule with the Sigma filters it runs with in the space.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: The rule id.
+                  space:
+                    type: string
+                    description: The space requested.
+                  enabled:
+                    type: boolean
+                    description: The rule's `enabled` value in the space it was read from.
+                  rule:
+                    type: object
+                    description: The effective rule, with the applied filters' selections in its detection.
+                  yaml:
+                    type: string
+                    description: The effective rule as YAML.
+                  sigma_filters:
+                    type: array
+                    description: The Sigma filters that target the rule in the space, ordered by id.
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        title:
+                          type: string
+                        space:
+                          type: string
+                          description: The space the filter was read from.
+                        applied:
+                          type: boolean
+                        reason:
+                          type: string
+                          description: Why the filter is not applied. Only when `applied` is `false`.
+                  query:
+                    type: object
+                    description: Only with `include_query=true`.
+                    properties:
+                      compiled:
+                        type: string
+                        nullable: true
+                        description: The effective rule compiled; `null` when it does not compile.
+                      reason:
+                        type: string
+                        description: Why the rule does not compile. Only when `compiled` is `null`.
+                      deployed:
+                        type: string
+                        nullable: true
+                        description: The query Security Analytics stores for the rule; `null` when it does not hold the rule. `standard` and `custom` only.
+                      in_sync:
+                        type: boolean
+                        description: Whether `compiled` and `deployed` are equivalent. `standard` and `custom` only.
+                  status:
+                    type: integer
+              example:
+                id: "26a8d32e-0838-5589-948c-501b5a301cf5"
+                space: "standard"
+                enabled: true
+                rule:
+                  id: "26a8d32e-0838-5589-948c-501b5a301cf5"
+                  logsource:
+                    category: "webserver"
+                    product: "apache-http"
+                  detection:
+                    condition: "(selection) and (not _filt_7b9b369e61_selection)"
+                    selection:
+                      url.original|contains: [".git/"]
+                    _filt_7b9b369e61_selection:
+                      user_agent.original|startswith: "internal-scanner"
+                yaml: "---\ndetection:\n  condition: \"(selection) and (not _filt_7b9b369e61_selection)\"\n..."
+                sigma_filters:
+                  - id: "7b9b369e-6170-468d-b49d-7dec06a0e15e"
+                    title: "Ignore the internal scanner"
+                    space: "custom"
+                    applied: true
+                query:
+                  compiled: "(url.original: *.git\\/*) AND ((NOT user_agent.original: internal\\-scanner*))"
+                  deployed: "(url.original: *.git\\/*) AND ((NOT user_agent.original: internal\\-scanner*))"
+                  in_sync: true
+                status: 200
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
   /integrations:
     post:
       tags: [Integrations]

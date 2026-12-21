@@ -84,12 +84,20 @@ A filter's selections are added to the compiled query of each rule it targets, a
 
 CTI can change a Standard rule after a filter was written for it, for example its log source. A filter that no longer fits its rule is skipped, with a warning in the Wazuh Indexer log; the rule's other filters still apply, and the content update completes. If the new version of the rule, with its filters applied, is longer than a detector can store (see [Query size](#query-size)), the rule is sent without its filters, with a warning naming them; they apply again at the next content update that makes them fit. A filter never keeps a rule out of its detector.
 
+To see which filters a rule runs with, and why one is skipped, read the [effective rule](#see-a-rule-with-its-filters).
+
 ## Log test
 
 `POST /_plugins/_content_manager/logtest` and `POST /_plugins/_content_manager/logtest/detection` take an optional `sigma_filters` field that selects whose filters apply to the evaluated rules: `test`, `custom` or `none`. When it is omitted, a `test` run applies the Test filters and a `standard` or `custom` run the Custom ones, as the detectors do. See [Logtest usage](../content-manager/rule-testing.md).
 
+## See a rule with its filters
+
+[`GET /_plugins/_content_manager/rules/{id}/effective?space=<space>`](../content-manager/api.md#get-effective-rule) returns a rule with the filters that apply to it in a space composed into its detection, as described in [The filter inside the rule](#the-filter-inside-the-rule), and lists each filter with whether it is applied and, when it is not, why: the filter is disabled, it no longer fits its rule, or the rule does not fit in a detector with it. From `standard` and `custom` it shows what the detectors run (the Custom filters); from `test` and `draft`, what the log test applies for those spaces. Nothing is stored and the rule is not changed.
+
+With `include_query=true` it also returns the rule's compiled query and, for `standard` and `custom`, the query the detectors run, and whether both match (`in_sync`).
+
 ## The filter inside the rule
 
-Security Analytics receives each rule with its filters applied. Each filter's selections are added to the rule's detection under the name `_filt_<first ten hexadecimal digits of the filter id>_<selection name>`, and the filter's condition refers to them by that name. These names are not shown in the Content Manager's copy of the rule, in log test results or in findings; they are visible in the copy Security Analytics stores (`POST _plugins/_security_analytics/rules/_search`).
+Security Analytics receives each rule with its filters applied. Each filter's selections are added to the rule's detection under the name `_filt_<first ten hexadecimal digits of the filter id>_<selection name>`, and the filter's condition refers to them by that name. These names are not shown in the Content Manager's copy of the rule, in log test results or in findings; they are visible in the [effective rule](#see-a-rule-with-its-filters) and in the copy Security Analytics stores (`POST _plugins/_security_analytics/rules/_search`).
 
 Selectors such as `1 of them` or `all of sel*` skip the identifiers that start with an underscore unless their own pattern starts with one, as the Sigma specification prescribes; a rule's selectors therefore never select a filter's selections. See [Selectors](rules.md#selectors).
