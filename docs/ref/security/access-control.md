@@ -122,3 +122,33 @@ A small set of endpoints modify configuration with a high impact on the platform
 
 1. **RBAC** - each endpoint is gated by the cluster permission above, enforced by the OpenSearch Security plugin. No default role holds these permissions: `dashboard_server` and `wazuh_manager` are both excluded, so out of the box only the superuser `admin` (role `all_access`, cluster wildcard `*`) can call them. To delegate any of these actions without granting full superuser, create a dedicated role granting only the permission(s) above and map it to the chosen user.
 2. **Per-endpoint disable settings** - each endpoint can be disabled independently by setting its node setting to `false`, after which it returns `403 Forbidden` for **every** caller, regardless of role (intended for externally managed deployments such as Wazuh Cloud): `plugins.content_manager.catalog.update_on_demand` (content update trigger), `plugins.content_manager.catalog.policy_update.enabled` (policy updates), and `plugins.setup.settings_update.enabled` (setup settings). See [Protecting sensitive configuration](../modules/content-manager/configuration.md#protecting-sensitive-configuration).
+
+## Changing your own password
+
+Any authenticated user can change their own password, with no role needed, through the account API of the security plugin. The Wazuh Dashboard calls the same endpoint when a user changes their password.
+
+```bash
+curl -k -u <user>:<current-password> -X PUT "https://<indexer>:9200/_plugins/_security/api/account" \
+  -H 'Content-Type: application/json' \
+  -d '{"current_password": "<current-password>", "password": "<new-password>"}'
+```
+
+- The body takes only `current_password` and `password`. Any other key, a precomputed `hash` included, is rejected with `400`, and so is a `name` query parameter.
+- The new password must pass the password policy: at least `plugins.security.restapi.password_min_length` characters, a match of `plugins.security.restapi.password_validation_regex` (a mismatch returns `plugins.security.restapi.password_validation_error_message`), a strength of at least `plugins.security.restapi.password_score_based_validation_strength` (`strong` by default), and no resemblance to the user name.
+- Only an administrator can set a precomputed `hash`, through `PUT` or `PATCH /_plugins/_security/api/internalusers`. The password policy does not apply to a hash.
+
+### Turning off self-service password changes
+
+To stop users from changing their own password, disable the `PUT` method of the account API for every user. Add this line to `/etc/wazuh-indexer/opensearch.yml` on every indexer node and restart them:
+
+```yaml
+plugins.security.restapi.endpoints_disabled.global.ACCOUNT: ["PUT"]
+```
+
+A password change then returns `403` with `No permission to access REST API: Method PUT of endpoint ACCOUNT is disabled globally`, for every user, `admin` included, and from the Wazuh Dashboard too. Each refused request is recorded in the [audit log](audit-logs.md) as a `MISSING_PRIVILEGES` event with the user and the reason. The internal users API and the [passwords tool](../getting-started/installation.md#retrieving-the-generated-credentials) are not affected.
+
+<div class="warning">
+
+Write the methods as an array and list only `PUT`. `["*"]`, or a list with `GET`, also refuses `GET /_plugins/_security/api/account` (`403` with `Method GET of endpoint ACCOUNT is disabled globally`), and the Wazuh Dashboard reads that endpoint on every page.
+
+</div>
