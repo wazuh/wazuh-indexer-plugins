@@ -46,6 +46,7 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentType;
@@ -577,6 +578,54 @@ public class ContentIndex {
             JsonNode payload,
             ActionListener<IndexResponse> listener,
             WriteRequest.RefreshPolicy refreshPolicy) {
+        final IndexRequest request;
+        try {
+            request =
+                    new IndexRequest(this.getWriteIndex())
+                            .id(id)
+                            .source(this.createSource(payload), XContentType.JSON)
+                            .setRefreshPolicy(refreshPolicy);
+        } catch (JsonProcessingException e) {
+            listener.onFailure(e);
+            return;
+        }
+        PluginContext.run(this.client, l -> this.client.index(request, l), listener);
+    }
+
+    /**
+     * Indexes a new document or overwrites an existing one with {@link
+     * WriteRequest.RefreshPolicy#NONE}, and waits for the result. A write the cluster shed or
+     * deferred is re-submitted, as an update is.
+     *
+     * <p>Used by the catalog sync.
+     *
+     * @param id The unique identifier for the document.
+     * @param payload The JSON object representing the document content.
+     * @throws Exception If the payload cannot be serialized, or if indexing fails.
+     */
+    public void create(String id, JsonNode payload) throws Exception {
+        byte[] source = this.createSource(payload);
+        String description = "creation of document [" + id + "]";
+        this.retryTransient(
+                description,
+                () ->
+                        ContentIndex.awaitResponse(
+                                description,
+                                this.client.index(
+                                        new IndexRequest(this.getWriteIndex())
+                                                .id(id)
+                                                .source(source, XContentType.JSON)
+                                                .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE))));
+    }
+
+    /**
+     * Processes the payload of a document to create and serializes it for indexing.
+     *
+     * @param payload The JSON object representing the document content.
+     * @return The processed document, serialized as UTF-8 JSON.
+     * @throws JsonProcessingException If the processed document cannot be serialized.
+     */
+    private byte[] createSource(JsonNode payload) throws JsonProcessingException {
         ObjectNode processedPayload;
         if (payload.isObject()
                 && payload.has(Constants.KEY_DOCUMENT)
@@ -591,18 +640,7 @@ public class ContentIndex {
             YamlUtils.fixDecimalScale(processedPayload.get(Constants.KEY_DOCUMENT));
         }
 
-        final IndexRequest request;
-        try {
-            request =
-                    new IndexRequest(this.getWriteIndex())
-                            .id(id)
-                            .source(MAPPER.writeValueAsBytes(processedPayload), XContentType.JSON)
-                            .setRefreshPolicy(refreshPolicy);
-        } catch (JsonProcessingException e) {
-            listener.onFailure(e);
-            return;
-        }
-        PluginContext.run(this.client, l -> this.client.index(request, l), listener);
+        return MAPPER.writeValueAsBytes(processedPayload);
     }
 
     /**
@@ -639,9 +677,9 @@ public class ContentIndex {
         FetchSourceContext excludeYaml =
                 new FetchSourceContext(true, new String[0], new String[] {Constants.KEY_YAML});
         GetResponse response =
-                this.client
-                        .get(new GetRequest(this.indexName, id).fetchSourceContext(excludeYaml))
-                        .get(this.pluginSettings.getClientTimeout(), TimeUnit.SECONDS);
+                ContentIndex.awaitResponse(
+                        "read of document [" + id + "]",
+                        this.client.get(new GetRequest(this.indexName, id).fetchSourceContext(excludeYaml)));
         if (!response.isExists()) {
             throw new PatchException(id, offset, "the document was not found", null);
         }
@@ -653,7 +691,7 @@ public class ContentIndex {
         // 3. Index
         IndexRequest request =
                 new IndexRequest(this.getWriteIndex()).id(id).source(processedJson, XContentType.JSON);
-        this.client.index(request).get(this.pluginSettings.getClientTimeout(), TimeUnit.SECONDS);
+        ContentIndex.awaitResponse("write of document [" + id + "]", this.client.index(request));
     }
 
     /**
@@ -723,7 +761,6 @@ public class ContentIndex {
      * @throws Exception If fetching or indexing fails.
      */
     public long batchUpdate(List<UpdateTask> tasks) throws Exception {
-        long timeout = this.pluginSettings.getClientTimeout();
         long maxBytes = this.pluginSettings.getMaxBulkBytes();
 
         // The position of each document's last change, keyed in first-seen order.
@@ -740,10 +777,11 @@ public class ContentIndex {
         for (String id : ids) {
             mgetRequest.add(new MultiGetRequest.Item(this.indexName, id).fetchSourceContext(excludeYaml));
         }
+        String mgetDescription = "multi-get of " + ids.size() + " document(s)";
         MultiGetResponse mgetResponse =
                 this.retryTransient(
-                        "multi-get of " + ids.size() + " document(s)",
-                        () -> this.client.multiGet(mgetRequest).get(timeout, TimeUnit.SECONDS));
+                        mgetDescription,
+                        () -> ContentIndex.awaitResponse(mgetDescription, this.client.multiGet(mgetRequest)));
         MultiGetItemResponse[] responses = mgetResponse.getResponses();
 
         // The current version of each document: as fetched, then as patched by the batch so far. Kept
@@ -799,14 +837,14 @@ public class ContentIndex {
                                 .source(sources.remove(task.id()), XContentType.JSON));
 
                 if (bulkRequest.estimatedSizeInBytes() >= maxBytes) {
-                    this.executeBulkUpdate(bulkRequest, timeout);
+                    this.executeBulkUpdate(bulkRequest);
                     bulkRequest = new BulkRequest();
                 }
             }
         }
 
         if (bulkRequest.numberOfActions() > 0) {
-            this.executeBulkUpdate(bulkRequest, timeout);
+            this.executeBulkUpdate(bulkRequest);
         }
 
         return tasks.get(tasks.size() - 1).offset();
@@ -817,11 +855,10 @@ public class ContentIndex {
      * until they are applied or the retry budget is exhausted.
      *
      * @param bulkRequest The operations to apply.
-     * @param timeout The client timeout, in seconds.
      * @throws Exception If an item fails permanently, or if the cluster is still shedding once the
      *     retry budget is exhausted.
      */
-    private void executeBulkUpdate(BulkRequest bulkRequest, long timeout) throws Exception {
+    private void executeBulkUpdate(BulkRequest bulkRequest) throws Exception {
         BulkRequest pending = bulkRequest;
 
         for (int attempt = 0; ; attempt++) {
@@ -832,7 +869,9 @@ public class ContentIndex {
             List<DocWriteRequest<?>> operations = new ArrayList<>(pending.requests());
 
             try {
-                BulkResponse bulkResponse = this.client.bulk(pending).get(timeout, TimeUnit.SECONDS);
+                BulkResponse bulkResponse =
+                        ContentIndex.awaitResponse(
+                                "bulk update of " + operations.size() + " document(s)", this.client.bulk(pending));
                 if (!bulkResponse.hasFailures()) {
                     return;
                 }
@@ -1244,6 +1283,44 @@ public class ContentIndex {
                         maxRetries,
                         backoffMs);
                 Thread.sleep(backoffMs);
+            }
+        }
+    }
+
+    /**
+     * Waits for the response of a request sent to the cluster, waiting the client timeout again each
+     * time it runs out, up to the shed retry budget.
+     *
+     * <p>A wait that runs out does not cancel the request: it is still in flight and its response
+     * still completes the same future. So the request is waited for again and not sent twice, which
+     * would only queue a copy behind it on a node that is already slow to answer.
+     *
+     * @param description What is being waited for, for logging.
+     * @param future The future of the request.
+     * @param <T> The response type.
+     * @return The response.
+     * @throws InterruptedException If the thread is interrupted while waiting.
+     * @throws ExecutionException If the request failed.
+     * @throws TimeoutException If the request has not answered once every wait has run out.
+     */
+    static <T> T awaitResponse(String description, ActionFuture<T> future)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        long timeout = PluginSettings.getInstance().getClientTimeout();
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return future.get(timeout, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                // Read the budget once per wait, so a change of the setting reaches a pass in progress.
+                int maxWaits = PluginSettings.getInstance().getBulkShedMaxRetries();
+                if (attempt >= maxWaits) {
+                    throw e;
+                }
+                log.warn(
+                        Constants.W_LOG_CALL_NOT_ANSWERED_WAITING_AGAIN,
+                        description,
+                        timeout,
+                        attempt + 1,
+                        maxWaits);
             }
         }
     }

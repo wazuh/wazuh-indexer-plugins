@@ -158,18 +158,16 @@ public class ConsumersIndex {
                             .id(id)
                             .source(consumer.toXContent())
                             .setRefreshPolicy(refreshPolicy);
-            return this.client
-                    .index(request)
-                    .get(this.pluginSettings.getClientTimeout(), TimeUnit.SECONDS);
+            return ContentIndex.awaitResponse(
+                    "write of consumer [" + id + "]", this.client.index(request));
         }
         for (int attempt = 1; ; attempt++) {
             IndexRequest request =
                     this.keepingEngineLoadState(consumer, this.readStored(id))
                             .setRefreshPolicy(refreshPolicy);
             try {
-                return this.client
-                        .index(request)
-                        .get(this.pluginSettings.getClientTimeout(), TimeUnit.SECONDS);
+                return ContentIndex.awaitResponse(
+                        "write of consumer [" + id + "]", this.client.index(request));
             } catch (ExecutionException e) {
                 if (attempt >= MAX_WRITE_ATTEMPTS || !ConsumersIndex.isVersionConflict(e)) {
                     throw e;
