@@ -239,6 +239,23 @@ public final class SigmaFilterComposer {
     }
 
     /**
+     * A filter that was not applied to a rule, and why.
+     *
+     * @param id the filter id.
+     * @param reason why it was not applied. Safe to return to the user.
+     */
+    public record Skipped(String id, String reason) {}
+
+    /**
+     * The result of applying the filters that target a rule.
+     *
+     * @param rule the rule with the applied filters, or the rule itself when none applies.
+     * @param applied the filters applied, in the order they were given.
+     * @param skipped the filters not applied, in the order they were given, with the reason.
+     */
+    public record Composition(JsonNode rule, List<JsonNode> applied, List<Skipped> skipped) {}
+
+    /**
      * Applies to a rule the enabled filters that target it. A filter that cannot be applied, for
      * example because CTI changed the rule's logsource after the filter was written, is skipped with
      * a warning and the others still apply: a filter never blocks the rule it targets.
@@ -248,37 +265,58 @@ public final class SigmaFilterComposer {
      * @return the rule with its applicable filters applied, or the rule itself if none applies.
      */
     public static JsonNode applyOrKeep(JsonNode rule, Map<String, List<JsonNode>> filtersByRule) {
+        return apply(rule, filtersByRule, true).rule();
+    }
+
+    /**
+     * Applies to a rule the enabled filters that target it, as {@link #applyOrKeep} does, and reports
+     * which filters were applied and which were skipped, with the reason. Logs nothing.
+     *
+     * @param rule the rule document.
+     * @param filtersByRule filter documents by the id of each rule they target.
+     * @return the composed rule and the filters applied and skipped.
+     */
+    public static Composition apply(JsonNode rule, Map<String, List<JsonNode>> filtersByRule) {
+        return apply(rule, filtersByRule, false);
+    }
+
+    private static Composition apply(
+            JsonNode rule, Map<String, List<JsonNode>> filtersByRule, boolean warn) {
         String ruleId = rule.path(KEY_ID).asText();
         List<JsonNode> filters = filtersByRule.get(ruleId);
         if (filters == null || filters.isEmpty()) {
-            return rule;
+            return new Composition(rule, List.of(), List.of());
         }
         List<JsonNode> applicable = new ArrayList<>();
+        List<Skipped> skipped = new ArrayList<>();
         for (JsonNode filter : filters) {
+            String filterId = filter.path(KEY_ID).asText();
             if (!filter.path(KEY_ENABLED).asBoolean(true)) {
+                skipped.add(new Skipped(filterId, Constants.S_200_SIGMA_FILTER_DISABLED));
                 continue;
             }
             try {
                 compose(rule, List.of(filter));
                 applicable.add(filter);
             } catch (ComposeException e) {
-                log.warn(
-                        Constants.W_LOG_SIGMA_FILTER_NOT_APPLIED,
-                        filter.path(KEY_ID).asText(),
-                        ruleId,
-                        e.getMessage());
+                if (warn) {
+                    log.warn(Constants.W_LOG_SIGMA_FILTER_NOT_APPLIED, filterId, ruleId, e.getMessage());
+                }
+                skipped.add(new Skipped(filterId, e.getMessage()));
             }
         }
         try {
-            return compose(rule, applicable);
+            return new Composition(compose(rule, applicable), applicable, skipped);
         } catch (ComposeException e) {
             // Each filter applies alone but not together: two filter ids share their prefix.
-            log.warn(
-                    Constants.W_LOG_SIGMA_FILTER_NOT_APPLIED,
-                    applicable.stream().map(f -> f.path(KEY_ID).asText()).toList(),
-                    ruleId,
-                    e.getMessage());
-            return rule;
+            List<String> ids = applicable.stream().map(f -> f.path(KEY_ID).asText()).toList();
+            if (warn) {
+                log.warn(Constants.W_LOG_SIGMA_FILTER_NOT_APPLIED, ids, ruleId, e.getMessage());
+            }
+            for (String id : ids) {
+                skipped.add(new Skipped(id, e.getMessage()));
+            }
+            return new Composition(rule, List.of(), skipped);
         }
     }
 

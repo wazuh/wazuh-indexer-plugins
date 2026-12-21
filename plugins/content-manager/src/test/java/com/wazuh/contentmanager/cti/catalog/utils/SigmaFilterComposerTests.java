@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.ComposeException;
+import com.wazuh.contentmanager.utils.Constants;
 
 /** Tests for {@link SigmaFilterComposer}. */
 public class SigmaFilterComposerTests extends OpenSearchTestCase {
@@ -369,5 +370,63 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
                                 + "'],'selection':{'user.name':'a'},'condition':'not selection'}}");
 
         assertSame(rule, SigmaFilterComposer.applyOrKeep(rule, Map.of(RULE_ID, List.of(disabled))));
+    }
+
+    public void testApplyReportsTheAppliedAndTheSkippedFiltersWithTheirReason() throws Exception {
+        JsonNode rule = rule(GIT);
+        JsonNode fits =
+                filter(
+                        F1,
+                        LS,
+                        "'selection':{'user_agent.original|startswith':'scanner'},'condition':'not selection'");
+        JsonNode mismatch =
+                filter(
+                        F2,
+                        "{'product':'windows'}",
+                        "'selection':{'user.name':'a'},'condition':'not selection'");
+        JsonNode disabled =
+                json(
+                        "{'id':'c3776000-0000-4000-8000-000000000003','enabled':false,'logsource':"
+                                + LS
+                                + ",'filter':{'rules':['"
+                                + RULE_ID
+                                + "'],'selection':{'user.name':'a'},'condition':'not selection'}}");
+        Map<String, List<JsonNode>> byRule = Map.of(RULE_ID, List.of(mismatch, disabled, fits));
+
+        SigmaFilterComposer.Composition c = SigmaFilterComposer.apply(rule, byRule);
+
+        assertEquals(SigmaFilterComposer.applyOrKeep(rule, byRule), c.rule());
+        assertEquals(List.of(fits), c.applied());
+        assertEquals(2, c.skipped().size());
+        assertEquals(F2, c.skipped().get(0).id());
+        assertTrue(c.skipped().get(0).reason(), c.skipped().get(0).reason().contains("logsource"));
+        assertEquals("c3776000-0000-4000-8000-000000000003", c.skipped().get(1).id());
+        assertEquals(Constants.S_200_SIGMA_FILTER_DISABLED, c.skipped().get(1).reason());
+    }
+
+    public void testApplyWithoutFiltersReturnsTheRuleAndEmptyLists() throws Exception {
+        JsonNode rule = rule(GIT);
+
+        SigmaFilterComposer.Composition c = SigmaFilterComposer.apply(rule, Map.of());
+
+        assertSame(rule, c.rule());
+        assertTrue(c.applied().isEmpty());
+        assertTrue(c.skipped().isEmpty());
+    }
+
+    public void testApplySkipsEveryFilterWhenTwoShareTheirPrefix() throws Exception {
+        JsonNode rule = rule(GIT);
+        String same = "a1776000-0000-4000-8000-0000000000ff";
+        JsonNode a = filter(F1, LS, "'selection':{'user.name':'a'},'condition':'not selection'");
+        JsonNode b = filter(same, LS, "'selection':{'user.name':'b'},'condition':'not selection'");
+
+        SigmaFilterComposer.Composition c =
+                SigmaFilterComposer.apply(rule, Map.of(RULE_ID, List.of(a, b)));
+
+        assertSame(rule, c.rule());
+        assertTrue(c.applied().isEmpty());
+        assertEquals(
+                List.of(F1, same), c.skipped().stream().map(SigmaFilterComposer.Skipped::id).toList());
+        assertTrue(c.skipped().get(0).reason().contains(P1 + "selection"));
     }
 }

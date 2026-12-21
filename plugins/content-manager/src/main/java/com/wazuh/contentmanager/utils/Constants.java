@@ -50,6 +50,7 @@ public class Constants {
     public static final String S_200_PERMISSION_CHECK_ALLOWED =
             "Permission check passed: security plugin disabled.";
     public static final String S_200_CREDENTIALS_REMOVED = "Credentials removed";
+    public static final String S_200_SIGMA_FILTER_DISABLED = "The Sigma filter is disabled.";
     public static final String S_200_NO_CREDENTIALS_TO_REMOVE = "No credentials to remove";
     public static final String E_400_INVALID_REQUEST_BODY = "Invalid request body.";
     public static final String E_400_MISSING_FIELD = "Missing [%s] field.";
