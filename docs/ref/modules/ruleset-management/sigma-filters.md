@@ -82,7 +82,7 @@ A filter's selections are added to the compiled query of each rule it targets, a
 
 ## When CTI changes a rule
 
-CTI can change a Standard rule after a filter was written for it, for example its log source. A filter that no longer fits its rule is skipped, with a warning in the Wazuh Indexer log; the rule's other filters still apply, and the content update completes.
+CTI can change a Standard rule after a filter was written for it, for example its log source. A filter that no longer fits its rule is skipped, with a warning in the Wazuh Indexer log; the rule's other filters still apply, and the content update completes. If the new version of the rule, with its filters applied, is longer than a detector can store (see [Query size](#query-size)), the rule is sent without its filters, with a warning naming them; they apply again at the next content update that makes them fit. A filter never keeps a rule out of its detector.
 
 ## Log test
 

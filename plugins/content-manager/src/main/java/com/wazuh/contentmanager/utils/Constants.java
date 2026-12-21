@@ -471,6 +471,9 @@ public class Constants {
             "Deleted [{}] integrations and [{}] rules from Security Analytics for space [{}]";
     public static final String W_LOG_SIGMA_FILTER_NOT_APPLIED =
             "Sigma filter [{}] not applied to rule [{}], skipped: {}";
+    public static final String W_LOG_SIGMA_FILTERS_DO_NOT_FIT =
+            "Security Analytics cannot store rule [{}] with the Sigma filters {} applied, so it is sent"
+                    + " without them: {}";
     public static final String W_LOG_SIGMA_FILTERS_READ_FAILED =
             "Could not read the Sigma filters of the [{}] space, its rules are sent without them: {}";
     // Space-parameterized Engine load logs (space name is the first {}). The "standard" rendering of
