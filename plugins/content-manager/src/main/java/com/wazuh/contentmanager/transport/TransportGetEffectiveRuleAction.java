@@ -54,6 +54,8 @@ import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.Compositio
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.Skipped;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.YamlUtils;
+import com.wazuh.securityanalytics.action.WGetRuleResponse;
+import com.wazuh.securityanalytics.action.WValidateRuleResponse;
 
 /**
  * Transport action for {@link GetEffectiveRuleAction}.
@@ -68,6 +70,11 @@ import com.wazuh.contentmanager.utils.YamlUtils;
  * custom spaces, which is what the detectors run, and the space's own for test and draft. A
  * Standard rule with Custom filters is also validated as Security Analytics stores it: when it
  * cannot be stored with them, the CTI sync sends it without them, and so does the view.
+ *
+ * <p>With {@code include_query}, the effective rule is compiled as its path compiles it: a Standard
+ * rule and every rule seen from test or draft (the log test) as a Standard rule, a Custom rule seen
+ * from custom as a custom one. For the standard and custom spaces the query Security Analytics
+ * stores for the rule, which is what the detectors run, is added too, and whether both are equal.
  */
 public class TransportGetEffectiveRuleAction
         extends HandledTransportAction<GetEffectiveRuleRequest, GetEffectiveRuleResponse> {
@@ -153,7 +160,13 @@ public class TransportGetEffectiveRuleAction
                                 return;
                             }
                             boolean standardRule = Space.STANDARD.equals(source.at("/space/name").asText());
-                            this.compose(id, space, source.path(Constants.KEY_DOCUMENT), standardRule, listener);
+                            this.compose(
+                                    id,
+                                    space,
+                                    source.path(Constants.KEY_DOCUMENT),
+                                    standardRule,
+                                    request.isIncludeQuery(),
+                                    listener);
                         },
                         listener::onFailure));
     }
@@ -164,6 +177,7 @@ public class TransportGetEffectiveRuleAction
             Space space,
             JsonNode rule,
             boolean standardRule,
+            boolean includeQuery,
             ActionListener<GetEffectiveRuleResponse> listener) {
         Space filterSpace = filterSpace(space);
         this.sigmaFilterService.filtersByRule(
@@ -174,10 +188,9 @@ public class TransportGetEffectiveRuleAction
                             List<JsonNode> filters = new ArrayList<>(filtersByRule.getOrDefault(id, List.of()));
                             filters.sort(Comparator.comparing(f -> f.path(Constants.KEY_ID).asText()));
                             Composition composition = SigmaFilterComposer.apply(rule, filtersByRule);
+                            ObjectNode body = view(id, space, composition, filters, filterSpace);
                             if (!standardRule || filterSpace != Space.CUSTOM || composition.applied().isEmpty()) {
-                                listener.onResponse(
-                                        new GetEffectiveRuleResponse(
-                                                view(id, space, composition, filters, filterSpace)));
+                                this.respond(body, standardRule, includeQuery, listener);
                                 return;
                             }
                             // The CTI sync sends a Standard rule without its filters when Security
@@ -186,10 +199,7 @@ public class TransportGetEffectiveRuleAction
                                     composition.rule(),
                                     Space.STANDARD,
                                     ActionListener.wrap(
-                                            valid ->
-                                                    listener.onResponse(
-                                                            new GetEffectiveRuleResponse(
-                                                                    view(id, space, composition, filters, filterSpace))),
+                                            valid -> this.respond(body, standardRule, includeQuery, listener),
                                             e -> {
                                                 OpenSearchException rejection = badRequest(e);
                                                 if (rejection == null) {
@@ -197,12 +207,111 @@ public class TransportGetEffectiveRuleAction
                                                     return;
                                                 }
                                                 Composition alone = withoutFilters(rule, composition, rejection);
-                                                listener.onResponse(
-                                                        new GetEffectiveRuleResponse(
-                                                                view(id, space, alone, filters, filterSpace)));
+                                                this.respond(
+                                                        view(id, space, alone, filters, filterSpace),
+                                                        standardRule,
+                                                        includeQuery,
+                                                        listener);
                                             }));
                         },
                         listener::onFailure));
+    }
+
+    /**
+     * Answers with the view, after adding the compiled query when it is asked for: the effective rule
+     * compiled as its path compiles it and, for the standard and custom spaces, the query Security
+     * Analytics stores for the rule and whether both are equal.
+     */
+    private void respond(
+            ObjectNode body,
+            boolean standardRule,
+            boolean includeQuery,
+            ActionListener<GetEffectiveRuleResponse> listener) {
+        if (!includeQuery) {
+            listener.onResponse(new GetEffectiveRuleResponse(body));
+            return;
+        }
+        Space space = Space.fromValue(body.path(Constants.KEY_SPACE).asText());
+        Space ruleSpace = standardRule ? Space.STANDARD : Space.CUSTOM;
+        // Custom rules are compiled with the log type's field mappings when stored; Standard rules,
+        // and every rule the log test evaluates, without them.
+        Space compileAs = space == Space.CUSTOM && !standardRule ? Space.CUSTOM : Space.STANDARD;
+        ObjectNode query = body.putObject(Constants.KEY_QUERY);
+        this.securityAnalyticsService.validateRule(
+                body.path(Constants.KEY_RULE),
+                compileAs,
+                ActionListener.wrap(
+                        validated -> {
+                            List<String> compiled =
+                                    validated == null ? null : ((WValidateRuleResponse) validated).getQueries();
+                            query.put(Constants.KEY_COMPILED, joined(compiled));
+                            this.addDeployed(body, query, compiled, ruleSpace, listener);
+                        },
+                        e -> {
+                            OpenSearchException rejection = badRequest(e);
+                            if (rejection == null) {
+                                listener.onFailure(e);
+                                return;
+                            }
+                            query.putNull(Constants.KEY_COMPILED);
+                            query.put(
+                                    Constants.KEY_REASON,
+                                    SecurityAnalyticsServiceImpl.extractErrorMessage(rejection.getMessage()));
+                            this.addDeployed(body, query, null, ruleSpace, listener);
+                        }));
+    }
+
+    /**
+     * Adds, for the standard and custom spaces, the query Security Analytics stores for the rule and
+     * whether it equals the compiled one. Draft and test rules never reach a detector.
+     */
+    private void addDeployed(
+            ObjectNode body,
+            ObjectNode query,
+            List<String> compiled,
+            Space ruleSpace,
+            ActionListener<GetEffectiveRuleResponse> listener) {
+        Space space = Space.fromValue(body.path(Constants.KEY_SPACE).asText());
+        if (filterSpace(space) != Space.CUSTOM) {
+            listener.onResponse(new GetEffectiveRuleResponse(body));
+            return;
+        }
+        this.securityAnalyticsService.getRule(
+                body.path(Constants.KEY_ID).asText(),
+                ruleSpace,
+                ActionListener.wrap(
+                        stored -> {
+                            List<String> deployed =
+                                    stored == null ? null : ((WGetRuleResponse) stored).getQueries();
+                            query.put(Constants.KEY_DEPLOYED, joined(deployed));
+                            query.put(Constants.KEY_IN_SYNC, compiled != null && compiled.equals(deployed));
+                            listener.onResponse(new GetEffectiveRuleResponse(body));
+                        },
+                        e -> {
+                            OpenSearchException failure =
+                                    (OpenSearchException) ExceptionsHelper.unwrap(e, OpenSearchException.class);
+                            if (failure == null || failure.status() != RestStatus.NOT_FOUND) {
+                                listener.onFailure(e);
+                                return;
+                            }
+                            // Security Analytics does not hold the rule: no detector runs it.
+                            query.putNull(Constants.KEY_DEPLOYED);
+                            query.put(Constants.KEY_IN_SYNC, false);
+                            listener.onResponse(new GetEffectiveRuleResponse(body));
+                        }));
+    }
+
+    /**
+     * A rule's compiled queries as one query: the query itself, or the queries joined with {@code OR}
+     * for a rule with several conditions, as the detectors run each of them.
+     */
+    private static String joined(List<String> queries) {
+        if (queries == null) {
+            return null;
+        }
+        return queries.size() == 1
+                ? queries.get(0)
+                : queries.stream().map(q -> "(" + q + ")").collect(Collectors.joining(" OR "));
     }
 
     /**

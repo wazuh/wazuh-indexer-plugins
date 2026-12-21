@@ -44,6 +44,8 @@ import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 import com.wazuh.contentmanager.cti.catalog.service.SigmaFilterService;
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WGetRuleResponse;
+import com.wazuh.securityanalytics.action.WValidateRuleResponse;
 import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -65,6 +67,9 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
     /** Sigma filter documents by space, as the Sigma filters index holds them. */
     private Map<Space, List<JsonNode>> filtersBySpace;
 
+    /** The queries Security Analytics stores, by space and Content Manager id. */
+    private Map<String, String> deployed;
+
     private TransportGetEffectiveRuleAction action;
 
     /** Rule documents by space, as the rules index holds them. */
@@ -78,6 +83,7 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
         this.securityAnalyticsService = mock(SecurityAnalyticsService.class);
         this.rulesBySpace = new HashMap<>();
         this.filtersBySpace = new HashMap<>();
+        this.deployed = new HashMap<>();
         this.action =
                 new TransportGetEffectiveRuleAction(
                         mock(TransportService.class),
@@ -87,6 +93,7 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
         this.stubFindRules();
         this.stubFiltersByRule();
         this.stubValidation(null);
+        this.stubGetRule(null);
     }
 
     private static JsonNode json(String s) throws Exception {
@@ -180,12 +187,48 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
                             if (failure != null && rule.at("/detection/condition").asText().contains("_filt_")) {
                                 listener.onFailure(failure);
                             } else {
-                                listener.onResponse(null);
+                                ((ActionListener<WValidateRuleResponse>) listener)
+                                        .onResponse(
+                                                new WValidateRuleResponse(
+                                                        List.of(compiled(invocation.getArgument(1), rule))));
                             }
                             return null;
                         })
                 .when(this.securityAnalyticsService)
                 .validateRule(any(), any(Space.class), any(ActionListener.class));
+    }
+
+    /** The query the validation stub compiles a rule to: its configuration and its condition. */
+    private static String compiled(Space compileAs, JsonNode rule) {
+        return (compileAs == Space.STANDARD ? "standard" : "custom")
+                + "|"
+                + rule.at("/detection/condition").asText();
+    }
+
+    /**
+     * Makes Security Analytics answer the stored queries of {@link #deployed}, a 404 for a rule it
+     * does not hold, or {@code failure} for every read when it is not {@code null}.
+     */
+    @SuppressWarnings("unchecked")
+    private void stubGetRule(Exception failure) {
+        doAnswer(
+                        invocation -> {
+                            String id = invocation.getArgument(0);
+                            Space space = invocation.getArgument(1);
+                            ActionListener<WGetRuleResponse> listener = invocation.getArgument(2);
+                            String query = this.deployed.get(space + "/" + id);
+                            if (failure != null) {
+                                listener.onFailure(failure);
+                            } else if (query == null) {
+                                listener.onFailure(
+                                        new OpenSearchStatusException("not stored", RestStatus.NOT_FOUND));
+                            } else {
+                                listener.onResponse(new WGetRuleResponse(List.of(query), List.of()));
+                            }
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .getRule(any(), any(Space.class), any(ActionListener.class));
     }
 
     private static JsonNode filter(String id, String logsource, boolean enabled, String body)
@@ -219,10 +262,15 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
         this.filtersBySpace.computeIfAbsent(space, k -> new java.util.ArrayList<>()).add(filter);
     }
 
-    @SuppressWarnings("unchecked")
     private GetEffectiveRuleResponse execute(String id, String space) {
+        return this.execute(id, space, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private GetEffectiveRuleResponse execute(String id, String space, boolean includeQuery) {
         ActionListener<GetEffectiveRuleResponse> listener = mock(ActionListener.class);
-        this.action.doExecute(mock(Task.class), new GetEffectiveRuleRequest(id, space), listener);
+        this.action.doExecute(
+                mock(Task.class), new GetEffectiveRuleRequest(id, space, includeQuery), listener);
         ArgumentCaptor<GetEffectiveRuleResponse> captor =
                 ArgumentCaptor.forClass(GetEffectiveRuleResponse.class);
         verify(listener).onResponse(captor.capture());
@@ -596,5 +644,177 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
         assertFalse(b.at("/rule/detection").has("selection_ua"));
         assertTrue(a.path("sigma_filters").get(0).path("applied").asBoolean());
         assertTrue(b.path("sigma_filters").get(0).path("applied").asBoolean());
+    }
+
+    /** Without {@code include_query} there is no query, and Security Analytics is not read. */
+    @SuppressWarnings("unchecked")
+    public void testNoQueryUnlessAskedFor() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.deployed.put("standard/" + RULE_ID, "standard|selection");
+
+        JsonNode body = toJson(this.execute(RULE_ID, "standard"));
+
+        assertFalse(body.has("query"));
+        verify(this.securityAnalyticsService, never())
+                .getRule(any(), any(Space.class), any(ActionListener.class));
+    }
+
+    /**
+     * A Standard rule seen from standard or custom is compiled as a Standard rule and compared with
+     * the query Security Analytics stores for it, which is what the detectors run.
+     */
+    @SuppressWarnings("unchecked")
+    public void testStandardRuleQueryIsComparedWithTheStoredOne() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.putFilter(Space.CUSTOM, scannerFilter("a0000000-0000-4000-8000-000000000001"));
+        String composed = "standard|(selection) and (not _filt_a000000000_selection)";
+        this.deployed.put("standard/" + RULE_ID, composed);
+
+        for (String space : List.of("standard", "custom")) {
+            JsonNode query = toJson(this.execute(RULE_ID, space, true)).path("query");
+            assertEquals(space, composed, query.path("compiled").asText());
+            assertEquals(space, composed, query.path("deployed").asText());
+            assertTrue(space, query.path("in_sync").asBoolean());
+            assertFalse(query.has("reason"));
+        }
+        verify(this.securityAnalyticsService, org.mockito.Mockito.times(2))
+                .getRule(eq(RULE_ID), eq(Space.STANDARD), any(ActionListener.class));
+    }
+
+    /** A stored query that differs from the compiled one is not in sync. */
+    public void testStoredQueryThatDiffersIsNotInSync() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.putFilter(Space.CUSTOM, scannerFilter("a0000000-0000-4000-8000-000000000001"));
+        // Security Analytics still holds the rule without the filter: the sync did not reach it.
+        this.deployed.put("standard/" + RULE_ID, "standard|selection");
+
+        JsonNode query = toJson(this.execute(RULE_ID, "standard", true)).path("query");
+
+        assertEquals(
+                "standard|(selection) and (not _filt_a000000000_selection)",
+                query.path("compiled").asText());
+        assertEquals("standard|selection", query.path("deployed").asText());
+        assertFalse(query.path("in_sync").asBoolean());
+    }
+
+    /** A rule Security Analytics does not hold has no stored query and is not in sync. */
+    public void testRuleNotStoredInSecurityAnalytics() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+
+        JsonNode query = toJson(this.execute(RULE_ID, "standard", true)).path("query");
+
+        assertEquals("standard|selection", query.path("compiled").asText());
+        assertTrue(query.path("deployed").isNull());
+        assertFalse(query.path("in_sync").asBoolean());
+    }
+
+    /** A Custom rule is compiled as a custom rule and compared with its Custom copy. */
+    @SuppressWarnings("unchecked")
+    public void testCustomRuleIsCompiledAsCustom() throws Exception {
+        String id = "c0ffee00-0000-4000-8000-000000000001";
+        this.putRule(Space.CUSTOM, rule(id, true));
+        this.deployed.put("custom/" + id, "custom|selection");
+
+        JsonNode query = toJson(this.execute(id, "custom", true)).path("query");
+
+        assertEquals("custom|selection", query.path("compiled").asText());
+        assertTrue(query.path("in_sync").asBoolean());
+        verify(this.securityAnalyticsService)
+                .validateRule(any(), eq(Space.CUSTOM), any(ActionListener.class));
+        verify(this.securityAnalyticsService)
+                .getRule(eq(id), eq(Space.CUSTOM), any(ActionListener.class));
+    }
+
+    /**
+     * Test and draft are compiled as the log test compiles them, the Standard configuration, and have
+     * no stored query: no detector runs them.
+     */
+    @SuppressWarnings("unchecked")
+    public void testTestAndDraftAreCompiledAsTheLogTestDoesWithoutStoredQuery() throws Exception {
+        String id = "c0ffee00-0000-4000-8000-000000000001";
+        this.putRule(Space.TEST, rule(id, true));
+        this.putRule(Space.DRAFT, rule(id, true));
+
+        JsonNode test = toJson(this.execute(id, "test", true)).path("query");
+        JsonNode draft = toJson(this.execute(id, "draft", true)).path("query");
+
+        assertEquals("standard|selection", test.path("compiled").asText());
+        assertEquals("standard|selection", draft.path("compiled").asText());
+        assertFalse(test.has("deployed") || test.has("in_sync"));
+        assertFalse(draft.has("deployed") || draft.has("in_sync"));
+        verify(this.securityAnalyticsService, never())
+                .validateRule(any(), eq(Space.CUSTOM), any(ActionListener.class));
+        verify(this.securityAnalyticsService, never())
+                .getRule(any(), any(Space.class), any(ActionListener.class));
+    }
+
+    /**
+     * A Standard rule that runs without its filters (they do not fit) is compiled without them, as
+     * the CTI sync stores it.
+     */
+    public void testStandardRuleWithoutItsFiltersIsCompiledWithout() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.putFilter(Space.CUSTOM, scannerFilter("a0000000-0000-4000-8000-000000000001"));
+        this.stubValidation(new OpenSearchStatusException("too long", RestStatus.BAD_REQUEST));
+        this.deployed.put("standard/" + RULE_ID, "standard|selection");
+
+        JsonNode query = toJson(this.execute(RULE_ID, "standard", true)).path("query");
+
+        assertEquals("standard|selection", query.path("compiled").asText());
+        assertTrue(query.path("in_sync").asBoolean());
+    }
+
+    /** A rule that does not compile has no compiled query, and says why. */
+    public void testRuleThatDoesNotCompileSaysWhy() throws Exception {
+        String id = "c0ffee00-0000-4000-8000-000000000001";
+        this.putRule(Space.DRAFT, rule(id, true));
+        this.putFilter(
+                Space.DRAFT,
+                json(
+                        "{'id':'d0000000-0000-4000-8000-000000000001','enabled':true,"
+                                + "'metadata':{'title':'f'},'logsource':{'product':'apache-http'},"
+                                + "'filter':{'rules':['"
+                                + id
+                                + "'],'selection':{'user.name':'a'},'condition':'not selection'}}"));
+        this.stubValidation(
+                new OpenSearchStatusException(
+                        "The rule compiles to a query of about 40000 characters", RestStatus.BAD_REQUEST));
+
+        JsonNode body = toJson(this.execute(id, "draft", true));
+
+        assertTrue(body.path("sigma_filters").get(0).path("applied").asBoolean());
+        assertTrue(body.at("/query/compiled").isNull());
+        assertTrue(
+                body.at("/query/reason").asText(),
+                body.at("/query/reason").asText().contains("40000 characters"));
+    }
+
+    /** A failure to read the stored query other than a 404, a 403 included, is passed on. */
+    @SuppressWarnings("unchecked")
+    public void testStoredQueryReadFailureIsPassedOn() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        OpenSearchStatusException forbidden =
+                new OpenSearchStatusException("no permissions", RestStatus.FORBIDDEN);
+        this.stubGetRule(forbidden);
+        ActionListener<GetEffectiveRuleResponse> listener = mock(ActionListener.class);
+
+        this.action.doExecute(
+                mock(Task.class), new GetEffectiveRuleRequest(RULE_ID, "standard", true), listener);
+
+        verify(listener).onFailure(forbidden);
+        verify(listener, never()).onResponse(any());
+    }
+
+    /** The request keeps {@code include_query} on the wire. */
+    public void testRequestSurvivesTheWire() throws Exception {
+        org.opensearch.common.io.stream.BytesStreamOutput out =
+                new org.opensearch.common.io.stream.BytesStreamOutput();
+        new GetEffectiveRuleRequest(RULE_ID, "custom", true).writeTo(out);
+
+        GetEffectiveRuleRequest read = new GetEffectiveRuleRequest(out.bytes().streamInput());
+
+        assertEquals(RULE_ID, read.getId());
+        assertEquals("custom", read.getSpace());
+        assertTrue(read.isIncludeQuery());
     }
 }

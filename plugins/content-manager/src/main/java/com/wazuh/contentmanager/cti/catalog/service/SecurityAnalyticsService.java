@@ -94,6 +94,17 @@ public interface SecurityAnalyticsService {
     void validateRule(JsonNode doc, Space space, ActionListener<? extends ActionResponse> listener);
 
     /**
+     * Reads the compiled queries Security Analytics stores for a rule, which are what its detectors
+     * run, by the rule's Content Manager id and space.
+     *
+     * @param documentId the rule's Content Manager id.
+     * @param space the rule's space.
+     * @param listener notified with the stored queries; a rule Security Analytics does not hold fails
+     *     it with a 404.
+     */
+    void getRule(String documentId, Space space, ActionListener<? extends ActionResponse> listener);
+
+    /**
      * Rebuilds, once each, the detectors that reference any of the given rules.
      *
      * @param ruleIds the rule ids.

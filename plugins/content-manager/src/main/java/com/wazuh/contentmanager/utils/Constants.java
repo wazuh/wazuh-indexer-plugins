@@ -1192,6 +1192,11 @@ public class Constants {
     public static final String KEY_RULE = "rule";
     public static final String KEY_APPLIED = "applied";
     public static final String KEY_REASON = "reason";
+    public static final String KEY_INCLUDE_QUERY = "include_query";
+    public static final String KEY_QUERY = "query";
+    public static final String KEY_COMPILED = "compiled";
+    public static final String KEY_DEPLOYED = "deployed";
+    public static final String KEY_IN_SYNC = "in_sync";
     public static final String KEY_LOGSOURCE = "logsource";
     public static final String KEY_PRODUCT = "product";
     public static final String KEY_CATEGORY = "category";

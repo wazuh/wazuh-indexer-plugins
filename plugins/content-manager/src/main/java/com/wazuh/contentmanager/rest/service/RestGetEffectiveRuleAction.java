@@ -39,7 +39,8 @@ import com.wazuh.contentmanager.utils.Constants;
 import static org.opensearch.rest.RestRequest.Method.GET;
 
 /**
- * GET /_plugins/_content_manager/rules/&lt;id&gt;/effective?space=&lt;space&gt;
+ * GET
+ * /_plugins/_content_manager/rules/&lt;id&gt;/effective?space=&lt;space&gt;[&amp;include_query=true]
  *
  * <p>Returns the effective rule: the rule with the Sigma filters that apply to it in that space.
  * Delegates to the transport action {@link
@@ -65,7 +66,9 @@ public class RestGetEffectiveRuleAction extends BaseRestHandler {
 
         GetEffectiveRuleRequest effectiveRequest =
                 new GetEffectiveRuleRequest(
-                        request.param(Constants.KEY_ID), request.param(Constants.KEY_SPACE));
+                        request.param(Constants.KEY_ID),
+                        request.param(Constants.KEY_SPACE),
+                        request.paramAsBoolean(Constants.KEY_INCLUDE_QUERY, false));
         return channel ->
                 client.execute(
                         GetEffectiveRuleAction.INSTANCE, effectiveRequest, createResponseListener(channel));

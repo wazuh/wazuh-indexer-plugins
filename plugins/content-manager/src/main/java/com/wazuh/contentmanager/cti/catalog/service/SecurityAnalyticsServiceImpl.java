@@ -212,6 +212,13 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
     }
 
     @Override
+    public void getRule(
+            String documentId, Space space, ActionListener<? extends ActionResponse> listener) {
+        this.executeAsync(
+                WGetRuleAction.INSTANCE, new WGetRuleRequest(documentId, space.toString()), listener);
+    }
+
+    @Override
     public void refreshDetectors(
             List<String> ruleIds, ActionListener<? extends ActionResponse> listener) {
         this.executeAsync(

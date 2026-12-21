@@ -84,6 +84,13 @@ public class MockSecurityAnalyticsService implements SecurityAnalyticsService {
     }
 
     @Override
+    public void getRule(
+            String documentId, Space space, ActionListener<? extends ActionResponse> listener) {
+        log.debug("MockSecurityAnalyticsService.getRule called");
+        listener.onResponse(null);
+    }
+
+    @Override
     public void refreshDetectors(
             List<String> ruleIds, ActionListener<? extends ActionResponse> listener) {
         log.debug("MockSecurityAnalyticsService.refreshDetectors called");

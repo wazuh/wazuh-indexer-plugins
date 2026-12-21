@@ -27,17 +27,31 @@ import java.io.IOException;
 public class GetEffectiveRuleRequest extends ActionRequest {
     private final String id;
     private final String space;
+    private final boolean includeQuery;
+
+    /**
+     * Constructor, without the compiled query.
+     *
+     * @param id The Content Manager id of the rule.
+     * @param space The space, as received from the query parameter.
+     */
+    public GetEffectiveRuleRequest(String id, String space) {
+        this(id, space, false);
+    }
 
     /**
      * Constructor.
      *
      * @param id The Content Manager id of the rule.
      * @param space The space, as received from the query parameter.
+     * @param includeQuery Whether to add the compiled query and, for the standard and custom spaces,
+     *     the one Security Analytics stores.
      */
-    public GetEffectiveRuleRequest(String id, String space) {
+    public GetEffectiveRuleRequest(String id, String space, boolean includeQuery) {
         super();
         this.id = id;
         this.space = space;
+        this.includeQuery = includeQuery;
     }
 
     /**
@@ -50,6 +64,7 @@ public class GetEffectiveRuleRequest extends ActionRequest {
         super(sin);
         this.id = sin.readString();
         this.space = sin.readOptionalString();
+        this.includeQuery = sin.readBoolean();
     }
 
     @Override
@@ -62,6 +77,7 @@ public class GetEffectiveRuleRequest extends ActionRequest {
         super.writeTo(out);
         out.writeString(id);
         out.writeOptionalString(space);
+        out.writeBoolean(includeQuery);
     }
 
     /**
@@ -80,5 +96,14 @@ public class GetEffectiveRuleRequest extends ActionRequest {
      */
     public String getSpace() {
         return space;
+    }
+
+    /**
+     * Returns whether the compiled query is asked for.
+     *
+     * @return {@code true} to add the query.
+     */
+    public boolean isIncludeQuery() {
+        return includeQuery;
     }
 }
