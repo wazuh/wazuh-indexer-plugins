@@ -397,6 +397,8 @@ Matches when the field value is greater than or equal to the specified number.
 event.duration|gte: 5000
 ```
 
+> **Numeric fields only**: `lt`, `lte`, `gt` and `gte` compare numbers, so they apply only to fields that are numeric in the Wazuh Common Schema (`long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`, `scaled_float` or `unsigned_long`). A rule that applies them to any other field, such as the `keyword` field `event.code`, is rejected when it is created or updated, with an error that names the field and its type.
+
 > **Reference**: See [Sigma Modifiers](https://sigmahq.io/docs/basics/modifiers.html) for additional context on value transformation modifiers.
 
 ---
