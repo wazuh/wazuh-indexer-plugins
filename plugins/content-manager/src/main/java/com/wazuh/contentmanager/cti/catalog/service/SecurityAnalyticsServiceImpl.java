@@ -510,11 +510,11 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
      *
      * <p>The Security Analytics actions run on this node and switch to the plugin's thread context
      * without switching back. Left as is, the listener would run as the plugin, and so would every
-     * request the caller sends from it: index writes, links and hash updates would be authorized as
-     * the plugin instead of the caller. The caller's context is captured before the call and restored
-     * around the listener, whichever thread answers, and on the calling thread once {@link
-     * Client#execute} returns. It is not stashed before the call, so Security Analytics checks the
-     * caller's own permissions.
+     * request the caller sends from it: its reads and its next Security Analytics call would be
+     * authorized as the plugin instead of the caller. The caller's context is captured before the
+     * call and restored around the listener, whichever thread answers, and on the calling thread once
+     * {@link Client#execute} returns. It is not stashed before the call, so Security Analytics checks
+     * the caller's own permissions.
      *
      * @param <Req> The request type.
      * @param <Resp> The response type.

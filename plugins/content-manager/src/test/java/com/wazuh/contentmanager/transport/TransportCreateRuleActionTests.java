@@ -311,9 +311,9 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
     }
 
     /**
-     * A user who may write the rule to Security Analytics but not to {@code wazuh-threatintel-rules}
-     * is refused, and the rule Security Analytics already took is deleted again. The delete is sent
-     * as the plugin, since such a user may not hold the delete; the write itself was the caller's.
+     * A create whose content write fails with 403 after Security Analytics took the rule answers 403,
+     * and the rule is deleted from Security Analytics again. The delete is sent as the plugin, since
+     * the caller may not hold the delete; the Security Analytics write itself was the caller's.
      */
     @SuppressWarnings("unchecked")
     public void testRefusedContentWriteDeletesTheRuleFromSecurityAnalyticsAsThePlugin()

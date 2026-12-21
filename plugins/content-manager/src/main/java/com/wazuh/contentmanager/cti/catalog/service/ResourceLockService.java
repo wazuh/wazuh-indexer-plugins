@@ -77,7 +77,8 @@ import com.wazuh.contentmanager.utils.NodeShutdown;
  *
  * <p>The stash covers the lock index only: the listener passed to {@link #acquire(String, String,
  * ActionListener)} is invoked with the caller's context restored, so the resource creation it goes
- * on to perform is still authorized as the REST user.
+ * on to perform still reads the content indices and calls Security Analytics as the REST user. Only
+ * its writes to the content indices are sent as the plugin.
  *
  * <p>The same index also holds named, long-held locks for work that must run on one node at a time
  * across the cluster, such as the catalog sync: see {@link #tryAcquireOnce(String,
@@ -204,10 +205,9 @@ public class ResourceLockService {
      *     lock could not be acquired after {@link PluginSettings#RESOURCE_LOCK_MAX_RETRIES} attempts.
      */
     public void acquire(String resourceType, String space, ActionListener<String> listener) {
-        // Only the lock index is touched as the plugin. The caller's continuation creates the actual
-        // content resource, so it must keep running as the REST user for its index-level privileges to
-        // be enforced: capture the caller's context before the first stash and restore it around the
-        // callback.
+        // Only the lock index is touched as the plugin here. The caller's continuation reads the
+        // content indices and calls Security Analytics, which must stay authorized as the REST user:
+        // capture the caller's context before the first stash and restore it around the callback.
         ActionListener<String> callerContextListener =
                 ContextPreservingActionListener.wrapPreservingContext(
                         listener, this.threadPool.getThreadContext());
