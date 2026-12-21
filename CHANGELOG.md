@@ -9,6 +9,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#1926](https://github.com/wazuh/wazuh-indexer-plugins/issues/1926) | Write the Content Manager indices with the plugin's own permissions, so content roles no longer need `write` on `wazuh-threatintel-*` |
 
 ### Removed
 
