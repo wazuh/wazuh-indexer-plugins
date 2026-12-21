@@ -26,6 +26,8 @@ import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequestBu
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
+import org.opensearch.action.get.GetRequest;
+import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
@@ -34,6 +36,7 @@ import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.rest.RestStatus;
@@ -41,6 +44,7 @@ import org.opensearch.node.NodeClosedException;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.NodeNotConnectedException;
 import org.opensearch.transport.SendRequestTransportException;
 import org.opensearch.transport.client.AdminClient;
@@ -90,6 +94,10 @@ public class SpaceServiceTests extends OpenSearchTestCase {
 
     private SpaceService policyHashService;
     private AutoCloseable closeable;
+    private ThreadContext threadContext;
+
+    /** Each client call and each listener notification, with the caller it ran as. */
+    private final List<String> seen = new ArrayList<>();
 
     @Mock private Client client;
     @Mock private AdminClient adminClient;
@@ -104,6 +112,7 @@ public class SpaceServiceTests extends OpenSearchTestCase {
     private static final String DECODER_IDX = "wazuh-threatintel-decoders";
     private static final String KVDB_IDX = "wazuh-threatintel-kvdbs";
     private static final String RULE_IDX = "wazuh-threatintel-rules";
+    private static final String CALLER = "caller";
 
     @Before
     @Override
@@ -111,7 +120,15 @@ public class SpaceServiceTests extends OpenSearchTestCase {
         super.setUp();
         PluginSettings.getInstance(Settings.EMPTY);
         this.closeable = MockitoAnnotations.openMocks(this);
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        this.stubThreadPool();
         this.policyHashService = new SpaceService(this.client);
+    }
+
+    private void stubThreadPool() {
+        ThreadPool threadPool = org.mockito.Mockito.mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(this.threadContext);
+        when(this.client.threadPool()).thenReturn(threadPool);
     }
 
     @After
@@ -372,6 +389,7 @@ public class SpaceServiceTests extends OpenSearchTestCase {
         for (String spaceName : new String[] {"test", "custom", "standard"}) {
             // Reinitialize mocks for each space
             org.mockito.Mockito.reset(this.client);
+            this.stubThreadPool();
 
             org.mockito.ArgumentCaptor<IndexRequest> captor =
                     org.mockito.ArgumentCaptor.forClass(IndexRequest.class);
@@ -1072,5 +1090,139 @@ public class SpaceServiceTests extends OpenSearchTestCase {
         assertEquals(0, this.errorsGettingPolicy(departingPeer()));
         assertEquals(0, this.errorsGettingPolicy(localShutdown()));
         assertEquals(1, this.errorsGettingPolicy(new IllegalStateException("boom")));
+    }
+
+    private String caller() {
+        return this.threadContext.getTransient(CALLER);
+    }
+
+    /**
+     * Answers every search with {@code found}, every get with an integration that lists nothing, and
+     * every bulk and index as written, recording each call with the caller it ran as.
+     */
+    @SuppressWarnings("unchecked")
+    private void recordClientCalls(SearchResponse found) {
+        doAnswer(
+                        invocation -> {
+                            this.seen.add("search:" + this.caller());
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onResponse(found);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
+        GetResponse integration = org.mockito.Mockito.mock(GetResponse.class);
+        when(integration.isExists()).thenReturn(true);
+        when(integration.getSourceAsMap())
+                .thenReturn(
+                        Map.of(
+                                Constants.KEY_HASH,
+                                Map.of(Constants.KEY_SHA256, "an-invented-hash"),
+                                Constants.KEY_DOCUMENT,
+                                Map.of()));
+        doAnswer(
+                        invocation -> {
+                            this.seen.add("get:" + this.caller());
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onResponse(integration);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(GetRequest.class), any());
+        BulkResponse bulkResponse = org.mockito.Mockito.mock(BulkResponse.class);
+        when(bulkResponse.hasFailures()).thenReturn(false);
+        doAnswer(
+                        invocation -> {
+                            this.seen.add("bulk:" + this.caller());
+                            invocation.<ActionListener<BulkResponse>>getArgument(1).onResponse(bulkResponse);
+                            return null;
+                        })
+                .when(this.client)
+                .bulk(any(BulkRequest.class), any());
+        doAnswer(
+                        invocation -> {
+                            this.seen.add("index:" + this.caller());
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onResponse(org.mockito.Mockito.mock(IndexResponse.class));
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any());
+    }
+
+    private <T> ActionListener<T> recordingListener() {
+        return ActionListener.wrap(
+                r -> this.seen.add("listener:" + this.caller()), e -> Assert.fail(e.getMessage()));
+    }
+
+    /**
+     * The hash recompute reads the policies and their integrations as the caller and writes the space
+     * hash as the plugin, and its answer reaches the caller in the caller's context.
+     */
+    public void testCalculateAndUpdate_readsAsTheCallerAndWritesTheHashAsThePlugin() {
+        this.recordClientCalls(
+                this.searchResponse(
+                        this.policyHit(
+                                "{\"space\":{\"name\":\"draft\"},\"hash\":{\"sha256\":\"doc-hash\"},"
+                                        + "\"document\":{\"integrations\":[\"an-invented-integration\"]}}")));
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.policyHashService.calculateAndUpdate(
+                    List.of(Space.DRAFT.toString()), this.recordingListener());
+        }
+
+        Assert.assertEquals(
+                List.of("search:alice", "get:alice", "bulk:null", "listener:alice"), this.seen);
+    }
+
+    /** A promotion resolves its targets as the caller and writes them as the plugin. */
+    public void testPromoteSpaceAsync_resolvesAsTheCallerAndWritesAsThePlugin() {
+        this.recordClientCalls(this.emptySearchResponse());
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.policyHashService.promoteSpaceAsync(
+                    RULE_IDX, this.promotableResource("rule-doc-id"), "test", this.recordingListener());
+        }
+
+        Assert.assertEquals(List.of("search:alice", "bulk:null", "listener:alice"), this.seen);
+    }
+
+    /** A promotion resolves the documents to remove as the caller and deletes them as the plugin. */
+    public void testDeleteResourcesAsync_resolvesAsTheCallerAndDeletesAsThePlugin() {
+        this.recordClientCalls(this.searchResponse(this.resourceHit("rule-doc-id")));
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.policyHashService.deleteResourcesAsync(
+                    RULE_IDX, Set.of("rule-doc-id"), "test", this.recordingListener());
+        }
+
+        Assert.assertEquals(List.of("search:alice", "bulk:null", "listener:alice"), this.seen);
+    }
+
+    /** A space wipe finds the space's documents as the caller and deletes them as the plugin. */
+    public void testDeleteSpaceResources_searchesAsTheCallerAndDeletesAsThePlugin() {
+        this.recordClientCalls(this.searchResponse(this.resourceHit("an-invented-decoder")));
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.policyHashService.deleteSpaceResources(
+                    Space.DRAFT, List.of(DECODER_IDX), this.recordingListener());
+        }
+
+        Assert.assertEquals(List.of("search:alice", "bulk:null", "listener:alice"), this.seen);
+    }
+
+    /** A space policy is created as the plugin, and the answer reaches the caller as the caller. */
+    public void testInitializeSpace_writesAsThePlugin() {
+        this.recordClientCalls(this.emptySearchResponse());
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.policyHashService.initializeSpace("draft", "test-doc-id", this.recordingListener());
+        }
+
+        Assert.assertEquals(List.of("index:null", "listener:alice"), this.seen);
     }
 }
