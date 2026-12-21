@@ -24,10 +24,12 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
@@ -86,6 +88,10 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
         PluginSettings.getInstance(Settings.EMPTY);
 
         this.client = mock(Client.class);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        // The content writes are sent with the caller's context stashed.
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        when(this.client.threadPool()).thenReturn(threadPool);
         this.spaceService = mock(SpaceService.class);
         this.overridesService = mock(UserOverridesService.class);
         this.indexResponse = mock(IndexResponse.class);

@@ -32,6 +32,7 @@ import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.rest.RestStatus;
@@ -40,6 +41,7 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
@@ -106,6 +108,10 @@ public class TransportDeleteRuleActionTests extends OpenSearchTestCase {
         PluginSettings.getInstance(
                 Settings.builder().put("plugins.content_manager.engine.mock", true).build());
         this.client = mock(Client.class);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        // The content writes are sent with the caller's context stashed.
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        when(this.client.threadPool()).thenReturn(threadPool);
         this.stubStepsBeforeTheIndexDelete();
         this.action =
                 new TransportDeleteRuleAction(
