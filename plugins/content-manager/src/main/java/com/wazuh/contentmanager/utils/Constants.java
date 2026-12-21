@@ -51,6 +51,9 @@ public class Constants {
             "Permission check passed: security plugin disabled.";
     public static final String S_200_CREDENTIALS_REMOVED = "Credentials removed";
     public static final String S_200_SIGMA_FILTER_DISABLED = "The Sigma filter is disabled.";
+    public static final String S_200_SIGMA_FILTERS_DO_NOT_FIT =
+            "Security Analytics cannot store the rule with its Sigma filters applied, so the detectors"
+                    + " run it without them: %s";
     public static final String S_200_NO_CREDENTIALS_TO_REMOVE = "No credentials to remove";
     public static final String E_400_INVALID_REQUEST_BODY = "Invalid request body.";
     public static final String E_400_MISSING_FIELD = "Missing [%s] field.";
@@ -1187,6 +1190,8 @@ public class Constants {
     public static final String KEY_KVDB = "kvdb";
     public static final String KEY_DECODER = "decoder";
     public static final String KEY_RULE = "rule";
+    public static final String KEY_APPLIED = "applied";
+    public static final String KEY_REASON = "reason";
     public static final String KEY_LOGSOURCE = "logsource";
     public static final String KEY_PRODUCT = "product";
     public static final String KEY_CATEGORY = "category";

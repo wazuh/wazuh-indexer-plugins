@@ -18,10 +18,13 @@ package com.wazuh.contentmanager.transport;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.common.inject.Inject;
@@ -31,15 +34,24 @@ import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.wazuh.contentmanager.action.GetEffectiveRuleAction;
 import com.wazuh.contentmanager.action.GetEffectiveRuleRequest;
 import com.wazuh.contentmanager.action.GetEffectiveRuleResponse;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
+import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
+import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsServiceImpl;
 import com.wazuh.contentmanager.cti.catalog.service.SigmaFilterService;
+import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer;
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.Composition;
+import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.Skipped;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.YamlUtils;
 
@@ -49,7 +61,13 @@ import com.wazuh.contentmanager.utils.YamlUtils;
  * <p>Reads the rule of the requested space. In the draft, test and custom spaces a Standard rule is
  * read when the space has no rule with that id: a Sigma filter may target a Standard rule, and
  * Standard rules are not copied to the other spaces. Nothing is stored: the view is composed on
- * every read.
+ * every read, with {@link SigmaFilterComposer#apply}, the function the CTI sync, the promotion and
+ * the log test use.
+ *
+ * <p>The filters are those the rule runs with in that space: the Custom ones for the standard and
+ * custom spaces, which is what the detectors run, and the space's own for test and draft. A
+ * Standard rule with Custom filters is also validated as Security Analytics stores it: when it
+ * cannot be stored with them, the CTI sync sends it without them, and so does the view.
  */
 public class TransportGetEffectiveRuleAction
         extends HandledTransportAction<GetEffectiveRuleRequest, GetEffectiveRuleResponse> {
@@ -57,6 +75,7 @@ public class TransportGetEffectiveRuleAction
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final SigmaFilterService sigmaFilterService;
+    private final SecurityAnalyticsService securityAnalyticsService;
 
     /**
      * Constructor.
@@ -64,11 +83,15 @@ public class TransportGetEffectiveRuleAction
      * @param transportService The transport service.
      * @param actionFilters The action filters.
      * @param client The node client.
+     * @param securityAnalyticsService Validates a Standard rule with its filters applied.
      */
     @Inject
     public TransportGetEffectiveRuleAction(
-            TransportService transportService, ActionFilters actionFilters, Client client) {
-        this(transportService, actionFilters, new SigmaFilterService(client));
+            TransportService transportService,
+            ActionFilters actionFilters,
+            Client client,
+            SecurityAnalyticsService securityAnalyticsService) {
+        this(transportService, actionFilters, new SigmaFilterService(client), securityAnalyticsService);
     }
 
     /**
@@ -77,14 +100,17 @@ public class TransportGetEffectiveRuleAction
      * @param transportService The transport service.
      * @param actionFilters The action filters.
      * @param sigmaFilterService Reads the rule and its Sigma filters.
+     * @param securityAnalyticsService Validates a Standard rule with its filters applied.
      */
     public TransportGetEffectiveRuleAction(
             TransportService transportService,
             ActionFilters actionFilters,
-            SigmaFilterService sigmaFilterService) {
+            SigmaFilterService sigmaFilterService,
+            SecurityAnalyticsService securityAnalyticsService) {
         super(
                 GetEffectiveRuleAction.NAME, transportService, actionFilters, GetEffectiveRuleRequest::new);
         this.sigmaFilterService = sigmaFilterService;
+        this.securityAnalyticsService = securityAnalyticsService;
     }
 
     @Override
@@ -126,16 +152,94 @@ public class TransportGetEffectiveRuleAction
                                                 RestStatus.NOT_FOUND));
                                 return;
                             }
-                            JsonNode rule = source.path(Constants.KEY_DOCUMENT);
-                            listener.onResponse(
-                                    new GetEffectiveRuleResponse(
-                                            view(id, space, new Composition(rule, List.of(), List.of()))));
+                            boolean standardRule = Space.STANDARD.equals(source.at("/space/name").asText());
+                            this.compose(id, space, source.path(Constants.KEY_DOCUMENT), standardRule, listener);
                         },
                         listener::onFailure));
     }
 
+    /** Applies to the rule the Sigma filters it runs with when seen from {@code space}. */
+    private void compose(
+            String id,
+            Space space,
+            JsonNode rule,
+            boolean standardRule,
+            ActionListener<GetEffectiveRuleResponse> listener) {
+        Space filterSpace = filterSpace(space);
+        this.sigmaFilterService.filtersByRule(
+                filterSpace,
+                List.of(id),
+                ActionListener.wrap(
+                        filtersByRule -> {
+                            List<JsonNode> filters = new ArrayList<>(filtersByRule.getOrDefault(id, List.of()));
+                            filters.sort(Comparator.comparing(f -> f.path(Constants.KEY_ID).asText()));
+                            Composition composition = SigmaFilterComposer.apply(rule, filtersByRule);
+                            if (!standardRule || filterSpace != Space.CUSTOM || composition.applied().isEmpty()) {
+                                listener.onResponse(
+                                        new GetEffectiveRuleResponse(
+                                                view(id, space, composition, filters, filterSpace)));
+                                return;
+                            }
+                            // The CTI sync sends a Standard rule without its filters when Security
+                            // Analytics refuses it with them (a 400): the detectors then run the rule alone.
+                            this.securityAnalyticsService.validateRule(
+                                    composition.rule(),
+                                    Space.STANDARD,
+                                    ActionListener.wrap(
+                                            valid ->
+                                                    listener.onResponse(
+                                                            new GetEffectiveRuleResponse(
+                                                                    view(id, space, composition, filters, filterSpace))),
+                                            e -> {
+                                                OpenSearchException rejection = badRequest(e);
+                                                if (rejection == null) {
+                                                    listener.onFailure(e);
+                                                    return;
+                                                }
+                                                Composition alone = withoutFilters(rule, composition, rejection);
+                                                listener.onResponse(
+                                                        new GetEffectiveRuleResponse(
+                                                                view(id, space, alone, filters, filterSpace)));
+                                            }));
+                        },
+                        listener::onFailure));
+    }
+
+    /**
+     * The space whose Sigma filters a rule runs with when seen from {@code space}.
+     *
+     * @param space the requested space.
+     * @return Custom for the standard and custom spaces, the space itself for test and draft.
+     */
+    static Space filterSpace(Space space) {
+        return space == Space.STANDARD ? Space.CUSTOM : space;
+    }
+
+    /** The rule alone, with every filter applied so far reported as not applied. */
+    private static Composition withoutFilters(
+            JsonNode rule, Composition composition, OpenSearchException rejection) {
+        String reason =
+                String.format(
+                        Locale.ROOT,
+                        Constants.S_200_SIGMA_FILTERS_DO_NOT_FIT,
+                        SecurityAnalyticsServiceImpl.extractErrorMessage(rejection.getMessage()));
+        List<Skipped> skipped = new ArrayList<>(composition.skipped());
+        for (JsonNode filter : composition.applied()) {
+            skipped.add(new Skipped(filter.path(Constants.KEY_ID).asText(), reason));
+        }
+        return new Composition(rule, List.of(), skipped);
+    }
+
+    /** Security Analytics' refusal of a rule it cannot store (a 400), or {@code null}. */
+    private static OpenSearchException badRequest(Exception e) {
+        OpenSearchException rejection =
+                (OpenSearchException) ExceptionsHelper.unwrap(e, OpenSearchException.class);
+        return rejection != null && rejection.status() == RestStatus.BAD_REQUEST ? rejection : null;
+    }
+
     /** Builds the response body: the rule with its filters applied, and the filters. */
-    private static ObjectNode view(String id, Space space, Composition composition) {
+    private static ObjectNode view(
+            String id, Space space, Composition composition, List<JsonNode> filters, Space filterSpace) {
         JsonNode rule = composition.rule();
         ObjectNode body = MAPPER.createObjectNode();
         body.put(Constants.KEY_ID, id);
@@ -143,7 +247,25 @@ public class TransportGetEffectiveRuleAction
         body.put(Constants.KEY_ENABLED, rule.path(Constants.KEY_ENABLED).asBoolean(true));
         body.set(Constants.KEY_RULE, rule);
         body.put(Constants.KEY_YAML, YamlUtils.toYaml(rule));
-        body.putArray(Constants.KEY_SIGMA_FILTERS);
+        Set<String> applied =
+                composition.applied().stream()
+                        .map(f -> f.path(Constants.KEY_ID).asText())
+                        .collect(Collectors.toSet());
+        Map<String, String> reasons =
+                composition.skipped().stream()
+                        .collect(Collectors.toMap(Skipped::id, Skipped::reason, (a, b) -> a));
+        ArrayNode sigmaFilters = body.putArray(Constants.KEY_SIGMA_FILTERS);
+        for (JsonNode filter : filters) {
+            String filterId = filter.path(Constants.KEY_ID).asText();
+            ObjectNode entry = sigmaFilters.addObject();
+            entry.put(Constants.KEY_ID, filterId);
+            entry.put(Constants.KEY_TITLE, filter.at("/metadata/title").asText(null));
+            entry.put(Constants.KEY_SPACE, filterSpace.toString());
+            entry.put(Constants.KEY_APPLIED, applied.contains(filterId));
+            if (reasons.containsKey(filterId)) {
+                entry.put(Constants.KEY_REASON, reasons.get(filterId));
+            }
+        }
         return body;
     }
 }

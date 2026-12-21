@@ -19,6 +19,7 @@ package com.wazuh.contentmanager.transport;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.action.ActionListener;
@@ -39,7 +40,9 @@ import java.util.Map;
 import com.wazuh.contentmanager.action.GetEffectiveRuleRequest;
 import com.wazuh.contentmanager.action.GetEffectiveRuleResponse;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
+import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 import com.wazuh.contentmanager.cti.catalog.service.SigmaFilterService;
+import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer;
 import com.wazuh.contentmanager.utils.Constants;
 import org.mockito.ArgumentCaptor;
 
@@ -57,6 +60,11 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
     private static final String RULE_ID = "26a8d32e-0838-5589-948c-501b5a301cf5";
 
     private SigmaFilterService sigmaFilterService;
+    private SecurityAnalyticsService securityAnalyticsService;
+
+    /** Sigma filter documents by space, as the Sigma filters index holds them. */
+    private Map<Space, List<JsonNode>> filtersBySpace;
+
     private TransportGetEffectiveRuleAction action;
 
     /** Rule documents by space, as the rules index holds them. */
@@ -67,11 +75,18 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
     public void setUp() throws Exception {
         super.setUp();
         this.sigmaFilterService = mock(SigmaFilterService.class);
+        this.securityAnalyticsService = mock(SecurityAnalyticsService.class);
         this.rulesBySpace = new HashMap<>();
+        this.filtersBySpace = new HashMap<>();
         this.action =
                 new TransportGetEffectiveRuleAction(
-                        mock(TransportService.class), mock(ActionFilters.class), this.sigmaFilterService);
+                        mock(TransportService.class),
+                        mock(ActionFilters.class),
+                        this.sigmaFilterService,
+                        this.securityAnalyticsService);
         this.stubFindRules();
+        this.stubFiltersByRule();
+        this.stubValidation(null);
     }
 
     private static JsonNode json(String s) throws Exception {
@@ -125,6 +140,83 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
                         })
                 .when(this.sigmaFilterService)
                 .findRules(anyCollection(), any(Space.class), any(ActionListener.class));
+    }
+
+    /** Answers {@code filtersByRule} as the service does: the space's filters, by target rule. */
+    @SuppressWarnings("unchecked")
+    private void stubFiltersByRule() {
+        doAnswer(
+                        invocation -> {
+                            Space space = invocation.getArgument(0);
+                            Collection<String> ids = invocation.getArgument(1);
+                            ActionListener<Map<String, List<JsonNode>>> listener = invocation.getArgument(2);
+                            Map<String, List<JsonNode>> byRule = new HashMap<>();
+                            for (JsonNode filter : this.filtersBySpace.getOrDefault(space, List.of())) {
+                                for (JsonNode target : filter.at("/filter/rules")) {
+                                    if (ids.contains(target.asText())) {
+                                        byRule
+                                                .computeIfAbsent(target.asText(), k -> new java.util.ArrayList<>())
+                                                .add(filter);
+                                    }
+                                }
+                            }
+                            listener.onResponse(byRule);
+                            return null;
+                        })
+                .when(this.sigmaFilterService)
+                .filtersByRule(any(Space.class), anyCollection(), any(ActionListener.class));
+    }
+
+    /**
+     * Makes Security Analytics refuse, with {@code failure}, any rule with a Sigma filter applied, or
+     * accept every rule when {@code failure} is {@code null}.
+     */
+    @SuppressWarnings("unchecked")
+    private void stubValidation(Exception failure) {
+        doAnswer(
+                        invocation -> {
+                            JsonNode rule = invocation.getArgument(0);
+                            ActionListener<?> listener = invocation.getArgument(2);
+                            if (failure != null && rule.at("/detection/condition").asText().contains("_filt_")) {
+                                listener.onFailure(failure);
+                            } else {
+                                listener.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .validateRule(any(), any(Space.class), any(ActionListener.class));
+    }
+
+    private static JsonNode filter(String id, String logsource, boolean enabled, String body)
+            throws Exception {
+        return json(
+                "{'id':'"
+                        + id
+                        + "','enabled':"
+                        + enabled
+                        + ",'metadata':{'title':'Filter "
+                        + id.substring(0, 4)
+                        + "'},'logsource':"
+                        + logsource
+                        + ",'filter':{'rules':['"
+                        + RULE_ID
+                        + "'],"
+                        + body
+                        + "}}");
+    }
+
+    private static JsonNode scannerFilter(String id) throws Exception {
+        return filter(
+                id,
+                "{'product':'apache-http'}",
+                true,
+                "'selection':{'user_agent.original|startswith':'internal-scanner'},"
+                        + "'condition':'not selection'");
+    }
+
+    private void putFilter(Space space, JsonNode filter) {
+        this.filtersBySpace.computeIfAbsent(space, k -> new java.util.ArrayList<>()).add(filter);
     }
 
     @SuppressWarnings("unchecked")
@@ -256,5 +348,253 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
                 mock(Task.class), new GetEffectiveRuleRequest(RULE_ID, "standard"), listener);
 
         verify(listener).onFailure(failure);
+    }
+
+    /**
+     * Each space shows the rule with the filters it runs with: Custom for standard and custom (the
+     * detectors), Test for test (the log test) and Draft for draft (a preview). The rule is the one
+     * the shared function composes.
+     */
+    public void testEachSpaceAppliesTheFiltersItRunsWith() throws Exception {
+        JsonNode document = rule(RULE_ID, true);
+        this.putRule(Space.STANDARD, document);
+        JsonNode draft = scannerFilter("d0000000-0000-4000-8000-000000000001");
+        JsonNode test = scannerFilter("e0000000-0000-4000-8000-000000000001");
+        JsonNode custom = scannerFilter("f0000000-0000-4000-8000-000000000001");
+        this.putFilter(Space.DRAFT, draft);
+        this.putFilter(Space.TEST, test);
+        this.putFilter(Space.CUSTOM, custom);
+        Map<String, JsonNode> expected =
+                Map.of("standard", custom, "custom", custom, "test", test, "draft", draft);
+        Map<String, String> filterSpace =
+                Map.of("standard", "custom", "custom", "custom", "test", "test", "draft", "draft");
+
+        for (Map.Entry<String, JsonNode> e : expected.entrySet()) {
+            JsonNode body = toJson(this.execute(RULE_ID, e.getKey()));
+            JsonNode filter = e.getValue();
+            String filterId = filter.path("id").asText();
+            assertEquals(
+                    e.getKey(),
+                    SigmaFilterComposer.applyOrKeep(document, Map.of(RULE_ID, List.of(filter))),
+                    body.path("rule"));
+            assertEquals(
+                    e.getKey(),
+                    "(selection) and (not " + SigmaFilterComposer.prefix(filterId) + "selection)",
+                    body.at("/rule/detection/condition").asText());
+            assertEquals(1, body.path("sigma_filters").size());
+            JsonNode entry = body.path("sigma_filters").get(0);
+            assertEquals(filterId, entry.path("id").asText());
+            assertEquals("Filter " + filterId.substring(0, 4), entry.path("title").asText());
+            assertEquals(filterSpace.get(e.getKey()), entry.path("space").asText());
+            assertTrue(entry.path("applied").asBoolean());
+            assertFalse(entry.has("reason"));
+            assertTrue(body.path("yaml").asText().contains(SigmaFilterComposer.prefix(filterId)));
+        }
+        // The rule document itself is never changed.
+        assertEquals("selection", document.at("/detection/condition").asText());
+    }
+
+    /** A Draft filter is a preview: the detectors (standard) do not run it. */
+    public void testDraftFilterIsNotInTheStandardView() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.putFilter(Space.DRAFT, scannerFilter("d0000000-0000-4000-8000-000000000001"));
+
+        JsonNode standard = toJson(this.execute(RULE_ID, "standard"));
+        JsonNode draft = toJson(this.execute(RULE_ID, "draft"));
+
+        assertEquals("selection", standard.at("/rule/detection/condition").asText());
+        assertEquals(0, standard.path("sigma_filters").size());
+        assertEquals(1, draft.path("sigma_filters").size());
+    }
+
+    /** A disabled filter and a filter whose logsource no longer fits are listed, not applied. */
+    public void testFiltersNotAppliedAreListedWithTheReason() throws Exception {
+        JsonNode document = rule(RULE_ID, true);
+        this.putRule(Space.STANDARD, document);
+        JsonNode applied = scannerFilter("a0000000-0000-4000-8000-000000000001");
+        JsonNode disabled =
+                filter(
+                        "b0000000-0000-4000-8000-000000000001",
+                        "{'product':'apache-http'}",
+                        false,
+                        "'selection':{'user.name':'a'},'condition':'not selection'");
+        JsonNode drifted =
+                filter(
+                        "c0000000-0000-4000-8000-000000000001",
+                        "{'product':'nginx'}",
+                        true,
+                        "'selection':{'user.name':'a'},'condition':'not selection'");
+        this.putFilter(Space.CUSTOM, drifted);
+        this.putFilter(Space.CUSTOM, disabled);
+        this.putFilter(Space.CUSTOM, applied);
+
+        JsonNode body = toJson(this.execute(RULE_ID, "standard"));
+
+        assertEquals(
+                "(selection) and (not _filt_a000000000_selection)",
+                body.at("/rule/detection/condition").asText());
+        JsonNode entries = body.path("sigma_filters");
+        assertEquals(3, entries.size());
+        // Listed in the order of their ids, as they are applied.
+        assertTrue(entries.get(0).path("applied").asBoolean());
+        assertEquals("b0000000-0000-4000-8000-000000000001", entries.get(1).path("id").asText());
+        assertFalse(entries.get(1).path("applied").asBoolean());
+        assertEquals(Constants.S_200_SIGMA_FILTER_DISABLED, entries.get(1).path("reason").asText());
+        assertEquals("c0000000-0000-4000-8000-000000000001", entries.get(2).path("id").asText());
+        assertFalse(entries.get(2).path("applied").asBoolean());
+        assertTrue(entries.get(2).path("reason").asText().contains("does not match the logsource"));
+    }
+
+    /**
+     * A Standard rule that Security Analytics cannot store with its Custom filters runs without them
+     * (the CTI sync resends it alone), so the view shows it alone, with the reason.
+     */
+    public void testStandardRuleThatDoesNotFitWithItsFiltersIsShownWithout() throws Exception {
+        JsonNode document = rule(RULE_ID, true);
+        this.putRule(Space.STANDARD, document);
+        this.putFilter(Space.CUSTOM, scannerFilter("a0000000-0000-4000-8000-000000000001"));
+        this.stubValidation(
+                new OpenSearchStatusException(
+                        "The rule compiles to a query of about 35096 characters once a detector stores it",
+                        RestStatus.BAD_REQUEST));
+
+        for (String space : List.of("standard", "custom")) {
+            JsonNode body = toJson(this.execute(RULE_ID, space));
+
+            assertEquals(space, document, body.path("rule"));
+            JsonNode entry = body.path("sigma_filters").get(0);
+            assertFalse(entry.path("applied").asBoolean());
+            assertEquals(
+                    String.format(
+                            java.util.Locale.ROOT,
+                            Constants.S_200_SIGMA_FILTERS_DO_NOT_FIT,
+                            "The rule compiles to a query of about 35096 characters once a detector stores it"),
+                    entry.path("reason").asText());
+        }
+        verify(this.securityAnalyticsService, org.mockito.Mockito.times(2))
+                .validateRule(any(), eq(Space.STANDARD), any(ActionListener.class));
+    }
+
+    /** Test and Draft compose without validating, as the log test does. */
+    public void testTestAndDraftComposeWithoutValidating() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.putFilter(Space.TEST, scannerFilter("e0000000-0000-4000-8000-000000000001"));
+        this.putFilter(Space.DRAFT, scannerFilter("d0000000-0000-4000-8000-000000000001"));
+        this.stubValidation(new OpenSearchStatusException("too long", RestStatus.BAD_REQUEST));
+
+        for (String space : List.of("test", "draft")) {
+            JsonNode body = toJson(this.execute(RULE_ID, space));
+            assertTrue(space, body.path("sigma_filters").get(0).path("applied").asBoolean());
+        }
+        verify(this.securityAnalyticsService, never())
+                .validateRule(any(), any(Space.class), any(ActionListener.class));
+    }
+
+    /**
+     * A Custom rule is not validated: a promotion that Security Analytics refuses is rolled back, so
+     * its Security Analytics copy is always the composition.
+     */
+    public void testCustomRuleIsNotValidated() throws Exception {
+        String id = "c0ffee00-0000-4000-8000-000000000001";
+        this.putRule(Space.CUSTOM, rule(id, true));
+        JsonNode filter =
+                json(
+                        "{'id':'a0000000-0000-4000-8000-000000000001','enabled':true,"
+                                + "'metadata':{'title':'f'},'logsource':{'product':'apache-http'},"
+                                + "'filter':{'rules':['"
+                                + id
+                                + "'],'selection':{'user.name':'a'},'condition':'not selection'}}");
+        this.putFilter(Space.CUSTOM, filter);
+        this.stubValidation(new OpenSearchStatusException("too long", RestStatus.BAD_REQUEST));
+
+        JsonNode body = toJson(this.execute(id, "custom"));
+
+        assertTrue(body.path("sigma_filters").get(0).path("applied").asBoolean());
+        verify(this.securityAnalyticsService, never())
+                .validateRule(any(), any(Space.class), any(ActionListener.class));
+    }
+
+    /** Any other failure of the validation, a 403 included, is passed on. */
+    @SuppressWarnings("unchecked")
+    public void testValidationFailureOtherThanBadRequestIsPassedOn() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        this.putFilter(Space.CUSTOM, scannerFilter("a0000000-0000-4000-8000-000000000001"));
+        OpenSearchStatusException forbidden =
+                new OpenSearchStatusException("no permissions", RestStatus.FORBIDDEN);
+        this.stubValidation(forbidden);
+        ActionListener<GetEffectiveRuleResponse> listener = mock(ActionListener.class);
+
+        this.action.doExecute(
+                mock(Task.class), new GetEffectiveRuleRequest(RULE_ID, "standard"), listener);
+
+        verify(listener).onFailure(forbidden);
+        verify(listener, never()).onResponse(any());
+    }
+
+    /**
+     * Rules of the shipped ruleset whose own identifiers start with {@code filter_} (33 of the 354
+     * Standard rules) or that select {@code all of selection_*}: the filter's selections are prefixed
+     * and stay outside the rule's selectors, and the rule's own identifiers are kept.
+     */
+    public void testIdentifierCollisionsWithShippedRules() throws Exception {
+        // Standard 15ae4a03 (apache-http), its detection shortened.
+        JsonNode sqli =
+                json(
+                        "{'id':'15ae4a03-9a19-554d-8c3b-272ead9e7b40','enabled':true,"
+                                + "'metadata':{'title':'SQL injection strings in URL'},"
+                                + "'logsource':{'category':'webserver','product':'apache-http'},"
+                                + "'detection':{'condition':'selection and selection_1 and not 1 of filter_main_*',"
+                                + "'filter_main_status':{'http.response.status_code':404},"
+                                + "'selection':{'http.request.method':'GET'},"
+                                + "'selection_1':{'url.original|contains':['@@version','=select ']}}}");
+        // Standard 54ba3c6f (apache-http), its detection shortened.
+        JsonNode webshell =
+                json(
+                        "{'id':'54ba3c6f-0f51-5d7b-b762-5b37a19af08c','enabled':true,"
+                                + "'metadata':{'title':'Webshell keywords in URL'},"
+                                + "'logsource':{'category':'webserver','product':'apache-http'},"
+                                + "'detection':{'condition':'all of selection_*',"
+                                + "'selection_keywords':{'url.original|contains':['=whoami','=net%20user']},"
+                                + "'selection_method':{'http.request.method':'GET'}}}");
+        this.putRule(Space.STANDARD, sqli);
+        this.putRule(Space.STANDARD, webshell);
+        String f1 = "a0000000-0000-4000-8000-000000000001";
+        String f2 = "b0000000-0000-4000-8000-000000000001";
+        this.putFilter(
+                Space.CUSTOM,
+                json(
+                        "{'id':'"
+                                + f1
+                                + "','enabled':true,'metadata':{'title':'f1'},'logsource':{'product':'apache-http'},"
+                                + "'filter':{'rules':['15ae4a03-9a19-554d-8c3b-272ead9e7b40'],"
+                                + "'filter_main_scanner':{'user_agent.original|startswith':'internal-scanner'},"
+                                + "'condition':'not filter_main_scanner'}}"));
+        this.putFilter(
+                Space.CUSTOM,
+                json(
+                        "{'id':'"
+                                + f2
+                                + "','enabled':true,'metadata':{'title':'f2'},'logsource':{'product':'apache-http'},"
+                                + "'filter':{'rules':['54ba3c6f-0f51-5d7b-b762-5b37a19af08c'],"
+                                + "'selection_ua':{'user_agent.original|startswith':'internal-scanner'},"
+                                + "'condition':'not selection_ua'}}"));
+
+        JsonNode a = toJson(this.execute("15ae4a03-9a19-554d-8c3b-272ead9e7b40", "standard"));
+        JsonNode b = toJson(this.execute("54ba3c6f-0f51-5d7b-b762-5b37a19af08c", "standard"));
+
+        assertEquals(
+                "(selection and selection_1 and not 1 of filter_main_*)"
+                        + " and (not _filt_a000000000_filter_main_scanner)",
+                a.at("/rule/detection/condition").asText());
+        assertEquals(404, a.at("/rule/detection/filter_main_status/http.response.status_code").asInt());
+        assertTrue(a.at("/rule/detection").has("_filt_a000000000_filter_main_scanner"));
+        assertFalse(a.at("/rule/detection").has("filter_main_scanner"));
+        assertEquals(
+                "(all of selection_*) and (not _filt_b000000000_selection_ua)",
+                b.at("/rule/detection/condition").asText());
+        assertTrue(b.at("/rule/detection").has("_filt_b000000000_selection_ua"));
+        assertFalse(b.at("/rule/detection").has("selection_ua"));
+        assertTrue(a.path("sigma_filters").get(0).path("applied").asBoolean());
+        assertTrue(b.path("sigma_filters").get(0).path("applied").asBoolean());
     }
 }

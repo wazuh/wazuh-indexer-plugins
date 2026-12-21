@@ -26,13 +26,17 @@ import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequestBu
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.admin.indices.resolve.ResolveIndexAction;
 import org.opensearch.action.get.GetResponse;
+import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.env.Environment;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.IndicesAdminClient;
@@ -48,12 +52,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
+import com.wazuh.contentmanager.action.GetEffectiveRuleRequest;
+import com.wazuh.contentmanager.action.GetEffectiveRuleResponse;
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.transport.TransportGetEffectiveRuleAction;
 import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
@@ -385,35 +392,33 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
      * that answers the rule with the filter applied with {@code composedFailure}, and the rule
      * without it with success. Returns the rules sent, in order.
      */
+    /** The Custom Sigma filter of {@link #oneFilteredRule}, which targets {@code rule-1}. */
+    private static final String RULE_1_FILTER =
+            "{\"id\":\"a1776000-0000-4000-8000-000000000001\",\"logsource\":{\"product\":\"apache-http\"},"
+                    + "\"filter\":{\"rules\":[\"rule-1\"],\"selection\":{\"user.name\":\"scanner\"},"
+                    + "\"condition\":\"not selection\"}}";
+
+    /** The Standard rule of {@link #oneFilteredRule}, as the rules index holds it. */
+    private static Map<String, Object> rule1() {
+        return Map.of(
+                "id",
+                "rule-1",
+                "metadata",
+                Map.of("title", "git"),
+                "logsource",
+                Map.of("product", "apache-http"),
+                "detection",
+                Map.of("selection", Map.of("url.original|contains", ".git/"), "condition", "selection"));
+    }
+
     private List<JsonNode> oneFilteredRule(Exception composedFailure) throws Exception {
         this.mockExistingConsumerDoc(Collections.emptyList());
         this.mockIndexResolution(name -> false);
         this.mockResourcesBySpace(Constants.INDEX_INTEGRATIONS, Collections.emptyMap());
         Map<String, Map<String, Object>> rules = new LinkedHashMap<>();
-        rules.put(
-                "rule-1",
-                Map.of(
-                        "document",
-                        Map.of(
-                                "id",
-                                "rule-1",
-                                "metadata",
-                                Map.of("title", "git"),
-                                "logsource",
-                                Map.of("product", "apache-http"),
-                                "detection",
-                                Map.of(
-                                        "selection",
-                                        Map.of("url.original|contains", ".git/"),
-                                        "condition",
-                                        "selection"))));
+        rules.put("rule-1", Map.of("document", rule1()));
         this.mockResourcesBySpace(Constants.INDEX_RULES, rules);
-        JsonNode fits =
-                new ObjectMapper()
-                        .readTree(
-                                "{\"id\":\"a1776000-0000-4000-8000-000000000001\",\"logsource\":{\"product\":\"apache-http\"},"
-                                        + "\"filter\":{\"rules\":[\"rule-1\"],\"selection\":{\"user.name\":\"scanner\"},"
-                                        + "\"condition\":\"not selection\"}}");
+        JsonNode fits = new ObjectMapper().readTree(RULE_1_FILTER);
         this.synchronizer.setSigmaFilterService(sigmaFilters(Map.of("rule-1", List.of(fits))));
         List<JsonNode> sent = Collections.synchronizedList(new ArrayList<>());
         doAnswer(
@@ -421,7 +426,8 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                             JsonNode rule = invocation.getArgument(0);
                             sent.add(rule);
                             ActionListener<?> l = invocation.getArgument(3);
-                            if (rule.at("/detection/condition").asText().contains("_filt_")) {
+                            if (composedFailure != null
+                                    && rule.at("/detection/condition").asText().contains("_filt_")) {
                                 l.onFailure(composedFailure);
                             } else {
                                 l.onResponse(null);
@@ -452,6 +458,100 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                 "(selection) and (not _filt_a177600000_selection)",
                 sent.get(0).at("/detection/condition").asText());
         Assert.assertEquals("selection", sent.get(1).at("/detection/condition").asText());
+    }
+
+    /**
+     * The effective rule view shows the rule the CTI sync sends to Security Analytics. Here Security
+     * Analytics cannot store the rule with its filter (a {@code 400}, answered alike to the sync's
+     * write and to the view's validation): the sync sends it without the filter, and the view shows
+     * it without the filter.
+     */
+    public void testEffectiveRuleViewShowsTheRuleTheSyncSent_withoutFiltersThatDoNotFit()
+            throws Exception {
+        Exception tooLong =
+                new OpenSearchStatusException(
+                        "The rule compiles to a query of about 35096 characters once a detector stores it",
+                        RestStatus.BAD_REQUEST);
+        List<JsonNode> sent = this.oneFilteredRule(tooLong);
+        this.validateLikeTheWrite(tooLong);
+
+        this.synchronizer.onSyncComplete(true);
+        JsonNode view = this.effectiveRuleViewOfRule1();
+
+        Assert.assertEquals(2, sent.size());
+        Assert.assertEquals(sent.get(1), view.path("rule"));
+        Assert.assertEquals("selection", view.at("/rule/detection/condition").asText());
+        Assert.assertFalse(view.at("/sigma_filters/0/applied").asBoolean());
+    }
+
+    /** As above, when the rule fits with its filter: both send and show it with the filter. */
+    public void testEffectiveRuleViewShowsTheRuleTheSyncSent_withFiltersThatFit() throws Exception {
+        List<JsonNode> sent = this.oneFilteredRule(null);
+        this.validateLikeTheWrite(null);
+
+        this.synchronizer.onSyncComplete(true);
+        JsonNode view = this.effectiveRuleViewOfRule1();
+
+        Assert.assertEquals(1, sent.size());
+        Assert.assertEquals(sent.get(0), view.path("rule"));
+        Assert.assertTrue(view.at("/sigma_filters/0/applied").asBoolean());
+    }
+
+    /** Security Analytics validates a rule as {@link #oneFilteredRule} makes it store one. */
+    private void validateLikeTheWrite(Exception composedFailure) {
+        doAnswer(
+                        invocation -> {
+                            JsonNode rule = invocation.getArgument(0);
+                            ActionListener<?> l = invocation.getArgument(2);
+                            if (composedFailure != null
+                                    && rule.at("/detection/condition").asText().contains("_filt_")) {
+                                l.onFailure(composedFailure);
+                            } else {
+                                l.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .validateRule(any(), eq(Space.STANDARD), any());
+    }
+
+    /**
+     * Runs the effective rule view of {@code rule-1} in the standard space, with this test's Security
+     * Analytics service, the rules index holding {@code rule-1} and Custom holding its filter.
+     */
+    private JsonNode effectiveRuleViewOfRule1() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode source =
+                mapper.valueToTree(Map.of("document", rule1(), "space", Map.of("name", "standard")));
+        JsonNode filter = mapper.readTree(RULE_1_FILTER);
+        SigmaFilterService filters = mock(SigmaFilterService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<Map<String, JsonNode>>>getArgument(2)
+                                    .onResponse(Map.of("rule-1", source));
+                            return null;
+                        })
+                .when(filters)
+                .findRules(any(), any(), any());
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<Map<String, List<JsonNode>>>>getArgument(2)
+                                    .onResponse(Map.of("rule-1", List.of(filter)));
+                            return null;
+                        })
+                .when(filters)
+                .filtersByRule(any(), any(), any());
+        TransportGetEffectiveRuleAction view =
+                new TransportGetEffectiveRuleAction(
+                        mock(TransportService.class),
+                        new ActionFilters(Collections.emptySet()),
+                        filters,
+                        this.securityAnalyticsService);
+        PlainActionFuture<GetEffectiveRuleResponse> future = new PlainActionFuture<>();
+        view.execute(mock(Task.class), new GetEffectiveRuleRequest("rule-1", "standard"), future);
+        return future.actionGet().getBody();
     }
 
     /** Any other failure of the rule with its filters is not retried without them. */
