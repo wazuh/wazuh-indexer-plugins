@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.exc.ValueInstantiationException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.ContextPreservingActionListener;
@@ -1032,10 +1033,11 @@ public class TransportPostPromoteAction
 
     /**
      * Sends the promoted rules and integrations to Security Analytics, one at a time. A resource that
-     * Security Analytics refuses (see {@link #isRefusal}) is recorded in {@link
-     * PromotionContext#sapRefusals} and the sync goes on with the next one, so the answer can name
-     * every refused resource; the caller rolls the promotion back when any was refused, because the
-     * user may not make that change. Other failures are only logged. The resources Security Analytics
+     * Security Analytics refuses (see {@link #isRefusal}), or a rule it cannot store (see {@link
+     * #isRuleRejection}), is recorded in {@link PromotionContext#sapRefusals} and the sync goes on
+     * with the next one, so the answer can name every refused resource; the caller rolls the
+     * promotion back when any was refused, because the user may not make that change or the detectors
+     * would keep the old rule. Other failures are only logged. The resources Security Analytics
      * deleted are recorded in {@link PromotionContext#sapDeleted}, for the rollback to restore.
      */
     private void sapSyncAsync(PromotionContext context, ActionListener<Void> listener) {
@@ -1200,7 +1202,9 @@ public class TransportPostPromoteAction
                                     entry.getKey(),
                                     context.targetSpace,
                                     e.getMessage());
-                            if (TransportPostPromoteAction.isRefusal(e)) {
+                            if (TransportPostPromoteAction.isRefusal(e)
+                                    || (!Constants.KEY_INTEGRATIONS.equals(resourceType)
+                                            && TransportPostPromoteAction.isRuleRejection(e))) {
                                 context.sapRefusals.put(
                                         TransportPostPromoteAction.sapKey(resourceType, entry.getKey()), e);
                             }
@@ -1365,7 +1369,8 @@ public class TransportPostPromoteAction
                                         id,
                                         rule.getKey(),
                                         e.getMessage());
-                                if (TransportPostPromoteAction.isRefusal(e)) {
+                                if (TransportPostPromoteAction.isRefusal(e)
+                                        || TransportPostPromoteAction.isRuleRejection(e)) {
                                     context.sapRefusals.put(
                                             TransportPostPromoteAction.sapKey(Constants.KEY_RULES, id), e);
                                 }
@@ -1404,6 +1409,17 @@ public class TransportPostPromoteAction
     private static boolean isRefusal(Exception e) {
         return TransportActionHelper.extractSecurityException(e) != null
                 || ExceptionsHelper.status(e) == RestStatus.FORBIDDEN;
+    }
+
+    /**
+     * Whether Security Analytics refused to store a rule with a {@code 400}, such as a rule that,
+     * with the Custom Sigma filters applied, compiles to a query longer than a detector can store.
+     * The detectors would keep the old rule, so the promotion is rolled back as for a refusal.
+     */
+    private static boolean isRuleRejection(Exception e) {
+        OpenSearchException rejection =
+                (OpenSearchException) ExceptionsHelper.unwrap(e, OpenSearchException.class);
+        return rejection != null && rejection.status() == RestStatus.BAD_REQUEST;
     }
 
     /** The key a refused detector rebuild is recorded under in the promotion context. */

@@ -2436,7 +2436,7 @@ If any Content Manager index mutation fails during the consolidation phase, the 
 
 Individual rollback or reconciliation step failures are logged but do not prevent remaining steps from executing. On rollback, the endpoint returns a `500` status.
 
-The same rollback runs when Ruleset Management refuses a promoted rule or integration: the user lacks one of the Ruleset Management actions the promotion runs (granted by `plugin:content_manager/promote/post`), or Ruleset Management answers `403` itself, for example because a detector the change updates reads event indices the user cannot read. Every rule and integration is still sent, and the endpoint answers `403` with a message naming each refused resource. The space hash is not updated, and the Engine is left with, or loaded again with, the restored space. Any other Ruleset Management failure is logged and the promotion completes.
+The same rollback runs when Ruleset Management refuses a promoted rule or integration: the user lacks one of the Ruleset Management actions the promotion runs (granted by `plugin:content_manager/promote/post`), or Ruleset Management answers `403` itself, for example because a detector the change updates reads event indices the user cannot read. It also runs when Ruleset Management cannot store a promoted rule and answers `400`, for example a rule that, with the Custom [Sigma filters](#sigma-filters) that target it applied, compiles to a query longer than a detector can store: the detectors would keep the old rule. Every rule and integration is still sent, and the endpoint answers with the status of the first refusal (`403` or `400`) and a message naming each refused resource. The space hash is not updated, and the Engine is left with, or loaded again with, the restored space. Any other Ruleset Management failure is logged and the promotion completes.
 
 ```json
 {
@@ -2539,7 +2539,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 #### Status codes
 
 - **200** — promotion successful.
-- **400** — invalid request body, missing `space` field, a policy `id` that is not the space policy's `document.id`, changes that do not match the spaces (see [Changes that do not match the spaces](#changes-that-do-not-match-the-spaces)), or Engine validation failure.
+- **400** — invalid request body, missing `space` field, a policy `id` that is not the space policy's `document.id`, changes that do not match the spaces (see [Changes that do not match the spaces](#changes-that-do-not-match-the-spaces)), Engine validation failure, or a rule Ruleset Management cannot store, in which case the promotion is rolled back (see [Rollback on failure](#rollback-on-failure)).
 - **403** — the user lacks a permission the promotion needs. When the refusal comes from Ruleset Management, the promotion is rolled back (see [Rollback on failure](#rollback-on-failure)).
 - **409** — an `add` of a resource that already exists in the target space (use an `update` operation instead), when no change is missing from its space.
 - **500** — Engine communication error or internal error.

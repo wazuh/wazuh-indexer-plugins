@@ -1548,7 +1548,10 @@ paths:
             `update` or `remove` of an id missing from the target space), a promotion into
             `custom` that would leave a detector without enabled rules, a promotion that changes
             the title of an integration whose current title rules or detectors of the target
-            space still use, or Engine validation failure. Nothing is promoted.
+            space still use, or Engine validation failure. Nothing is promoted. Also a rule that
+            Security Analytics cannot store, such as one that, with the Custom Sigma filters that
+            target it applied, compiles to a query longer than a detector can store: the promotion
+            is rolled back and the message names each refused rule.
           content:
             application/json:
               schema:
@@ -1558,6 +1561,11 @@ paths:
                   summary: Changes that do not match the spaces
                   value:
                     message: "The promotion does not match the content of the spaces: [kvdbs] add [00000000-0000-4000-8000-000000000000] is not in the 'draft' space; [rules] update [9f3b5c1e-2d4a-4b8e-9c6f-7a1d2e3f4b5c] is not in the 'test' space, use add. Refresh the promotion preview (GET /promote) and try again."
+                    status: 400
+                rule_too_long:
+                  summary: A rule with its Sigma filters is too long for a detector
+                  value:
+                    message: "The promotion was rolled back: Security Analytics refused rule 26a8d32e-0838-5589-948c-501b5a301cf5. Reason: The rule compiles to a query of about 35096 characters once a detector stores it, more than the 32000 of search.query.max_query_string_length, so it would never match. Query: ..."
                     status: 400
         "403":
           $ref: "#/components/responses/Forbidden"

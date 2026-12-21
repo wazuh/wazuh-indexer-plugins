@@ -1200,6 +1200,13 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                     "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/write]",
                     RestStatus.FORBIDDEN);
 
+    /** Security Analytics refusing to store a rule whose query no detector can store. */
+    private static final OpenSearchStatusException RULE_TOO_LONG =
+            new OpenSearchStatusException(
+                    "The rule compiles to a query of about 35096 characters once a detector stores it, more"
+                            + " than the 32000 of search.query.max_query_string_length, so it would never match.",
+                    RestStatus.BAD_REQUEST);
+
     /** A refusal of the Wazuh rule delete action, as the Security plugin raises it. */
     private static final OpenSearchSecurityException RULE_DELETE_REFUSAL =
             new OpenSearchSecurityException(
@@ -1294,6 +1301,30 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "upsert rule rc " + Space.CUSTOM + " as null",
                         "refresh detectors of [rc] as null"),
                 run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A rule that, with the Custom Sigma filters applied, Security Analytics cannot store rolls the
+     * promotion back and answers 400, naming the rule: otherwise the detectors would leave the rule
+     * out while the promotion answered 200.
+     */
+    public void testSigmaFilterRuleTooLongForADetectorRollsBackWithBadRequest() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, RULE_TOO_LONG, null);
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule rc", RULE_TOO_LONG.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                "the filter written to the custom space must be removed again, and no hash updated",
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
         Assert.assertEquals(CALLER, run.callerAfter);
     }
 
@@ -1757,6 +1788,25 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         Assert.assertEquals("never sent", run.reloadSentWith.get());
         Assert.assertEquals("the Engine was never loaded", List.of(), run.engineCalls);
         Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A promoted rule Security Analytics cannot store, answered with a {@code 400}, rolls the
+     * promotion back too: the detectors would keep the old rule.
+     */
+    public void testRuleSecurityAnalyticsCannotStoreRollsBackWithBadRequest() {
+        PromotionRun run = this.promote(DRAFT_TO_TEST_ADD_R1, RULE_TOO_LONG, null);
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule r1", RULE_TOO_LONG.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                List.of(
+                        "write wazuh-threatintel-rules [r1] test", "delete wazuh-threatintel-rules [r1] test"),
+                run.contentCalls);
+        Assert.assertEquals("never sent", run.reloadSentWith.get());
     }
 
     /**
