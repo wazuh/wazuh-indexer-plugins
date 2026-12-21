@@ -29,11 +29,14 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
+import org.junit.Assert;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -59,7 +62,9 @@ import static org.mockito.Mockito.when;
 public class UserOverridesServiceTests extends OpenSearchTestCase {
 
     private Client client;
+    private ThreadContext threadContext;
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final String CALLER = "caller";
 
     private SpaceService spaceService;
     private UserOverridesService service;
@@ -69,6 +74,10 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         PluginSettings.resetForTesting();
         PluginSettings.getInstance(Settings.EMPTY);
         this.client = mock(Client.class);
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(this.threadContext);
+        when(this.client.threadPool()).thenReturn(threadPool);
         this.spaceService = mock(SpaceService.class);
         this.service = new UserOverridesService(this.client, this.spaceService);
     }
@@ -256,6 +265,82 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
 
         expectThrows(VersionConflictEngineException.class, future::actionGet);
         assertEquals(PluginSettings.getInstance().getUserOverridesMaxUpdateAttempts(), attempts.get());
+    }
+
+    /**
+     * Answers the registry reads with a stored registry, and its writes with {@code conflicts}
+     * version conflicts before a success, recording each call with the caller it ran as.
+     */
+    private List<String> recordRegistryCalls(int conflicts) {
+        List<String> seen = new ArrayList<>();
+        GetResponse present = mock(GetResponse.class);
+        when(present.isExists()).thenReturn(true);
+        when(present.getSourceAsString()).thenReturn("{\"user_overrides\":{}}");
+        when(present.getSeqNo()).thenReturn(7L);
+        when(present.getPrimaryTerm()).thenReturn(3L);
+        doAnswer(
+                        invocation -> {
+                            seen.add("get:" + this.threadContext.getTransient(CALLER));
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onResponse(present);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(GetRequest.class), any());
+        AtomicInteger writes = new AtomicInteger();
+        doAnswer(
+                        invocation -> {
+                            seen.add("index:" + this.threadContext.getTransient(CALLER));
+                            ActionListener<IndexResponse> listener = invocation.getArgument(1);
+                            if (writes.incrementAndGet() <= conflicts) {
+                                listener.onFailure(
+                                        new VersionConflictEngineException(
+                                                new ShardId(Constants.INDEX_POLICIES, "_na_", 0), "conflict", "reason"));
+                            } else {
+                                listener.onResponse(mock(IndexResponse.class));
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any());
+        return seen;
+    }
+
+    /**
+     * The registry is read as the caller and written as the plugin, and the answer reaches the caller
+     * in the caller's context.
+     */
+    public void testUpdateReadsAsTheCallerAndWritesAsThePlugin() {
+        List<String> seen = this.recordRegistryCalls(0);
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.service.update(
+                    "standard",
+                    UserOverridesServiceTests::pinEnabled,
+                    ActionListener.wrap(
+                            v -> seen.add("listener:" + this.threadContext.getTransient(CALLER)),
+                            e -> Assert.fail(e.getMessage())));
+        }
+
+        Assert.assertEquals(List.of("get:alice", "index:null", "listener:alice"), seen);
+    }
+
+    /** After a version conflict the registry is read again as the caller, not as the plugin. */
+    public void testUpdateRereadsAsTheCallerAfterAConflict() {
+        List<String> seen = this.recordRegistryCalls(1);
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.service.update(
+                    "standard",
+                    UserOverridesServiceTests::pinEnabled,
+                    ActionListener.wrap(
+                            v -> seen.add("listener:" + this.threadContext.getTransient(CALLER)),
+                            e -> Assert.fail(e.getMessage())));
+        }
+
+        Assert.assertEquals(
+                List.of("get:alice", "index:null", "get:alice", "index:null", "listener:alice"), seen);
     }
 
     /**
