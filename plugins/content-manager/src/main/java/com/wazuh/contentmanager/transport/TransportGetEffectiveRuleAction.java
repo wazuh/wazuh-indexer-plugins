@@ -49,6 +49,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsServiceImpl;
 import com.wazuh.contentmanager.cti.catalog.service.SigmaFilterService;
+import com.wazuh.contentmanager.cti.catalog.utils.CompiledQueries;
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer;
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.Composition;
 import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer.Skipped;
@@ -74,7 +75,8 @@ import com.wazuh.securityanalytics.action.WValidateRuleResponse;
  * <p>With {@code include_query}, the effective rule is compiled as its path compiles it: a Standard
  * rule and every rule seen from test or draft (the log test) as a Standard rule, a Custom rule seen
  * from custom as a custom one. For the standard and custom spaces the query Security Analytics
- * stores for the rule, which is what the detectors run, is added too, and whether both are equal.
+ * stores for the rule, which is what the detectors run, is added too, and whether both are
+ * equivalent ({@link CompiledQueries#equivalent}).
  */
 public class TransportGetEffectiveRuleAction
         extends HandledTransportAction<GetEffectiveRuleRequest, GetEffectiveRuleResponse> {
@@ -263,7 +265,7 @@ public class TransportGetEffectiveRuleAction
 
     /**
      * Adds, for the standard and custom spaces, the query Security Analytics stores for the rule and
-     * whether it equals the compiled one. Draft and test rules never reach a detector.
+     * whether it is equivalent to the compiled one. Draft and test rules never reach a detector.
      */
     private void addDeployed(
             ObjectNode body,
@@ -284,7 +286,13 @@ public class TransportGetEffectiveRuleAction
                             List<String> deployed =
                                     stored == null ? null : ((WGetRuleResponse) stored).getQueries();
                             query.put(Constants.KEY_DEPLOYED, joined(deployed));
-                            query.put(Constants.KEY_IN_SYNC, compiled != null && compiled.equals(deployed));
+                            // The CTI sync compiles a Standard rule with its detection keys in another order:
+                            // the same operands of an AND or an OR in another order are in sync.
+                            query.put(
+                                    Constants.KEY_IN_SYNC,
+                                    compiled != null
+                                            && deployed != null
+                                            && CompiledQueries.equivalent(joined(compiled), joined(deployed)));
                             listener.onResponse(new GetEffectiveRuleResponse(body));
                         },
                         e -> {

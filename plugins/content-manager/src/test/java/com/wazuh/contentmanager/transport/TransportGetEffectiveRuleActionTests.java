@@ -697,6 +697,38 @@ public class TransportGetEffectiveRuleActionTests extends OpenSearchTestCase {
         assertFalse(query.path("in_sync").asBoolean());
     }
 
+    /**
+     * The CTI sync compiles a Standard rule with its detection keys in another order than the view:
+     * the same operands in another order are in sync, and both queries are shown as they are.
+     */
+    @SuppressWarnings("unchecked")
+    public void testStoredQueryInAnotherOrderIsInSync() throws Exception {
+        this.putRule(Space.STANDARD, rule(RULE_ID, true));
+        String compiled =
+                "(cloud.service.name: \"macie\") AND (event.kind: \"alert\") AND (event.severity: 3)";
+        String stored =
+                "(event.severity: 3) AND (cloud.service.name: \"macie\") AND (event.kind: \"alert\")";
+        doAnswer(
+                        invocation -> {
+                            ((ActionListener<WValidateRuleResponse>) invocation.getArgument(2))
+                                    .onResponse(new WValidateRuleResponse(List.of(compiled)));
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .validateRule(any(), any(Space.class), any(ActionListener.class));
+        this.deployed.put("standard/" + RULE_ID, stored);
+
+        JsonNode query = toJson(this.execute(RULE_ID, "standard", true)).path("query");
+        assertEquals(compiled, query.path("compiled").asText());
+        assertEquals(stored, query.path("deployed").asText());
+        assertTrue(query.path("in_sync").asBoolean());
+
+        // Another value is still a difference.
+        this.deployed.put("standard/" + RULE_ID, stored.replace("3", "4"));
+        query = toJson(this.execute(RULE_ID, "standard", true)).path("query");
+        assertFalse(query.path("in_sync").asBoolean());
+    }
+
     /** A rule Security Analytics does not hold has no stored query and is not in sync. */
     public void testRuleNotStoredInSecurityAnalytics() throws Exception {
         this.putRule(Space.STANDARD, rule(RULE_ID, true));
