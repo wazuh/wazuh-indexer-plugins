@@ -239,6 +239,26 @@ class TestPolicy:
         resp = client.put(f"{C.POLICY}/{C.SPACE_DRAFT}", json=body)
         assert resp.status_code == 400, resp.text
 
+    def test_root_decoder_not_in_draft_rejected(self, client, integration, decoder):
+        standard = client.search_by_space(C.INDEX_DECODERS, C.SPACE_STANDARD, size=1)
+        assert standard, "the standard space holds no decoder"
+
+        body = P.policy_body(root_decoder=decoder, integrations=[integration["id"]])
+        resp = client.put(f"{C.POLICY}/{C.SPACE_DRAFT}", json=body)
+        assert resp.status_code == 200, resp.text
+
+        for root_decoder in (
+            "00000000-0000-4000-8000-000000000000",
+            standard[0]["_source"]["document"]["id"],
+        ):
+            body = P.policy_body(root_decoder=root_decoder, integrations=[integration["id"]])
+            resp = client.put(f"{C.POLICY}/{C.SPACE_DRAFT}", json=body)
+            assert resp.status_code == 400, resp.text
+            assert resp.json()["message"] == (
+                f"Root decoder [{root_decoder}] must be a decoder of the draft space."
+            )
+            assert client.get_draft_policy()["document"]["root_decoder"] == decoder
+
 
 # ── Promotion ──────────────────────────────────────────────────────────────
 
