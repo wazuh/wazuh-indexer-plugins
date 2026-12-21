@@ -106,8 +106,7 @@ The lock index is plugin-internal bookkeeping and is never addressed by API cons
   context stashed, so it is evaluated as the plugin rather than as the REST user. **No role needs
   index-level privileges on `.wazuh-content-manager-resource-locks`** — see
   [Access control — Plugin-internal indices](../../security/access-control.md#plugin-internal-indices).
-- The stash covers the lock index only. The resource creation that follows runs with the caller's
-  context restored, so the user's own index-level privileges on the content indices still apply.
+- The stash covers the lock index only. The resource creation that follows runs with the caller's context restored: its reads on the content indices and its Ruleset Management calls are authorized as the user, and its writes to the content indices are sent with the plugin's permissions — see [Permissions](../../security/permissions.md#what-a-role-built-from-these-groups-also-needs).
 
 ### Engine client
 
