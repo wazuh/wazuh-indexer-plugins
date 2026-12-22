@@ -132,8 +132,11 @@ to be installed on the host. The container's `entrypoint.sh`:
 
 1. Clones the seven plugin repositories at the branch, tag or commit given for each, into named
    volumes that persist between runs.
-2. Downloads the CTI snapshots with `build-scripts/download_snapshots.sh` from `CTI_API_URL`,
-   which defaults to the production CTI API.
+2. Reads the default CTI API of the Content Manager (`plugins.content_manager.cti.api`) from
+   the `wazuh-indexer-plugins` checkout and stops before compiling if `CTI_API_URL`, when set,
+   names another API. The CTI snapshots are downloaded from that API with
+   `build-scripts/download_snapshots.sh` before the package is assembled; when `CTI_API_URL` is
+   not set, the Content Manager's default is used.
 3. Builds the plugins with `./gradlew publishToMavenLocal -x check`, versioned
    `<version>.<revision>`, in dependency order: Common Utils, Alerting, Security Analytics (its
    `commons` module first), Notifications, Reporting, the Setup and Content Manager plugins from
@@ -229,14 +232,16 @@ form and click **Run workflow**. The inputs that change the result:
   and the Wazuh Engine from. Each repository uses the same-named branch when it has one, and
   otherwise the branch for the product version, so a feature branch pushed with the same name to
   several repositories is built together.
+- **`use_production_cti`** (default `false`) — download the CTI snapshots from the production
+  CTI API, the `CTI_API_URL_PRO` repository variable, instead of the pre-release one,
+  `CTI_API_URL_PRE`. It must be the default CTI API of the Content Manager at `plugins_ref`, or
+  the build fails before compiling.
 - **`upload`** and **`checksum`** — upload the packages, and their checksums, to the S3 bucket.
 
 The Workflow first checks that every repository declares the same product and OpenSearch
 versions (`build-scripts/check_compatibility_versions.sh`) and builds the Wazuh Engine through the
 `wazuh/wazuh` repository's `5_builderpackage_engine-standalone.yml`. It then runs the same
 `builder.sh` described above, on the dedicated runner, followed by the package tests.
-`5_builderpackage_indexer_onpush.yml` calls it for every pull request that is ready for review
-and changes more than Markdown files.
 
 ## Testing
 
