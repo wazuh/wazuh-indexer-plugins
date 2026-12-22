@@ -94,8 +94,8 @@ The prefix is drawn from the following set of use cases:
 For workflows triggered on PR or push events, append `_onpush` to the name to distinguish them from their `workflow_dispatch` counterparts:
 
 ```
-5_builderpackage_indexer.yml          ← workflow_dispatch (manual)
-5_builderpackage_indexer_onpush.yml   ← PR / push trigger (automatic)
+5_builderpackage_<subject>.yml          ← workflow_dispatch (manual)
+5_builderpackage_<subject>_onpush.yml   ← PR / push trigger (automatic)
 ```
 
 When composing jobs from Actions, a single job step **cannot** mix Actions with different prefixes, and steps **must** use matrices whenever possible.
