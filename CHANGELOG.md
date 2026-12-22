@@ -1,4 +1,4 @@
-## [v5.0.1]
+## [v5.0.4]
 
 ### Added
 
@@ -26,3 +26,4 @@
 | [#1923](https://github.com/wazuh/wazuh-indexer-plugins/issues/1923) | Fix the draft policy update accepting a root decoder that is not a decoder of the draft space |
 
 ## Prior versions
+- [v5.0.0](https://github.com/wazuh/wazuh-indexer-plugins/blob/v5.0.0/CHANGELOG.md)
