@@ -27,7 +27,7 @@ An **index** is a collection of related documents. For time-series data such as 
 
 Documents are distributed across **shards** spread across cluster nodes. This distribution provides redundancy against hardware failures and allows query throughput to scale as nodes are added.
 
-![Indexer shards](https://documentation.wazuh.com/current/_images/wazuh-indexer1.png)
+![Indexer shards](https://documentation.wazuh.com/current/_images/indexer-cluster1.png)
 
 Detection content (rules, decoders, integrations, KVDBs, filters, policies, IoCs and the vulnerabilities feed) is organized into **spaces**:
 
