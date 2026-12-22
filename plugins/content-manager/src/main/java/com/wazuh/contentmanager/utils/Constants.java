@@ -101,13 +101,10 @@ public class Constants {
             "Logtest is only supported for the 'test', 'custom' and 'standard' spaces. Received space: '%s'.";
     public static final String E_400_INTEGRATION_NOT_FOUND =
             "Integration [%s] not found in the '%s' space.";
-    public static final String E_400_PROMOTION_EMPTIES_DETECTOR =
-            "Rule [%s] cannot be promoted because it would leave detector [%s] without enabled rules. "
-                    + "Disable or delete the detector, or keep one of its rules enabled.";
 
-    public static final String E_400_PROMOTION_EMPTIES_DETECTORS =
-            "This promotion would leave %d detectors without enabled rules: %s. "
-                    + "Disable or delete them, or keep one of their rules enabled.";
+    public static final String E_500_PROMOTION_CHECK_FAILED =
+            "The promotion was not applied: could not read the detectors and rules it depends on "
+                    + "(cause: %s).";
 
     public static final String E_400_PROMOTION_RENAMES_LOG_TYPE_IN_USE =
             "Integration [%s] cannot be promoted with the title [%s] because %s in the '%s' space still "
@@ -162,11 +159,8 @@ public class Constants {
     public static final String E_500_VERSION_NOT_FOUND = "Unable to determine current Wazuh version.";
     public static final String E_500_CTI_UNREACHABLE =
             "Unable to reach the CTI API to check for updates.";
-    public static final String E_500_DETECTOR_GUARD_FAILED =
-            "The promotion was not applied: could not verify that it leaves every running detector "
-                    + "with enabled rules (cause: %s).";
     public static final String E_DETECTOR_LOOKUP_TRUNCATED =
-            "Found %d detectors, more than the %d that can be checked in one search.";
+            "Found %d detectors, more than the %d that can be read in one search.";
     public static final String E_RULE_LOOKUP_TRUNCATED =
             "Found %d rules, more than the %d that can be checked in one search.";
     public static final String E_502_CTI_PLAN_UNAVAILABLE =
@@ -205,11 +199,11 @@ public class Constants {
     public static final String W_LOG_EXTERNAL_NOT_FOUND =
             "Resource {} [{}] not found in external service, continuing deletion.";
     public static final String W_LOG_DETECTOR_LOOKUP_FAILED =
-            "Could not read detectors while validating promotion: {}";
+            "Could not read the detectors a promotion depends on: {}";
     public static final String W_LOG_RULE_LOOKUP_FAILED =
             "Could not read Security Analytics rules while validating promotion: {}";
-    public static final String E_LOG_DETECTOR_GUARD_FAILED =
-            "Detector guard failed while validating promotion ({}): {}";
+    public static final String E_LOG_PROMOTION_CHECK_FAILED =
+            "Could not check the promotion against Security Analytics ({}): {}";
     public static final String D_LOG_SAP_SEND = "Sending {} [{}] with ID [{}] to Security Analytics.";
     public static final String D_LOG_SAP_DELETE_ASYNC =
             "Sending delete request for {} to Security Analytics (document.id={}{}).";
