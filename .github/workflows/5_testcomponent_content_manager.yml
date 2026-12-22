@@ -164,13 +164,15 @@ jobs:
       - name: Download CTI snapshots
         run: |
           set -euo pipefail
-          # The production CTI API serves GA versions only, so the tag carries no stage
-          # (the plugin in the container reports the same plain version to it).
-          version=$(jq -r '.version' VERSION.json)
+          # The pre-release CTI API serves content per staged version, so the tag is
+          # <version>-<stage>, the same the plugin in the container reports to it. It is
+          # passed explicitly: the script only finds VERSION.json on its own when it runs
+          # from build-scripts/ of a wazuh-indexer checkout, not from /tmp.
+          version=$(jq -r '"\(.version)-\(.stage)"' VERSION.json)
           wget -q -O /tmp/download_snapshots.sh \
             https://raw.githubusercontent.com/wazuh/wazuh-indexer/refs/heads/5.0.1/build-scripts/download_snapshots.sh
           bash /tmp/download_snapshots.sh \
-            --env "https://api.cloud.wazuh.com/api/v1" \
+            --env "https://api.pre.cloud.wazuh.com/api/v1" \
             --version "$version" \
             --output-dir ./snapshots
 
