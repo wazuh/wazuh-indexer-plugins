@@ -2233,7 +2233,7 @@ New resources (add operations) use `POST` to create these documents; existing re
 
 This ensures that the same CTI resource can exist in multiple spaces with independent Ruleset Management documents.
 
-A promotion to `custom` may disable or delete the last enabled rule of a running detector. The detector keeps running and produces no findings until one of its rules is enabled again. Meanwhile it can be stopped or deleted, see [Ruleset Management — Combining Standard and Custom rules](../ruleset-management/index.md#combining-standard-and-custom-rules).
+A promotion to `custom` may disable or delete the last enabled rule of a running detector. The detector keeps running and produces no findings until one of its rules is enabled again. Meanwhile it can be updated, stopped, started or deleted, see [Ruleset Management — Combining Standard and Custom rules](../ruleset-management/index.md#combining-standard-and-custom-rules).
 
 #### Rollback on failure
 
