@@ -34,6 +34,7 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.HashMap;
@@ -790,5 +791,146 @@ public class TransportUpdatePolicyActionTests extends OpenSearchTestCase {
             Assert.assertEquals(resource, RestStatus.BAD_REQUEST, response.getStatus());
             Assert.assertEquals(resource, "Invalid request body.", response.getMessage());
         }
+    }
+
+    // --- Root decoder ---------------------------------------------------------------------------
+
+    /** Invented decoder id used as the root decoder of the requests below. */
+    private static final String ROOT_DECODER_ID = "00000000-0000-4000-8000-000000000001";
+
+    /** Stubs {@code getPolicy()} with a draft policy whose stored root decoder is the given value. */
+    @SuppressWarnings("unchecked")
+    private void stubDraftPolicyWithRootDecoder(String storedRootDecoder) {
+        Map<String, Object> policy = this.currentDraftPolicy();
+        ((Map<String, Object>) policy.get(Constants.KEY_DOCUMENT))
+                .put(Constants.KEY_ROOT_DECODER, storedRootDecoder);
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Map<String, Object>> l = invocation.getArgument(1);
+                            l.onResponse(policy);
+                            return null;
+                        })
+                .when(this.spaceService)
+                .getPolicy(any(), any(ActionListener.class));
+    }
+
+    /** Answers the decoder lookup with the given {@code _id}, {@code null} meaning not found. */
+    @SuppressWarnings("unchecked")
+    private void stubDecoderLookup(String decoderDocumentId) {
+        doAnswer(
+                        invocation -> {
+                            ActionListener<String> l = invocation.getArgument(3);
+                            l.onResponse(decoderDocumentId);
+                            return null;
+                        })
+                .when(this.spaceService)
+                .findDocumentIdAsync(eq(Constants.INDEX_DECODERS), any(), any(), any(ActionListener.class));
+    }
+
+    /** A draft update body that sets the given root decoder. */
+    private String draftUpdateBodyWithRootDecoder(String rootDecoder) {
+        return this.draftUpdateBody(null)
+                .replace("\"root_decoder\": \"\"", "\"root_decoder\": \"" + rootDecoder + "\"");
+    }
+
+    /**
+     * A root decoder that is not a decoder of the draft space is refused with 400 before the policy
+     * is written.
+     */
+    @SuppressWarnings("unchecked")
+    public void testRootDecoderNotInDraftSpaceIsRefused() {
+        this.stubDraftPolicyWithRootDecoder(null);
+        this.stubDecoderLookup(null);
+
+        MessageStatusResponse response =
+                this.respondTo("draft", this.draftUpdateBodyWithRootDecoder(ROOT_DECODER_ID));
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        Assert.assertEquals(
+                "Root decoder [" + ROOT_DECODER_ID + "] must be a decoder of the draft space.",
+                response.getMessage());
+        verify(this.spaceService)
+                .findDocumentIdAsync(
+                        eq(Constants.INDEX_DECODERS),
+                        eq("draft"),
+                        eq(ROOT_DECODER_ID),
+                        any(ActionListener.class));
+        verify(this.client, never()).index(any(IndexRequest.class), any(ActionListener.class));
+        verify(this.spaceService, never()).calculateAndUpdate(any(), any(ActionListener.class));
+    }
+
+    /** A decoder of the draft space is looked up there and stored as the root decoder. */
+    @SuppressWarnings("unchecked")
+    public void testRootDecoderOfTheDraftSpaceIsStored() throws Exception {
+        this.stubDraftPolicyWithRootDecoder(null);
+        this.stubDecoderLookup("decoder-doc-id");
+
+        MessageStatusResponse response =
+                this.respondTo("draft", this.draftUpdateBodyWithRootDecoder(ROOT_DECODER_ID));
+
+        Assert.assertEquals(RestStatus.OK, response.getStatus());
+        verify(this.spaceService)
+                .findDocumentIdAsync(
+                        eq(Constants.INDEX_DECODERS),
+                        eq("draft"),
+                        eq(ROOT_DECODER_ID),
+                        any(ActionListener.class));
+        Assert.assertEquals(
+                ROOT_DECODER_ID, this.capturedIndexedDocument().path(Constants.KEY_ROOT_DECODER).asText());
+    }
+
+    /** A failed decoder lookup answers 500 and writes nothing. */
+    @SuppressWarnings("unchecked")
+    public void testFailedRootDecoderLookupWritesNothing() {
+        this.stubDraftPolicyWithRootDecoder(null);
+        doAnswer(
+                        invocation -> {
+                            ActionListener<String> l = invocation.getArgument(3);
+                            l.onFailure(new IOException("decoder lookup failed"));
+                            return null;
+                        })
+                .when(this.spaceService)
+                .findDocumentIdAsync(eq(Constants.INDEX_DECODERS), any(), any(), any(ActionListener.class));
+
+        MessageStatusResponse response =
+                this.respondTo("draft", this.draftUpdateBodyWithRootDecoder(ROOT_DECODER_ID));
+
+        Assert.assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
+        Assert.assertEquals("Internal Server Error.", response.getMessage());
+        verify(this.client, never()).index(any(IndexRequest.class), any(ActionListener.class));
+    }
+
+    /**
+     * The root decoder the policy already holds is not looked up again, so a policy saved with an
+     * invalid one can still be edited; an empty value still clears it without a lookup.
+     */
+    @SuppressWarnings("unchecked")
+    public void testUnchangedOrEmptyRootDecoderIsNotLookedUp() {
+        this.stubDraftPolicyWithRootDecoder(ROOT_DECODER_ID);
+        this.stubDecoderLookup(null);
+
+        for (String rootDecoder : List.of(ROOT_DECODER_ID, "")) {
+            MessageStatusResponse response =
+                    this.respondTo("draft", this.draftUpdateBodyWithRootDecoder(rootDecoder));
+            Assert.assertEquals(rootDecoder, RestStatus.OK, response.getStatus());
+        }
+        verify(this.spaceService, never())
+                .findDocumentIdAsync(eq(Constants.INDEX_DECODERS), any(), any(), any(ActionListener.class));
+    }
+
+    /** The standard space keeps its stored root decoder, so the request's value is not looked up. */
+    @SuppressWarnings("unchecked")
+    public void testStandardUpdateDoesNotLookUpTheRootDecoder() {
+        this.stubStandardPolicy(CTI_ENRICHMENTS);
+        this.stubDecoderLookup(null);
+
+        String body =
+                TransportUpdatePolicyActionTests.standardUpdateBody(CTI_ENRICHMENTS)
+                        .replace("\"root_decoder\": \"\"", "\"root_decoder\": \"" + ROOT_DECODER_ID + "\"");
+        MessageStatusResponse response = this.respondTo("standard", body);
+
+        Assert.assertEquals(RestStatus.OK, response.getStatus());
+        verify(this.spaceService, never())
+                .findDocumentIdAsync(eq(Constants.INDEX_DECODERS), any(), any(), any(ActionListener.class));
     }
 }

@@ -333,14 +333,29 @@ public class TransportUpdatePolicyAction
                                     knownEnrichmentTypes)
                             : null;
 
-            // Find the real document _id (async)
-            this.spaceService.findDocumentIdAsync(
-                    Constants.INDEX_POLICIES,
+            this.checkRootDecoder(
                     spaceName,
-                    docId,
+                    incomingPolicy.getRootDecoder(),
+                    currentPolicyDoc.get(Constants.KEY_ROOT_DECODER),
                     ActionListener.wrap(
-                            realId -> afterFindDocumentId(realId, document, spaceName, pendingOverride, listener),
-                            e -> respondWithError(listener, e)));
+                            rootDecoderError -> {
+                                if (rootDecoderError != null) {
+                                    listener.onResponse(
+                                            new MessageStatusResponse(rootDecoderError, RestStatus.BAD_REQUEST));
+                                    return;
+                                }
+                                // Find the real document _id (async)
+                                this.spaceService.findDocumentIdAsync(
+                                        Constants.INDEX_POLICIES,
+                                        spaceName,
+                                        docId,
+                                        ActionListener.wrap(
+                                                realId ->
+                                                        this.afterFindDocumentId(
+                                                                realId, document, spaceName, pendingOverride, listener),
+                                                e -> this.respondWithError(listener, e)));
+                            },
+                            e -> this.respondWithError(listener, e)));
 
         } catch (IllegalArgumentException e) {
             log.warn(Constants.W_LOG_VALIDATION_FAILED, e.getMessage());
@@ -350,6 +365,46 @@ public class TransportUpdatePolicyAction
         } catch (Exception e) {
             respondWithError(listener, e);
         }
+    }
+
+    /**
+     * Checks the root decoder a draft update sets. The Engine looks the root decoder up among the
+     * decoders of the space it builds, so an id that is not a decoder of the draft space could never
+     * be promoted: it is refused here instead.
+     *
+     * <p>Only a value the request changes is checked. A root decoder the policy already holds is
+     * stored again as it is, so a policy saved with an invalid one can still be edited, and an empty
+     * value clears it without a lookup.
+     *
+     * @param spaceName the space being updated; only {@code draft} takes the request's root decoder.
+     * @param rootDecoder the root decoder the request sets, or {@code null} to clear it.
+     * @param storedRootDecoder the root decoder the policy holds before this update.
+     * @param listener receives the error message, or {@code null} when the root decoder can be
+     *     stored.
+     */
+    private void checkRootDecoder(
+            String spaceName,
+            String rootDecoder,
+            Object storedRootDecoder,
+            ActionListener<String> listener) {
+        if (!Space.DRAFT.equals(spaceName)
+                || rootDecoder == null
+                || rootDecoder.equals(storedRootDecoder)) {
+            listener.onResponse(null);
+            return;
+        }
+        this.spaceService.findDocumentIdAsync(
+                Constants.INDEX_DECODERS,
+                spaceName,
+                rootDecoder,
+                ActionListener.wrap(
+                        decoderId ->
+                                listener.onResponse(
+                                        decoderId != null
+                                                ? null
+                                                : String.format(
+                                                        Locale.ROOT, Constants.E_400_ROOT_DECODER_NOT_IN_DRAFT, rootDecoder)),
+                        listener::onFailure));
     }
 
     private void afterFindDocumentId(

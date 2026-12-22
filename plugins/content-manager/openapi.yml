@@ -1531,6 +1531,9 @@ paths:
         arrays allow reordering but do not allow adding or removing entries.
         Fields `metadata.author`, `metadata.description`, `metadata.documentation`,
         and `metadata.references` are required in addition to the boolean fields.
+        A `root_decoder` that the request changes must be the id of a decoder of the
+        draft space, or the request is refused with `400`. An empty, `null` or omitted
+        `root_decoder` clears it.
 
         **Standard space**: Only `enrichments`, `filters`, `enabled`,
         `index_unclassified_events`, and `index_discarded_events` can be modified.
@@ -3003,8 +3006,10 @@ components:
 
         root_decoder:
           type: string
-          description: Identifier of the root decoder for event processing
-          example: "decoder/core/0"
+          description: >
+            Id of the root decoder for event processing. In the draft space, it must
+            be the id of a decoder of that space.
+          example: "82e215c4-988a-4f64-8d15-b98b2fc03a4f"
 
         integrations:
           type: array
