@@ -297,7 +297,7 @@ process.command_line|base64offset|contains: "/bin/bash"
 
 #### `wide`
 
-Transforms the value to a UTF-16 (wide-character) byte sequence before comparison. Must be chained with an encoding modifier such as `base64` or `base64offset` — it cannot be the final modifier in the chain because the intermediate representation contains null bytes.
+Transforms the value to a UTF-16 (wide-character) byte sequence before comparison. It must be followed in the chain by an encoding modifier, `base64` or `base64offset`, because the intermediate representation contains null bytes. A rule where neither comes after `wide` is rejected when it is created or updated. It is meant for ASCII text: a value with a character it cannot encode, such as `é`, is rejected when the rule is created or updated.
 
 ```yaml
 process.command_line|wide|base64offset|contains: "ping"
@@ -305,7 +305,7 @@ process.command_line|wide|base64offset|contains: "ping"
 
 #### `windash`
 
-Expands command-line flag prefixes to match all Windows dash variants: `-`, `/`, `–` (en dash), `—` (em dash), and `―` (horizontal bar). Useful for detecting invocations where attackers swap dash characters to evade signatures.
+Expands command-line flag prefixes to match both forms of a Windows flag: `-` and `/`. Useful for detecting invocations where attackers swap the dash for a slash to evade signatures. Other dash characters, such as `–` (en dash), are not expanded.
 
 ```yaml
 process.command_line|windash|contains: " -enc "
@@ -357,7 +357,7 @@ source.ip|exists: true
 
 #### `all`
 
-By default, list values are combined with `OR`. The `all` modifier changes the logic to `AND`, requiring every value in the list to match. Cannot be applied to single-item lists.
+By default, list values are combined with `OR`. The `all` modifier changes the logic to `AND`, requiring every value in the list to match. With a single value it has no effect.
 
 ```yaml
 event.category|contains|all:

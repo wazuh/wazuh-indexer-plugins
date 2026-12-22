@@ -909,7 +909,7 @@ Updates the routing policy in the specified space. The policy defines which inte
 Fields within `resource`:
 
 - **`metadata`** (Object, required in draft) — policy metadata (see below).
-- **`root_decoder`** (String, optional) — identifier of the root decoder for event processing.
+- **`root_decoder`** (String, optional) — `id` of the root decoder for event processing. In the draft space, a value that the request changes must be the `id` of a decoder of the draft space, or the update answers `400`, and an empty string, `null` or a request without the field clears it.
 - **`integrations`** (Array, optional) — list of integration IDs (reorder only, no add/remove).
 - **`filters`** (Array, optional) — list of filter UUIDs (reorder only, no add/remove).
 - **`enrichments`** (Array, optional) — enrichment types (no duplicates; values depend on engine capabilities). An empty array removes every enrichment.
@@ -995,7 +995,7 @@ The `message` field contains the OpenSearch document ID of the updated policy.
 #### Status codes
 
 - **200** — policy updated.
-- **400** — invalid space, missing `resource` field, missing required fields, invalid enrichments, or disallowed modification of `integrations`/`filters`.
+- **400** — invalid space, missing `resource` field, missing required fields, invalid enrichments, disallowed modification of `integrations`/`filters`, or a `root_decoder` that is not a decoder of the draft space.
 - **403** — policy updates are disabled on this deployment (`plugins.content_manager.catalog.policy_update.enabled` is `false`), returned for every caller, regardless of role.
 - **500** — internal error.
 

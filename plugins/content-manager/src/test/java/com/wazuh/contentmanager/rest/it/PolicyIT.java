@@ -27,6 +27,7 @@ import org.junit.Assert;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 
 import com.wazuh.contentmanager.ContentManagerRestTestCase;
 import com.wazuh.contentmanager.settings.PluginSettings;
@@ -297,6 +298,91 @@ public class PolicyIT extends ContentManagerRestTestCase {
         JsonNode draftPolicy = this.getPolicy("draft");
         Assert.assertEquals(
                 decoderId, draftPolicy.path(Constants.KEY_DOCUMENT).path("root_decoder").asText());
+    }
+
+    /**
+     * Update the draft policy with a root decoder that is not a decoder of the draft space: an id no
+     * decoder has, and the id of a decoder of the standard space.
+     *
+     * <p>Verifies:
+     *
+     * <ul>
+     *   <li>Response status code is 400, with a message naming the id.
+     *   <li>The draft policy keeps the root decoder it had.
+     * </ul>
+     *
+     * @throws IOException On parsing or request error.
+     */
+    public void testPutPolicy_rootDecoderNotInDraftSpace() throws IOException {
+        String integrationId = this.createIntegration("test-policy-root-decoder-int");
+        String decoderId = this.createDecoder(integrationId);
+
+        List<String> currentIntegrations = this.getDraftPolicyIntegrations();
+        StringBuilder intListJson = new StringBuilder("[");
+        for (int i = 0; i < currentIntegrations.size(); i++) {
+            if (i > 0) intListJson.append(",");
+            intListJson.append("\"").append(currentIntegrations.get(i)).append("\"");
+        }
+        intListJson.append("]");
+
+        Response response =
+                this.makeRequest(
+                        "PUT",
+                        PluginSettings.POLICY_URI + "/draft",
+                        PolicyIT.getString(decoderId, intListJson));
+        Assert.assertEquals(RestStatus.OK.getStatus(), this.getStatusCode(response));
+
+        String standardDecoderId = this.indexStandardDecoder();
+        try {
+            for (String rootDecoder :
+                    List.of("00000000-0000-4000-8000-000000000000", standardDecoderId)) {
+                String payload = PolicyIT.getString(rootDecoder, intListJson);
+                ResponseException e =
+                        LuceneTestCase.expectThrows(
+                                ResponseException.class,
+                                () -> this.makeRequest("PUT", PluginSettings.POLICY_URI + "/draft", payload));
+                Assert.assertEquals(
+                        RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+                Assert.assertEquals(
+                        "Root decoder [" + rootDecoder + "] must be a decoder of the draft space.",
+                        this.responseAsJson(e.getResponse()).path("message").asText());
+                Assert.assertEquals(
+                        decoderId,
+                        this.getDraftPolicy()
+                                .path(Constants.KEY_DOCUMENT)
+                                .path(Constants.KEY_ROOT_DECODER)
+                                .asText());
+            }
+        } finally {
+            this.makeRequest(
+                    "DELETE", Constants.INDEX_DECODERS + "/_doc/" + standardDecoderId + "?refresh=true");
+        }
+    }
+
+    /**
+     * Indexes a decoder document directly into the standard space, which normally only receives
+     * decoders from CTI content.
+     *
+     * @return the decoder id.
+     * @throws IOException On request error.
+     */
+    private String indexStandardDecoder() throws IOException {
+        String id = UUID.randomUUID().toString();
+        // spotless:off
+        String doc = """
+                {
+                    "document": {
+                        "id": "%s",
+                        "name": "decoder/standard-test/0"
+                    },
+                    "hash": {"sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+                    "space": {"name": "standard"}
+                }
+                """;
+        // spotless:on
+        doc = String.format(Locale.ROOT, doc, id);
+        this.makeRequest("PUT", Constants.INDEX_DECODERS + "/_doc/" + id + "?refresh=true", doc);
+        return id;
     }
 
     private static String getString(String decoderId, StringBuilder intListJson) {
