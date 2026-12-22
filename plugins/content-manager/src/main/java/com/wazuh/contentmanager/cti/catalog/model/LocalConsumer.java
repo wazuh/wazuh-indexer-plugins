@@ -119,6 +119,9 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
     @JsonProperty(Constants.KEY_UPDATED_AT)
     private String updatedAt;
 
+    /** The changes skipped since the content was last loaded from a snapshot. */
+    private SkippedChanges skippedChanges = SkippedChanges.NONE;
+
     /**
      * The {@code engine_load_error} object as stored. Only its {@code nodes} are read back: the
      * fields shown to clients are derived from them on every write.
@@ -311,6 +314,16 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
     }
 
     /**
+     * Sets the skipped changes read from {@code skipped_changes}.
+     *
+     * @param stored The stored {@code skipped_changes} object, or {@code null}.
+     */
+    @JsonProperty(Constants.KEY_SKIPPED_CHANGES)
+    private void setStoredSkippedChanges(SkippedChanges stored) {
+        this.skippedChanges = stored != null ? stored : SkippedChanges.NONE;
+    }
+
+    /**
      * Gets the current synchronization status of the consumer.
      *
      * @return The {@link Status} indicating whether the consumer is ready, running, or failed.
@@ -406,6 +419,31 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
     }
 
     /**
+     * Gets the CTI changes skipped since the content was last loaded from a snapshot, because the
+     * document they update does not exist. Only the IoC and vulnerabilities consumers skip changes.
+     *
+     * @return The skipped changes; {@link SkippedChanges#NONE} when none were skipped.
+     */
+    @JsonIgnore
+    public SkippedChanges getSkippedChanges() {
+        return this.skippedChanges;
+    }
+
+    /**
+     * Returns a copy of this consumer with the given skipped changes, in place of its own. A write
+     * that rebuilds the document from the stored one carries them over; a write after the content is
+     * loaded from a snapshot leaves them out, since the snapshot replaces that content.
+     *
+     * @param skippedChanges The skipped changes, or {@code null} for none.
+     * @return The copy.
+     */
+    public LocalConsumer withSkippedChanges(SkippedChanges skippedChanges) {
+        LocalConsumer copy = this.withUpdatedAt(this.updatedAt);
+        copy.skippedChanges = skippedChanges != null ? skippedChanges : SkippedChanges.NONE;
+        return copy;
+    }
+
+    /**
      * Gets the time a synchronization pass last changed this consumer's content, whether the pass was
      * scheduled or requested through the API.
      *
@@ -438,6 +476,7 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
                         this.pendingSyncPhases);
         copy.updatedAt = updatedAt;
         copy.engineLoadFailures = this.engineLoadFailures;
+        copy.skippedChanges = this.skippedChanges;
         return copy;
     }
 
@@ -463,6 +502,8 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
                 + '\''
                 + ", engineLoadFailures="
                 + this.engineLoadFailures
+                + ", skippedChanges="
+                + this.skippedChanges
                 + ", context='"
                 + this.context
                 + '\''
@@ -488,7 +529,7 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
      * <p>While some node has an Engine load failure recorded, {@code pending_sync_phases} also lists
      * {@link #PHASE_ENGINE_LOAD}, and {@code engine_load_error} holds the failure from {@link
      * #getEngineLoadError()} plus every node's failure under {@code nodes}. Both are left out
-     * otherwise.
+     * otherwise. {@code skipped_changes} is written only when some change was skipped.
      *
      * @param builder The builder to write to.
      * @param params Parameters for the XContent generation (unused here).
@@ -516,6 +557,11 @@ public class LocalConsumer extends AbstractConsumer implements ToXContent {
                 .field("pending_sync_phases", phases);
         if (this.updatedAt != null) {
             builder.field(Constants.KEY_UPDATED_AT, this.updatedAt);
+        }
+        if (!this.skippedChanges.isEmpty()) {
+            builder.startObject(Constants.KEY_SKIPPED_CHANGES);
+            this.skippedChanges.writeFields(builder);
+            builder.endObject();
         }
         if (engineLoadError != null) {
             builder.startObject(KEY_ENGINE_LOAD_ERROR);

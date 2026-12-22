@@ -24,7 +24,7 @@ The Ruleset Management plugin is configured through settings in `opensearch.yml`
 - **`plugins.security_analytics.correlation_history_retention_period`** (Time, default `60d`) — retention period after which correlation history indices are deleted.
 - **`plugins.security_analytics.correlation_history_rollover_period`** (Time, default `12h`) — how often the correlation history rollover job runs.
 - **`plugins.security_analytics.correlation_time_window`** (Time, default `5m`) — time window used to group findings into correlations.
-- **`plugins.security_analytics.enable_detectors_with_dedicated_query_indices`** (Boolean, default `true`) — create dedicated query indices for new detectors.
+- **`plugins.security_analytics.enable_detectors_with_dedicated_query_indices`** (Boolean, default `true`) — create dedicated query indices for new detectors. With `false`, new detectors of a log type share one query index. A detector whose query index was created before 5.1 moves to a dedicated query index when the indexer brings it up to date after an upgrade, whatever this setting, because the analysis of an existing query index cannot change.
 - **`plugins.security_analytics.enable_workflow_usage`** (Boolean, default `true`) — use Alerting composite workflows when running detectors.
 - **`plugins.security_analytics.enriched_findings_bulk_size`** (Integer, default `100`, range 10–1000) — number of enriched findings accumulated before a bulk index request is fired.
 - **`plugins.security_analytics.enriched_findings_enrich_batch_size`** (Integer, default `100`, range 1–1000) — maximum number of findings drained from the queue per in-flight permit, fetched via a single combined MultiGet.
