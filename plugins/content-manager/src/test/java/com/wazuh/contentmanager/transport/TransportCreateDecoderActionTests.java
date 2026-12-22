@@ -17,12 +17,14 @@
 package com.wazuh.contentmanager.transport;
 
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.common.SuppressForbidden;
@@ -54,6 +56,7 @@ import java.util.Map;
 import com.wazuh.contentmanager.action.ContentCreateRequest;
 import com.wazuh.contentmanager.action.ContentResponse;
 import com.wazuh.contentmanager.engine.service.EngineService;
+import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 
@@ -318,6 +321,69 @@ public class TransportCreateDecoderActionTests extends OpenSearchTestCase {
         } finally {
             PluginSettings.getInstance().setMaxDecoders(PluginSettings.DEFAULT_MAX_DECODERS);
         }
+    }
+
+    /**
+     * A decoder is not created when the existing ones cannot be counted: without the count, the
+     * configured limit cannot be checked.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDoExecute_limitCountFailureRejectsCreation() {
+        when(this.engineService.validateResource(anyString(), any()))
+                .thenReturn(new RestResponse("OK", RestStatus.OK.getStatus()));
+
+        doAnswer(
+                        invocation -> {
+                            SearchRequest req = invocation.getArgument(0);
+                            ActionListener<SearchResponse> l = invocation.getArgument(1);
+                            if (Constants.INDEX_DECODERS.equals(req.indices()[0])) {
+                                l.onFailure(
+                                        new OpenSearchSecurityException("no permissions", RestStatus.FORBIDDEN));
+                                return null;
+                            }
+                            SearchResponse resp = mock(SearchResponse.class);
+                            when(resp.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    new SearchHit[0], new TotalHits(1, TotalHits.Relation.EQUAL_TO), 0.0f));
+                            l.onResponse(resp);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+
+        GetResponse integResp = mock(GetResponse.class);
+        when(integResp.isExists()).thenReturn(true);
+        when(integResp.getSourceAsMap())
+                .thenReturn(Map.of(Constants.KEY_SPACE, Map.of(Constants.KEY_NAME, "draft")));
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onResponse(integResp);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(), any(ActionListener.class));
+
+        ContentCreateRequest request =
+                new ContentCreateRequest(
+                        RestRequest.Method.POST,
+                        "{\"integration\":\"int-1\",\"resource\":{}}".getBytes(StandardCharsets.UTF_8),
+                        "json");
+
+        ActionListener<ContentResponse> listener = mock(ActionListener.class);
+        this.action.doExecute(mock(Task.class), request, listener);
+
+        verify(listener)
+                .onResponse(
+                        argThat(
+                                response -> {
+                                    Assert.assertEquals(RestStatus.FORBIDDEN, response.getStatus());
+                                    return true;
+                                }));
+        verify(this.client, never())
+                .index(
+                        argThat(r -> r != null && Constants.INDEX_DECODERS.equals(r.index())),
+                        any(ActionListener.class));
     }
 
     @SuppressWarnings("unchecked")

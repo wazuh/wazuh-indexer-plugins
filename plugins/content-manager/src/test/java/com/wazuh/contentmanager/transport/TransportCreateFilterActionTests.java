@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.delete.DeleteResponse;
@@ -248,6 +249,55 @@ public class TransportCreateFilterActionTests extends OpenSearchTestCase {
         } finally {
             PluginSettings.getInstance().setMaxFilters(PluginSettings.DEFAULT_MAX_FILTERS);
         }
+    }
+
+    /**
+     * A filter is not created when the existing ones cannot be counted: without the count, the
+     * configured limit cannot be checked.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDoExecute_limitCountFailureRejectsCreation() {
+        when(this.engine.validateResource(anyString(), any()))
+                .thenReturn(new RestResponse("OK", RestStatus.OK.getStatus()));
+
+        doAnswer(
+                        invocation -> {
+                            SearchRequest req = invocation.getArgument(0);
+                            ActionListener<SearchResponse> l = invocation.getArgument(1);
+                            if (Constants.INDEX_FILTERS.equals(req.indices()[0])) {
+                                l.onFailure(
+                                        new OpenSearchSecurityException("no permissions", RestStatus.FORBIDDEN));
+                                return null;
+                            }
+                            SearchResponse resp = mock(SearchResponse.class);
+                            when(resp.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    new SearchHit[0], new TotalHits(1, TotalHits.Relation.EQUAL_TO), 0.0f));
+                            l.onResponse(resp);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+
+        ContentCreateRequest request =
+                new ContentCreateRequest(
+                        RestRequest.Method.POST, FILTER_PAYLOAD.getBytes(StandardCharsets.UTF_8), "json");
+
+        ActionListener<ContentResponse> listener = mock(ActionListener.class);
+        this.action.doExecute(mock(Task.class), request, listener);
+
+        verify(listener)
+                .onResponse(
+                        argThat(
+                                response -> {
+                                    Assert.assertEquals(RestStatus.FORBIDDEN, response.getStatus());
+                                    return true;
+                                }));
+        verify(this.client, never())
+                .index(
+                        argThat(r -> r != null && Constants.INDEX_FILTERS.equals(r.index())),
+                        any(ActionListener.class));
     }
 
     private static String filterPayload(String space) {

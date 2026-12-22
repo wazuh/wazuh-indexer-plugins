@@ -359,7 +359,7 @@ public abstract class AbstractTransportCreateAction
                                     "Failed to count existing {} for limit check: {}",
                                     this.getResourceType(),
                                     e.getMessage());
-                            listener.onResponse(null);
+                            listener.onFailure(e);
                         }));
     }
 
