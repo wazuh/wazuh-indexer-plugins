@@ -162,7 +162,7 @@ The Unix socket used for Engine communication does not exist.
 A synchronization pass fails and the log shows a timeout or a closed connection on a CTI request, e.g.:
 
 ```
-Error during content update: Timeout deadline: 10000 MILLISECONDS, actual: 10000 MILLISECONDS
+Error during content update: org.apache.hc.core5.util.TimeoutValueException: Timeout deadline: 10000 MILLISECONDS, actual: 10000 MILLISECONDS
 ```
 
 This means every attempt at the request failed: the response took longer than `plugins.content_manager.client.timeout`, or the connection was closed or reset before it arrived. The client retries these errors, and HTTP 429 responses, with backoff (see [CTI request retries](configuration.md#cti-request-retries)), so a transient failure recovers within the pass.
@@ -172,6 +172,23 @@ This means every attempt at the request failed: the response took longer than `p
 1. If the failure is transient, no action is needed — the request is retried and the next scheduled sync resumes from the last checkpoint (no data is lost or duplicated).
 2. If the failure persists across passes, the CTI API stays slow or rate-limited, or keeps dropping the connection, for longer than the retry budget. Increase `plugins.content_manager.client.max_retries` and/or `plugins.content_manager.client.retry_backoff_base_seconds`, or `plugins.content_manager.client.timeout` for a slow link.
 3. Look for the warnings `CTI API request [...] failed (...); retrying in {}s` and `CTI API rate-limited request [...] (HTTP 429); retrying in {}s` in the logs to confirm the retry path is engaging.
+
+### Sync fails with "Timeout waiting for task."
+
+A synchronization pass fails and the log shows a request to the cluster that did not answer, e.g.:
+
+```
+The bulk update of 37 document(s) has not answered after 10s; waiting again (3/3).
+Error during content update: java.util.concurrent.TimeoutException: Timeout waiting for task.
+```
+
+This means a request to the cluster, a read or write of a content index or the write of a consumer document, was still unanswered after every wait: the update waits `plugins.content_manager.client.timeout` for it, and then up to `plugins.content_manager.bulk.retry.shed.max_retries` more times, without sending it again. The Wazuh Indexer nodes are overloaded.
+
+#### Resolution
+
+1. Reduce the load on the cluster, or size the cluster for it.
+2. While the overload lasts, raise `plugins.content_manager.bulk.retry.shed.max_retries`, which is dynamic, or `plugins.content_manager.client.timeout`, which takes effect when the node restarts.
+3. No content is lost: the next pass resumes from the last checkpoint.
 
 ### Sync fails behind an HTTP proxy
 

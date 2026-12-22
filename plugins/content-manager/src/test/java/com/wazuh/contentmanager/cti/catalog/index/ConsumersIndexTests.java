@@ -32,6 +32,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.health.ClusterHealthStatus;
+import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentHelper;
@@ -55,6 +56,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import com.wazuh.contentmanager.cti.catalog.model.EngineLoadFailure;
 import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
@@ -760,6 +763,79 @@ public class ConsumersIndexTests extends OpenSearchTestCase {
                 Set.of("id-1", "id-2"), ((Map<String, Object>) error.get("nodes")).keySet());
         // node-2 failed last, so it is the one shown.
         Assert.assertEquals("node-2", error.get("node"));
+    }
+
+    /**
+     * Builds the future of a write that answers late: the first wait for it runs out, and the next
+     * one returns the response.
+     */
+    @SuppressWarnings("unchecked")
+    private ActionFuture<IndexResponse> indexedAfterATimeout() throws Exception {
+        ActionFuture<IndexResponse> future = mock(ActionFuture.class);
+        when(future.get(anyLong(), any(TimeUnit.class)))
+                .thenThrow(new TimeoutException("Timeout waiting for task."))
+                .thenReturn(this.indexResponse);
+        return future;
+    }
+
+    private static LocalConsumer iocsConsumer() {
+        return new LocalConsumer(
+                "ctx", "name", "cti:catalog:consumer:iocs", "https://cti/iocs", true, 12L, 20L);
+    }
+
+    /**
+     * The checkpoint written after each page of changes is waited for again when it has not answered
+     * within the client timeout, and sent once.
+     */
+    public void testSetConsumer_CheckpointWaitsAgainForAWriteThatHasNotAnswered() throws Exception {
+        ActionFuture<IndexResponse> future = this.indexedAfterATimeout();
+        when(this.client.index(any(IndexRequest.class))).thenReturn(future);
+
+        IndexResponse response =
+                this.consumersIndex.setConsumer(ConsumersIndexTests.iocsConsumer(), true);
+
+        Assert.assertSame(this.indexResponse, response);
+        ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(this.client).index(captor.capture());
+        Assert.assertEquals(WriteRequest.RefreshPolicy.NONE, captor.getValue().getRefreshPolicy());
+        verify(future, times(2)).get(anyLong(), any(TimeUnit.class));
+    }
+
+    /**
+     * A full write, such as the record of the phases a content change owes, is waited for again when
+     * it has not answered within the client timeout, and sent once.
+     */
+    public void testSetConsumer_FullWriteWaitsAgainForAWriteThatHasNotAnswered() throws Exception {
+        this.mockClusterHealth(ClusterHealthStatus.GREEN);
+        ActionFuture<IndexResponse> future = this.indexedAfterATimeout();
+        when(this.client.index(any(IndexRequest.class))).thenReturn(future);
+
+        IndexResponse response = this.consumersIndex.setConsumer(ConsumersIndexTests.iocsConsumer());
+
+        Assert.assertSame(this.indexResponse, response);
+        ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(this.client).index(captor.capture());
+        Assert.assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, captor.getValue().getRefreshPolicy());
+        verify(future, times(2)).get(anyLong(), any(TimeUnit.class));
+    }
+
+    /**
+     * The conditional write of the ruleset document is waited for again, so it keeps the sequence
+     * number it was read at and the document is not read again.
+     */
+    public void testSetConsumer_RulesetWaitsAgainWithoutReadingTheDocumentAgain() throws Exception {
+        when(this.client.get(any(GetRequest.class)))
+                .thenReturn(this.stored(STORED_RULESET_WITHOUT_FAILURE, 7, 2));
+        ActionFuture<IndexResponse> future = this.indexedAfterATimeout();
+        when(this.client.index(any(IndexRequest.class))).thenReturn(future);
+
+        this.consumersIndex.setConsumer(ConsumersIndexTests.rulesetWriter(List.of()), true);
+
+        verify(this.client).get(any(GetRequest.class));
+        ArgumentCaptor<IndexRequest> captor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(this.client).index(captor.capture());
+        Assert.assertEquals(7, captor.getValue().ifSeqNo());
+        verify(future, times(2)).get(anyLong(), any(TimeUnit.class));
     }
 
     private void mockClusterHealth(ClusterHealthStatus status) {
