@@ -125,7 +125,9 @@ A small set of endpoints modify configuration with a high impact on the platform
 
 ## Changing your own password
 
-Any authenticated user can change their own password, with no role needed, through the account API of the security plugin. The Wazuh Dashboard calls the same endpoint when a user changes their password.
+An internal user that is not reserved can change their own password, with no role needed, through the account API of the security plugin. The Wazuh Dashboard calls the same endpoint when a user changes their password.
+
+The three users that ship with the Wazuh indexer, `admin`, `kibanaserver` and `wazuh-manager`, are reserved, so this endpoint refuses them with `403` and `Resource '<user>' is reserved.`, from the Wazuh Dashboard too. Change their passwords with the [passwords tool](../getting-started/installation.md#retrieving-the-generated-credentials).
 
 ```bash
 curl -k -u <user>:<current-password> -X PUT "https://<indexer>:9200/_plugins/_security/api/account" \
@@ -134,7 +136,7 @@ curl -k -u <user>:<current-password> -X PUT "https://<indexer>:9200/_plugins/_se
 ```
 
 - The body takes only `current_password` and `password`. Any other key, a precomputed `hash` included, is rejected with `400`, and so is a `name` query parameter.
-- The new password must pass the password policy: at least `plugins.security.restapi.password_min_length` characters, a match of `plugins.security.restapi.password_validation_regex` (a mismatch returns `plugins.security.restapi.password_validation_error_message`), a strength of at least `plugins.security.restapi.password_score_based_validation_strength` (`strong` by default), and no resemblance to the user name.
+- The new password must pass the password policy, which by default checks three things: a strength of at least `plugins.security.restapi.password_score_based_validation_strength` (`strong` unless set), no resemblance to the user name, and at most 100 characters. Two more rules apply only when they are set, and neither is set by default: a minimum length, `plugins.security.restapi.password_min_length`, and a pattern, `plugins.security.restapi.password_validation_regex` (a mismatch returns `plugins.security.restapi.password_validation_error_message`).
 - Only an administrator can set a precomputed `hash`, through `PUT` or `PATCH /_plugins/_security/api/internalusers`. The password policy does not apply to a hash.
 
 ### Turning off self-service password changes
@@ -145,10 +147,13 @@ To stop users from changing their own password, disable the `PUT` method of the 
 plugins.security.restapi.endpoints_disabled.global.ACCOUNT: ["PUT"]
 ```
 
-A password change then returns `403` with `No permission to access REST API: Method PUT of endpoint ACCOUNT is disabled globally`, for every user, `admin` included, and from the Wazuh Dashboard too. Each refused request is recorded in the [audit log](audit-logs.md) as a `MISSING_PRIVILEGES` event with the user and the reason. The internal users API and the [passwords tool](../getting-started/installation.md#retrieving-the-generated-credentials) are not affected.
+A password change then returns `403` with `No permission to access REST API: Method PUT of endpoint ACCOUNT is disabled globally`, for every user and from the Wazuh Dashboard too. Each refused request is recorded in the [audit log](audit-logs.md) as a `MISSING_PRIVILEGES` event with the user and the reason. The internal users API and the [passwords tool](../getting-started/installation.md#retrieving-the-generated-credentials) are not affected.
 
 <div class="warning">
 
-Write the methods as an array and list only `PUT`. `["*"]`, or a list with `GET`, also refuses `GET /_plugins/_security/api/account` (`403` with `Method GET of endpoint ACCOUNT is disabled globally`), and the Wazuh Dashboard reads that endpoint on every page.
+Write the methods as an array and list only `PUT`:
+
+- A single value without brackets, such as `"PUT"`, stops the node from starting. The node logs `Disabled HTTP methods of endpoint 'ACCOUNT' must be an array, actually is 'PUT', skipping.` and then exits with a `ClassCastException`.
+- `["*"]`, or a list with `GET`, also refuses `GET /_plugins/_security/api/account` (`403` with `Method GET of endpoint ACCOUNT is disabled globally`), and the Wazuh Dashboard reads that endpoint on every page.
 
 </div>
