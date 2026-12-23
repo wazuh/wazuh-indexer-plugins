@@ -240,6 +240,57 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         verify(this.client, times(2)).get(any(GetRequest.class), any());
     }
 
+    /**
+     * A change that must be recorded retries every version conflict, past the limit of {@code
+     * update}, until the write lands: each conflict means another writer got its change in.
+     */
+    public void testUpdateUntilAppliedRetriesConflictsPastTheLimit() {
+        stubRegistryPresent("{\"user_overrides\":{}}", 7L, 3L);
+        int conflicts = PluginSettings.getInstance().getUserOverridesMaxUpdateAttempts() + 5;
+        AtomicInteger attempts = new AtomicInteger();
+        doAnswer(
+                        invocation -> {
+                            ActionListener<IndexResponse> listener = invocation.getArgument(1);
+                            if (attempts.incrementAndGet() <= conflicts) {
+                                listener.onFailure(
+                                        new VersionConflictEngineException(
+                                                new ShardId(Constants.INDEX_POLICIES, "_na_", 0), "conflict", "reason"));
+                            } else {
+                                listener.onResponse(mock(IndexResponse.class));
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any());
+
+        PlainActionFuture<Void> future = PlainActionFuture.newFuture();
+        this.service.updateUntilApplied("standard", UserOverridesServiceTests::pinEnabled, future);
+        future.actionGet();
+
+        assertEquals(conflicts + 1, attempts.get());
+        verify(this.client, times(conflicts + 1)).get(any(GetRequest.class), any());
+    }
+
+    /** Any failure that is not a version conflict is passed on at once, so the caller can refuse. */
+    public void testUpdateUntilAppliedPassesOnOtherFailures() {
+        stubRegistryPresent("{\"user_overrides\":{}}", 7L, 3L);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onFailure(new IllegalStateException("index read-only"));
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any());
+
+        PlainActionFuture<Void> future = PlainActionFuture.newFuture();
+        this.service.updateUntilApplied("standard", UserOverridesServiceTests::pinEnabled, future);
+
+        expectThrows(IllegalStateException.class, future::actionGet);
+        verify(this.client, times(1)).index(any(IndexRequest.class), any());
+    }
+
     /** Retries are bounded: a permanently conflicting document fails instead of looping forever. */
     public void testUpdateGivesUpAfterTheRetryLimit() {
         stubRegistryPresent("{\"user_overrides\":{}}", 7L, 3L);
@@ -1250,5 +1301,34 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         assertFalse("apply resolved before the rule write landed", future.isDone());
         pending.get(0).onResponse(mock(BulkResponse.class));
         assertTrue(future.isDone());
+    }
+
+    /** Restoring a rule's entry puts back exactly what it had: the entry with its offset, or none. */
+    public void testRestoreRulePutsBackThePreviousEntry() {
+        UserOverrides current =
+                new UserOverrides(
+                        null,
+                        null,
+                        null,
+                        new ArrayList<>(
+                                List.of(
+                                        new UserOverrides.RuleOverride("r1", 9L),
+                                        new UserOverrides.RuleOverride("r2", 2L))));
+
+        UserOverrides restored =
+                UserOverridesService.restoreRule("r1", new UserOverrides.RuleOverride("r1", 1L))
+                        .apply(current);
+        UserOverrides removed = UserOverridesService.restoreRule("r1", null).apply(current);
+
+        assertEquals(
+                Long.valueOf(1L),
+                restored.getRules().stream()
+                        .filter(entry -> "r1".equals(entry.getId()))
+                        .findFirst()
+                        .orElseThrow()
+                        .getOffset());
+        assertEquals(2, restored.getRules().size());
+        assertEquals(
+                List.of("r2"), removed.getRules().stream().map(UserOverrides.RuleOverride::getId).toList());
     }
 }

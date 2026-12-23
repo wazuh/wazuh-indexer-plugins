@@ -1243,9 +1243,11 @@ A disabled rule:
 - keeps receiving CTI updates, and stays disabled through content updates, plan changes, snapshot loads and restarts. The choice is kept in the `wazuh-user-overrides` registry document of the policies index, under `rules`, with the CTI `offset` the rule had when it was disabled;
 - shows `"enabled": false` wherever rules are read.
 
-`{ "resource": { "enabled": true } }` turns the rule back on with the latest version CTI published, and removes it from the registry. The rest of the rule is never changed by the toggle: not even `metadata.modified`.
+`{ "resource": { "enabled": true } }` turns the rule back on with the latest version CTI published, and removes it from the registry. From then on CTI decides the rule's `enabled` again: a rule that CTI publishes disabled is disabled again by the next content update. No Standard rule is published disabled today. The rest of the rule is never changed by the toggle: not even `metadata.modified`.
 
-Turning off the last enabled rule of a running detector is allowed: the detector stays enabled and produces no findings until one of its rules is enabled again, and then resumes without being updated.
+The choice is recorded in the registry before the rule changes anywhere else. If it cannot be recorded, the request is refused with `500` and nothing changes.
+
+The last enabled rule of a Standard integration cannot be turned off, whatever the state of its detector: the request is refused with `400`, naming the integration. Ruleset Management does not accept a detector with no enabled rule, so neither the integration nor its detector could be turned off or on again. To silence every rule of an integration, turn the integration off instead.
 
 If CTI stops publishing a disabled rule, its registry entry is kept and a warning is logged on each content update, so the rule is disabled again if CTI publishes it back.
 
@@ -1254,10 +1256,10 @@ Turning a rule on or off changes the space hash, so the standard space is loaded
 #### Status codes
 
 - **200** — rule updated.
-- **400** — invalid request, the rule is not in the draft or standard space, validation failure, or a Standard rule request with a field other than `enabled` or a non-boolean `enabled`.
+- **400** — invalid request, the rule is not in the draft or standard space, validation failure, a Standard rule request with a field other than `enabled` or a non-boolean `enabled`, or disabling the last enabled rule of a Standard integration.
 - **404** — rule not found.
 - **409** — the new title is already used by another rule in the space.
-- **500** — internal error.
+- **500** — internal error, the choice could not be recorded in the registry, or the integrations of the rule could not be read to check that one keeps an enabled rule. The rule is left as it was.
 
 ---
 

@@ -118,13 +118,39 @@ public class UserOverridesService {
      */
     public void update(
             String spaceName, UnaryOperator<UserOverrides> mutator, ActionListener<Void> listener) {
-        this.tryUpdate(spaceName, mutator, 1, listener);
+        this.tryUpdate(
+                spaceName,
+                mutator,
+                1,
+                PluginSettings.getInstance().getUserOverridesMaxUpdateAttempts(),
+                listener);
+    }
+
+    /**
+     * Like {@link #update(String, UnaryOperator, ActionListener)}, but a version conflict is retried
+     * until the write lands, however many there are.
+     *
+     * <p>For a change the caller answers only once it is recorded. Each conflict means another writer
+     * got its change in, so the retries always end once the concurrent writers do. Any other failure
+     * is passed on, so the caller can refuse the request instead of answering a change that the next
+     * rebuild of the space would undo.
+     *
+     * @param spaceName the space whose overrides are being changed.
+     * @param mutator receives the current overrides and returns the ones to store. It may run once
+     *     per attempt, each time on the document as it is then.
+     * @param listener notified once the registry has been written, or with the failure that is not a
+     *     version conflict.
+     */
+    public void updateUntilApplied(
+            String spaceName, UnaryOperator<UserOverrides> mutator, ActionListener<Void> listener) {
+        this.tryUpdate(spaceName, mutator, 1, Integer.MAX_VALUE, listener);
     }
 
     private void tryUpdate(
             String spaceName,
             UnaryOperator<UserOverrides> mutator,
             int attempt,
+            int maxAttempts,
             ActionListener<Void> listener) {
         this.client.get(
                 registryGetRequest(),
@@ -142,7 +168,9 @@ public class UserOverridesService {
                                     request.source(root.toString(), XContentType.JSON),
                                     ActionListener.wrap(
                                             indexed -> listener.onResponse(null),
-                                            e -> this.onWriteFailure(spaceName, mutator, attempt, e, listener)));
+                                            e ->
+                                                    this.onWriteFailure(
+                                                            spaceName, mutator, attempt, maxAttempts, e, listener)));
                         },
                         e -> {
                             log.error(Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED, e.getMessage());
@@ -161,12 +189,13 @@ public class UserOverridesService {
             String spaceName,
             UnaryOperator<UserOverrides> mutator,
             int attempt,
+            int maxAttempts,
             Exception e,
             ActionListener<Void> listener) {
         boolean conflict = ExceptionsHelper.unwrap(e, VersionConflictEngineException.class) != null;
-        if (conflict && attempt < PluginSettings.getInstance().getUserOverridesMaxUpdateAttempts()) {
+        if (conflict && attempt < maxAttempts) {
             log.debug(Constants.D_LOG_USER_OVERRIDES_REGISTRY_CONFLICT, attempt);
-            this.tryUpdate(spaceName, mutator, attempt + 1, listener);
+            this.tryUpdate(spaceName, mutator, attempt + 1, maxAttempts, listener);
             return;
         }
         log.error(Constants.E_LOG_USER_OVERRIDES_REGISTRY_WRITE_FAILED, e.getMessage());
@@ -810,6 +839,29 @@ public class UserOverridesService {
             rules.removeIf(override -> ruleId.equals(override.getId()));
             if (!enabled) {
                 rules.add(new UserOverrides.RuleOverride(ruleId, offset));
+            }
+            return new UserOverrides(
+                    current.getPolicy(), current.getFilters(), current.getIntegrations(), rules);
+        };
+    }
+
+    /**
+     * A mutator that puts one rule's registry entry back as it was: the entry itself, or no entry.
+     *
+     * <p>Undoes {@link #setRuleEnabled(String, boolean, Long)} when the change it recorded could not
+     * be applied to the rule.
+     *
+     * @param ruleId the rule's document id.
+     * @param previous the entry the rule had, or {@code null} if it had none.
+     * @return a mutator suitable for {@link #update(String, UnaryOperator, ActionListener)}.
+     */
+    public static UnaryOperator<UserOverrides> restoreRule(
+            String ruleId, UserOverrides.RuleOverride previous) {
+        return current -> {
+            List<UserOverrides.RuleOverride> rules = new ArrayList<>(current.getRules());
+            rules.removeIf(override -> ruleId.equals(override.getId()));
+            if (previous != null) {
+                rules.add(previous);
             }
             return new UserOverrides(
                     current.getPolicy(), current.getFilters(), current.getIntegrations(), rules);

@@ -54,7 +54,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
@@ -63,6 +62,7 @@ import com.wazuh.contentmanager.action.ContentUpdateRequest;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
+import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
 import com.wazuh.contentmanager.cti.catalog.service.UserOverridesService;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
@@ -322,81 +322,318 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(expected, resource);
     }
 
-    /** Builds an action that records what it hands to a mocked registry. */
-    private TransportUpdateRuleAction actionWithRegistry(UserOverridesService registry) {
+    // --- Standard rules: the registry, the last-rule check, the order of the writes ------------
+
+    /** What the tests' registry holds, and what each collaborator was asked to do, in order. */
+    private final List<String> events = new ArrayList<>();
+
+    private UserOverrides registryState = new UserOverrides(null, null, null, new ArrayList<>());
+
+    /**
+     * A registry that applies each mutator to {@link #registryState} and records it, or fails every
+     * write with {@code failure} when it is not {@code null}.
+     */
+    @SuppressWarnings("unchecked")
+    private UserOverridesService registry(Exception failure) {
+        UserOverridesService registry = mock(UserOverridesService.class);
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Void> listener = invocation.getArgument(2);
+                            if (failure != null) {
+                                this.events.add("registry failed");
+                                listener.onFailure(failure);
+                                return null;
+                            }
+                            UnaryOperator<UserOverrides> mutator = invocation.getArgument(1);
+                            this.registryState = mutator.apply(this.registryState);
+                            this.events.add("registry " + this.recordedEntry());
+                            listener.onResponse(null);
+                            return null;
+                        })
+                .when(registry)
+                .updateUntilApplied(any(), any(), any());
+        return registry;
+    }
+
+    /** The registry entry of the test rule, as {@code offset=N}, or {@code none}. */
+    private String recordedEntry() {
+        return this.registryState.getRules().stream()
+                .filter(entry -> RULE_ID.equals(entry.getId()))
+                .findFirst()
+                .map(entry -> "offset=" + entry.getOffset())
+                .orElse("none");
+    }
+
+    /**
+     * Stubs what a Standard update reaches after validation: the integrations that list the rule
+     * (one, titled {@code windows-defender}, with {@code rules}), Security Analytics answering {@code
+     * sapFailure} or success, and the content write answering {@code indexFailure} or success.
+     */
+    @SuppressWarnings("unchecked")
+    private void stubStandardWrites(
+            List<String> integrationRules, Exception sapFailure, Exception indexFailure)
+            throws Exception {
+        SearchResponse draftPolicy = TransportUpdateRuleActionTests.searchResponse(1);
+        SearchHit integration = new SearchHit(0, "int-1", null, null);
+        integration.sourceRef(
+                new org.opensearch.core.common.bytes.BytesArray(
+                        MAPPER.writeValueAsString(
+                                Map.of(
+                                        "document",
+                                        Map.of(
+                                                "metadata",
+                                                Map.of("title", "windows-defender"),
+                                                "rules",
+                                                integrationRules)))));
+        SearchResponse integrations = mock(SearchResponse.class);
+        when(integrations.getHits())
+                .thenReturn(
+                        new SearchHits(
+                                integrationRules.isEmpty() ? new SearchHit[0] : new SearchHit[] {integration},
+                                new TotalHits(integrationRules.isEmpty() ? 0 : 1, TotalHits.Relation.EQUAL_TO),
+                                1.0f));
+        doAnswer(
+                        invocation -> {
+                            SearchRequest request = invocation.getArgument(0);
+                            boolean isIntegrations =
+                                    List.of(request.indices()).contains(Constants.INDEX_INTEGRATIONS)
+                                            && request.source().toString().contains(RULE_ID);
+                            if (isIntegrations) {
+                                this.events.add("integrations read");
+                            }
+                            invocation
+                                    .<ActionListener<SearchResponse>>getArgument(1)
+                                    .onResponse(isIntegrations ? integrations : draftPolicy);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+        doAnswer(
+                        invocation -> {
+                            WIndexRuleRequest request = invocation.getArgument(1);
+                            boolean enabled = MAPPER.readTree(request.getRule()).path("enabled").asBoolean();
+                            this.events.add("sap enabled=" + enabled);
+                            ActionListener<Object> listener = invocation.getArgument(2);
+                            if (sapFailure != null
+                                    && this.events.stream().noneMatch(e -> e.startsWith("index"))) {
+                                listener.onFailure(sapFailure);
+                            } else {
+                                listener.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), argThat(r -> r instanceof WIndexRuleRequest), any());
+        doAnswer(
+                        invocation -> {
+                            this.events.add("index");
+                            ActionListener<IndexResponse> listener = invocation.getArgument(1);
+                            if (indexFailure != null) {
+                                listener.onFailure(indexFailure);
+                            } else {
+                                listener.onResponse(mock(IndexResponse.class));
+                            }
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any(ActionListener.class));
+    }
+
+    /** An action whose rule state lookup answers {@code states}. */
+    private TransportUpdateRuleAction actionWith(
+            UserOverridesService registry, Map<String, Boolean> states) {
+        DetectorLookupService lookup = mock(DetectorLookupService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<Map<String, Boolean>>>getArgument(2).onResponse(states);
+                            return null;
+                        })
+                .when(lookup)
+                .fetchRuleEnabledStates(any(), any(), any());
         return new TransportUpdateRuleAction(
                 mock(TransportService.class),
                 mock(ActionFilters.class),
                 this.client,
                 mock(EngineService.class),
-                registry);
+                registry,
+                lookup);
     }
 
+    /**
+     * Disabling the last enabled rule of a Standard integration is refused, whatever its detector
+     * does, before anything is written: Security Analytics would no longer accept that detector, so
+     * neither the integration toggle nor its detector's Stop and Start would work.
+     */
     @SuppressWarnings("unchecked")
-    private UserOverrides recordedFor(String spaceName, String wrapper) throws Exception {
-        UserOverridesService registry = mock(UserOverridesService.class);
+    public void testDisablingTheLastEnabledRuleOfAnIntegrationIsRefused() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(List.of(RULE_ID, "r2"), null, null);
+        UserOverridesService registry = this.registry(null);
+
+        ContentResponse response =
+                this.update(
+                        this.actionWith(registry, Map.of(RULE_ID, true, "r2", false)),
+                        "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, response.getStatus());
+        Assert.assertTrue(response.getMessage(), response.getMessage().contains("[windows-defender]"));
+        Assert.assertEquals(List.of("integrations read"), this.events);
+        verifyNoInteractions(registry);
+    }
+
+    /** The rejection names every integration left without an enabled rule, in order. */
+    public void testTheRejectionNamesEveryIntegrationLeftEmpty() {
+        List<TransportUpdateRuleAction.IntegrationRules> integrations =
+                List.of(
+                        new TransportUpdateRuleAction.IntegrationRules("windows", List.of(RULE_ID)),
+                        new TransportUpdateRuleAction.IntegrationRules("azure", List.of(RULE_ID, "r2")),
+                        new TransportUpdateRuleAction.IntegrationRules("kept", List.of(RULE_ID, "r3")));
+
+        RestResponse refused =
+                TransportUpdateRuleAction.rejectionMessage(
+                        RULE_ID, integrations, Map.of(RULE_ID, true, "r2", false, "r3", true));
+
+        Assert.assertEquals(400, refused.getStatus());
+        Assert.assertTrue(refused.getMessage(), refused.getMessage().contains("[azure, windows]"));
+    }
+
+    /**
+     * An integration that keeps an enabled rule, or that had none to begin with, does not block the
+     * request.
+     */
+    public void testNoRejectionWhenTheIntegrationKeepsAnEnabledRuleOrHadNone() {
+        Assert.assertNull(
+                TransportUpdateRuleAction.rejectionMessage(
+                        RULE_ID,
+                        List.of(new TransportUpdateRuleAction.IntegrationRules("i", List.of(RULE_ID, "r2"))),
+                        Map.of(RULE_ID, true, "r2", true)));
+        Assert.assertNull(
+                TransportUpdateRuleAction.rejectionMessage(
+                        RULE_ID,
+                        List.of(new TransportUpdateRuleAction.IntegrationRules("i", List.of(RULE_ID))),
+                        Map.of(RULE_ID, false)));
+    }
+
+    /**
+     * The choice is recorded before the rule changes anywhere else, with the CTI offset the rule has,
+     * then sent to Security Analytics, then written to the content.
+     */
+    @SuppressWarnings("unchecked")
+    public void testTheChoiceIsRecordedBeforeTheRuleChanges() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(List.of(RULE_ID, "r2"), null, null);
+        TransportUpdateRuleAction target =
+                this.actionWith(this.registry(null), Map.of(RULE_ID, true, "r2", true));
+
+        try {
+            this.update(target, "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+        } catch (Exception | AssertionError ignored) {
+            // The space hash recalculation after the write is not stubbed: only the order matters here.
+        }
+
+        Assert.assertEquals(
+                List.of("integrations read", "registry offset=42", "sap enabled=false", "index"),
+                this.events.subList(0, Math.min(4, this.events.size())));
+    }
+
+    /** Enabling a rule needs no check: it cannot leave an integration without an enabled rule. */
+    @SuppressWarnings("unchecked")
+    public void testEnablingIsNotChecked() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(List.of(RULE_ID), null, null);
+        this.registryState =
+                new UserOverrides(
+                        null,
+                        null,
+                        null,
+                        new ArrayList<>(List.of(new UserOverrides.RuleOverride(RULE_ID, 7L))));
+
+        try {
+            this.update(
+                    this.actionWith(this.registry(null), Map.of()),
+                    "{\"type\":\"rule\",\"resource\":{\"enabled\":true}}");
+        } catch (Exception | AssertionError ignored) {
+            // As above.
+        }
+
+        Assert.assertEquals(
+                List.of("registry none", "sap enabled=true", "index"),
+                this.events.subList(0, Math.min(3, this.events.size())));
+    }
+
+    /**
+     * A choice that cannot be recorded is refused with nothing changed: answering it would let the
+     * next rebuild of the space undo it.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAChoiceThatCannotBeRecordedIsRefused() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(List.of(RULE_ID, "r2"), null, null);
+
+        ContentResponse response =
+                this.update(
+                        this.actionWith(
+                                this.registry(new java.io.IOException("registry unavailable")),
+                                Map.of(RULE_ID, true, "r2", true)),
+                        "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+
+        Assert.assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
+        Assert.assertTrue(
+                response.getMessage(), response.getMessage().contains("could not be recorded"));
+        Assert.assertEquals(List.of("integrations read", "registry failed"), this.events);
+    }
+
+    /** When Security Analytics refuses the rule, the registry entry is put back as it was. */
+    @SuppressWarnings("unchecked")
+    public void testARefusalFromSecurityAnalyticsPutsTheEntryBack() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(
+                List.of(RULE_ID, "r2"),
+                new OpenSearchSecurityException("no permissions", RestStatus.FORBIDDEN),
+                null);
+
+        ContentResponse response =
+                this.update(
+                        this.actionWith(this.registry(null), Map.of(RULE_ID, true, "r2", true)),
+                        "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, response.getStatus());
+        Assert.assertEquals(
+                List.of("integrations read", "registry offset=42", "sap enabled=false", "registry none"),
+                this.events);
+    }
+
+    /** A check that cannot read the integrations refuses the request with nothing changed. */
+    @SuppressWarnings("unchecked")
+    public void testACheckThatCannotReadItsInputsRefusesTheRequest() throws Exception {
+        this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(List.of(RULE_ID), null, null);
+        DetectorLookupService lookup = mock(DetectorLookupService.class);
         doAnswer(
                         invocation -> {
-                            invocation.<ActionListener<Void>>getArgument(2).onResponse(null);
+                            invocation
+                                    .<ActionListener<Map<String, Boolean>>>getArgument(2)
+                                    .onFailure(new IllegalStateException("search failed"));
                             return null;
                         })
-                .when(registry)
-                .update(any(), any(), any());
-        AtomicInteger answered = new AtomicInteger();
+                .when(lookup)
+                .fetchRuleEnabledStates(any(), any(), any());
+        UserOverridesService registry = this.registry(null);
+        TransportUpdateRuleAction target =
+                new TransportUpdateRuleAction(
+                        mock(TransportService.class),
+                        mock(ActionFilters.class),
+                        this.client,
+                        mock(EngineService.class),
+                        registry,
+                        lookup);
 
-        this.actionWithRegistry(registry)
-                .afterResourceCommitted(
-                        RULE_ID, spaceName, (ObjectNode) json(wrapper), answered::incrementAndGet);
+        ContentResponse response =
+                this.update(target, "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
 
-        Assert.assertEquals("the request must be answered", 1, answered.get());
-        ArgumentCaptor<UnaryOperator<UserOverrides>> captor =
-                ArgumentCaptor.forClass(UnaryOperator.class);
-        verify(registry).update(any(), captor.capture(), any());
-        return captor
-                .getValue()
-                .apply(
-                        new UserOverrides(
-                                null,
-                                null,
-                                null,
-                                new ArrayList<>(List.of(new UserOverrides.RuleOverride(RULE_ID, 1L)))));
-    }
-
-    /** Disabling a Standard rule records it with the CTI offset it has. */
-    public void testDisablingAStandardRuleIsRecordedWithItsOffset() throws Exception {
-        UserOverrides recorded =
-                this.recordedFor(
-                        "standard",
-                        "{\"offset\":42,\"document\":{\"id\":\"" + RULE_ID + "\",\"enabled\":false}}");
-
-        Assert.assertEquals(1, recorded.getRules().size());
-        Assert.assertEquals(Long.valueOf(42L), recorded.getRules().get(0).getOffset());
-    }
-
-    /** Enabling it removes its entry. */
-    public void testEnablingAStandardRuleRemovesItsEntry() throws Exception {
-        UserOverrides recorded =
-                this.recordedFor(
-                        "standard",
-                        "{\"offset\":42,\"document\":{\"id\":\"" + RULE_ID + "\",\"enabled\":true}}");
-
-        Assert.assertTrue(recorded.getRules().isEmpty());
-    }
-
-    /** A draft rule is never rebuilt from CTI, so nothing about it is recorded. */
-    public void testADraftRuleIsNotRecorded() throws Exception {
-        UserOverridesService registry = mock(UserOverridesService.class);
-        AtomicInteger answered = new AtomicInteger();
-
-        this.actionWithRegistry(registry)
-                .afterResourceCommitted(
-                        RULE_ID,
-                        "draft",
-                        (ObjectNode) json("{\"document\":{\"id\":\"" + RULE_ID + "\",\"enabled\":false}}"),
-                        answered::incrementAndGet);
-
+        Assert.assertEquals(RestStatus.INTERNAL_SERVER_ERROR, response.getStatus());
         verifyNoInteractions(registry);
-        Assert.assertEquals(1, answered.get());
+        Assert.assertEquals(List.of("integrations read"), this.events);
     }
 
     private GetResponse storedResponse(String source) throws Exception {
@@ -449,66 +686,39 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
     /**
      * Disabling a Standard rule sends it to Security Analytics as a Standard rule, and writes it with
      * its CTI offset and the rest of its content unchanged. When that write is refused, Security
-     * Analytics gets the stored rule back. No detector is read: disabling the last enabled rule of a
-     * running detector is the user's choice, and is not refused.
+     * Analytics gets the stored rule back, and the registry is put back in line with it.
      */
     @SuppressWarnings("unchecked")
-    public void testDisablingAStandardRuleSendsItAndKeepsItsOffset() throws Exception {
+    public void testARefusedContentWritePutsSecurityAnalyticsAndTheRegistryBack() throws Exception {
         this.stubRuleUpdateReads(this.storedResponse(STANDARD_RULE_SOURCE));
+        this.stubStandardWrites(
+                List.of(RULE_ID, "r2"),
+                null,
+                new OpenSearchSecurityException(
+                        "no permissions for [indices:data/write/index]", RestStatus.FORBIDDEN));
         ArgumentCaptor<IndexRequest> indexed = ArgumentCaptor.forClass(IndexRequest.class);
-        doAnswer(
-                        invocation -> {
-                            invocation
-                                    .<ActionListener<IndexResponse>>getArgument(1)
-                                    .onFailure(
-                                            new OpenSearchSecurityException(
-                                                    "no permissions for [indices:data/write/index]", RestStatus.FORBIDDEN));
-                            return null;
-                        })
-                .when(this.client)
-                .index(indexed.capture(), any(ActionListener.class));
-        List<String> sent = new ArrayList<>();
-        doAnswer(
-                        invocation -> {
-                            ActionType<?> type = invocation.getArgument(0);
-                            WIndexRuleRequest request = invocation.getArgument(1);
-                            sent.add(
-                                    type.name()
-                                            + " enabled="
-                                            + MAPPER.readTree(request.getRule()).path("enabled").asBoolean());
-                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
-                            return null;
-                        })
-                .when(this.client)
-                .execute(any(ActionType.class), argThat(r -> r instanceof WIndexRuleRequest), any());
-        TransportUpdateRuleAction target =
-                new TransportUpdateRuleAction(
-                        mock(TransportService.class),
-                        mock(ActionFilters.class),
-                        this.client,
-                        mock(EngineService.class),
-                        mock(UserOverridesService.class));
 
         ContentResponse response =
-                this.update(target, "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
+                this.update(
+                        this.actionWith(this.registry(null), Map.of(RULE_ID, true, "r2", true)),
+                        "{\"type\":\"rule\",\"resource\":{\"enabled\":false}}");
 
         Assert.assertEquals(RestStatus.FORBIDDEN, response.getStatus());
         Assert.assertEquals(
                 List.of(
-                        "cluster:admin/wazuh/securityanalytics/rule/write enabled=false",
-                        "cluster:admin/wazuh/securityanalytics/rule/write enabled=true"),
-                sent);
+                        "integrations read",
+                        "registry offset=42",
+                        "sap enabled=false",
+                        "index",
+                        "sap enabled=true",
+                        "registry none"),
+                this.events);
+        verify(this.client).index(indexed.capture(), any(ActionListener.class));
         JsonNode written = MAPPER.readTree(indexed.getValue().source().utf8ToString());
         Assert.assertEquals(42L, written.path("offset").asLong());
         Assert.assertEquals("standard", written.path("space").path("name").asText());
         ObjectNode expected = (ObjectNode) json(STANDARD_RULE_SOURCE).get("document").deepCopy();
         expected.put("enabled", false);
         Assert.assertEquals(expected, written.get("document"));
-        verify(this.client, never())
-                .search(
-                        argThat(
-                                (SearchRequest r) ->
-                                        List.of(r.indices()).contains(".opensearch-sap-detectors-config")),
-                        any(ActionListener.class));
     }
 }

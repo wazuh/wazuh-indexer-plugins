@@ -909,8 +909,10 @@ paths:
           toggled, including the rules of protected integrations. The rest of the rule is kept as CTI
           published it, so it keeps receiving CTI updates, and `enabled: true` gives back the latest version.
           The choice is kept in the user overrides registry and survives content updates, plan changes,
-          snapshot loads and restarts. Disabling the last enabled rule of a running detector is allowed:
-          the detector produces no findings until one of its rules is enabled again.
+          snapshot loads and restarts. The choice is recorded before the rule changes anywhere else; if it
+          cannot be recorded, the request is refused with `500 Internal Server Error` and nothing changes.
+          Disabling the last enabled rule of a Standard integration is rejected with `400 Bad Request`;
+          to silence every rule of an integration, disable the integration instead.
         - `test` and `custom` spaces: rejected with `400 Bad Request`.
       operationId: updateRule
       parameters:
