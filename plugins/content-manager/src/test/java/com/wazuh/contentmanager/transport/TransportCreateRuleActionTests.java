@@ -22,6 +22,7 @@ import org.opensearch.action.ActionType;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.delete.DeleteResponse;
+import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
@@ -310,9 +311,9 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
     }
 
     /**
-     * A user who may write the rule to Security Analytics but not to {@code wazuh-threatintel-rules}
-     * is refused, and the rule Security Analytics already took is deleted again. The delete is sent
-     * as the plugin, since such a user may not hold the delete; the write itself was the caller's.
+     * A create whose content write fails with 403 after Security Analytics took the rule answers 403,
+     * and the rule is deleted from Security Analytics again. The delete is sent as the plugin, since
+     * the caller may not hold the delete; the Security Analytics write itself was the caller's.
      */
     @SuppressWarnings("unchecked")
     public void testRefusedContentWriteDeletesTheRuleFromSecurityAnalyticsAsThePlugin()
@@ -450,6 +451,113 @@ public class TransportCreateRuleActionTests extends OpenSearchTestCase {
             }
             Assert.assertEquals(1, responses.size());
             Assert.assertEquals(RestStatus.CONFLICT, responses.get(0).getStatus());
+        }
+    }
+
+    /**
+     * A rule create reads the content indices and writes the rule to Security Analytics as the
+     * caller, and writes the content indices as the plugin: the rule document and its link in the
+     * integration. The answer reaches the caller in the caller's context.
+     */
+    @SuppressWarnings("unchecked")
+    public void testCreateWritesTheContentIndicesAsThePluginAndTheRestAsTheCaller() throws Exception {
+        TransportCreateRuleActionTests.clearPluginSettingsInstance();
+        PluginSettings.getInstance(
+                Settings.builder().put("plugins.content_manager.engine.mock", false).build());
+        this.stubRuleCreateReads();
+        List<String> reads = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            SearchRequest req = invocation.getArgument(0);
+                            reads.add(
+                                    "search "
+                                            + req.indices()[0]
+                                            + " as "
+                                            + this.threadContext.getTransient("caller"));
+                            long total = Constants.INDEX_POLICIES.equals(req.indices()[0]) ? 1 : 0;
+                            SearchResponse resp = mock(SearchResponse.class);
+                            when(resp.getHits())
+                                    .thenReturn(
+                                            new SearchHits(
+                                                    new SearchHit[0],
+                                                    new TotalHits(total, TotalHits.Relation.EQUAL_TO),
+                                                    0.0f));
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onResponse(resp);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(), any(ActionListener.class));
+        // A mutable integration, so the link reaches its write.
+        GetResponse integration = mock(GetResponse.class);
+        when(integration.isExists()).thenReturn(true);
+        when(integration.getId()).thenReturn("int-1");
+        doAnswer(
+                        invocation -> {
+                            GetRequest req = invocation.getArgument(0);
+                            reads.add("get " + req.index() + " as " + this.threadContext.getTransient("caller"));
+                            Map<String, Object> source = new HashMap<>();
+                            source.put(Constants.KEY_SPACE, new HashMap<>(Map.of(Constants.KEY_NAME, "draft")));
+                            Map<String, Object> document = new HashMap<>();
+                            document.put(
+                                    Constants.KEY_METADATA,
+                                    new HashMap<>(Map.of(Constants.KEY_TITLE, "test-product")));
+                            source.put(Constants.KEY_DOCUMENT, document);
+                            when(integration.getSourceAsMap()).thenReturn(source);
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onResponse(integration);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(), any(ActionListener.class));
+        List<String> contentWrites = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            IndexRequest req = invocation.getArgument(0);
+                            if (req.index().startsWith("wazuh-threatintel-")) {
+                                contentWrites.add(req.index() + " as " + this.threadContext.getTransient("caller"));
+                            }
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onResponse(mock(IndexResponse.class));
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any(ActionListener.class));
+        List<String> sentToSecurityAnalytics = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            ActionType<?> sent = invocation.getArgument(0);
+                            sentToSecurityAnalytics.add(
+                                    sent.name() + " as " + this.threadContext.getTransient("caller"));
+                            invocation.<ActionListener<Object>>getArgument(2).onResponse(null);
+                            return null;
+                        })
+                .when(this.client)
+                .execute(any(ActionType.class), any(), any(ActionListener.class));
+        this.threadContext.putTransient("caller", "the-caller");
+
+        AtomicReference<ContentResponse> response = new AtomicReference<>();
+        AtomicReference<String> answeredAs = new AtomicReference<>();
+        this.action.doExecute(
+                mock(Task.class),
+                new ContentCreateRequest(
+                        RestRequest.Method.POST, RULE_PAYLOAD.getBytes(StandardCharsets.UTF_8), "json"),
+                ActionListener.wrap(
+                        r -> {
+                            response.set(r);
+                            answeredAs.set(this.threadContext.getTransient("caller"));
+                        },
+                        e -> Assert.fail(e.getMessage())));
+
+        Assert.assertEquals(RestStatus.CREATED, response.get().getStatus());
+        Assert.assertEquals("the-caller", answeredAs.get());
+        Assert.assertEquals(
+                List.of(WIndexCustomRuleAction.NAME + " as the-caller"), sentToSecurityAnalytics);
+        Assert.assertEquals(
+                List.of(Constants.INDEX_RULES + " as null", Constants.INDEX_INTEGRATIONS + " as null"),
+                contentWrites);
+        Assert.assertFalse(reads.isEmpty());
+        for (String read : reads) {
+            Assert.assertTrue(read, read.endsWith(" as the-caller"));
         }
     }
 }

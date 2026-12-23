@@ -29,6 +29,7 @@ import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.action.ActionListener;
@@ -47,6 +48,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.PluginContext;
 
 /**
  * Reads and writes the single registry document that holds the user's overrides for a space: the
@@ -133,8 +135,10 @@ public class UserOverridesService {
                                     .apply(UserOverrides.forSpace(registry, spaceName))
                                     .writeInto(registry, spaceName);
 
-                            this.client.index(
-                                    request.source(root.toString(), XContentType.JSON),
+                            request.source(root.toString(), XContentType.JSON);
+                            PluginContext.<IndexResponse>run(
+                                    this.client,
+                                    l -> this.client.index(request, l),
                                     ActionListener.wrap(
                                             indexed -> listener.onResponse(null),
                                             e -> this.onWriteFailure(spaceName, mutator, attempt, e, listener)));

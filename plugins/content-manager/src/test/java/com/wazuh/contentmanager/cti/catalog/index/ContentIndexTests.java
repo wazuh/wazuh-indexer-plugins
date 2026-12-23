@@ -47,6 +47,7 @@ import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.breaker.CircuitBreaker;
@@ -107,6 +108,7 @@ public class ContentIndexTests extends OpenSearchTestCase {
     private AutoCloseable closeable;
     private Client client;
     private ObjectMapper mapper;
+    private ThreadContext threadContext;
 
     @Mock private IndexResponse indexResponse;
     @Mock private GetResponse getResponse;
@@ -115,6 +117,7 @@ public class ContentIndexTests extends OpenSearchTestCase {
     private static final String MAPPINGS_PATH = "/mappings/test-mapping.json";
     // A mappings resource that exists, for the tests that create an index.
     private static final String RULES_MAPPINGS_PATH = "/mappings/cti-rules-mappings.json";
+    private static final String CALLER = "caller";
 
     @Before
     @Override
@@ -122,6 +125,8 @@ public class ContentIndexTests extends OpenSearchTestCase {
         super.setUp();
         this.closeable = MockitoAnnotations.openMocks(this);
         this.client = mock(Client.class, Answers.RETURNS_DEEP_STUBS);
+        this.threadContext = new ThreadContext(Settings.EMPTY);
+        when(this.client.threadPool().getThreadContext()).thenReturn(this.threadContext);
         this.mapper = new ObjectMapper();
 
         Settings settings = Settings.builder().build();
@@ -407,6 +412,72 @@ public class ContentIndexTests extends OpenSearchTestCase {
             Assert.assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, request.getRefreshPolicy());
         }
         Assert.assertEquals(List.of(deleted, failure), outcomes);
+    }
+
+    /**
+     * The document write of a create is sent as the plugin, not as the caller, and its answer reaches
+     * the caller's listener in the caller's context.
+     */
+    @SuppressWarnings("unchecked")
+    public void testCreate_WritesAsThePluginAndAnswersAsTheCaller() throws IOException {
+        List<String> seen = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            seen.add("index:" + this.threadContext.getTransient(CALLER));
+                            invocation
+                                    .<ActionListener<IndexResponse>>getArgument(1)
+                                    .onResponse(this.indexResponse);
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any(ActionListener.class));
+        JsonNode payload =
+                this.mapper.readTree(
+                        "{\"document\":{\"id\":\"an-invented-id\"},\"space\":{\"name\":\"draft\"},"
+                                + "\"hash\":{\"sha256\":\"an-invented-hash\"}}");
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.contentIndex.create(
+                    "an-invented-id",
+                    payload,
+                    ActionListener.wrap(
+                            r -> seen.add("listener:" + this.threadContext.getTransient(CALLER)),
+                            e -> Assert.fail(e.getMessage())));
+        }
+
+        Assert.assertEquals(List.of("index:null", "listener:alice"), seen);
+    }
+
+    /**
+     * The delete is sent as the plugin, not as the caller, and its answer reaches the caller's
+     * listener in the caller's context.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDelete_DeletesAsThePluginAndAnswersAsTheCaller() {
+        List<String> seen = new ArrayList<>();
+        doAnswer(
+                        invocation -> {
+                            seen.add("delete:" + this.threadContext.getTransient(CALLER));
+                            invocation
+                                    .<ActionListener<DeleteResponse>>getArgument(1)
+                                    .onResponse(mock(DeleteResponse.class));
+                            return null;
+                        })
+                .when(this.client)
+                .delete(any(DeleteRequest.class), any(ActionListener.class));
+
+        try (ThreadContext.StoredContext ignored = this.threadContext.stashContext()) {
+            this.threadContext.putTransient(CALLER, "alice");
+            this.contentIndex.delete(
+                    "an-invented-id",
+                    ActionListener.wrap(
+                            r -> seen.add("listener:" + this.threadContext.getTransient(CALLER)),
+                            e -> Assert.fail(e.getMessage())),
+                    WriteRequest.RefreshPolicy.IMMEDIATE);
+        }
+
+        Assert.assertEquals(List.of("delete:null", "listener:alice"), seen);
     }
 
     /** Test exists method when document exists. */

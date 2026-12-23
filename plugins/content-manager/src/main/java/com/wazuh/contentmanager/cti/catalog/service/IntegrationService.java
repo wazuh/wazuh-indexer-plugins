@@ -22,9 +22,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.delete.DeleteRequest;
+import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.WriteRequest;
@@ -47,6 +49,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.PluginContext;
 
 /**
  * Service for managing integration relationships with resources. Handles linking and unlinking
@@ -166,11 +169,14 @@ public class IntegrationService {
         source.put(Constants.KEY_HASH, hashMap);
         source.put(Constants.KEY_DOCUMENT, document);
 
-        this.client.index(
+        IndexRequest request =
                 new IndexRequest(Constants.INDEX_INTEGRATIONS)
                         .id(id)
                         .source(source)
-                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE),
+                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        PluginContext.<IndexResponse>run(
+                this.client,
+                l -> this.client.index(request, l),
                 ActionListener.wrap(indexResponse -> listener.onResponse(null), listener::onFailure));
     }
 
@@ -250,7 +256,7 @@ public class IntegrationService {
                                         .setIfPrimaryTerm(primaryTerm)
                                         .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
 
-                        this.client.index(indexRequest).actionGet();
+                        PluginContext.call(this.client, () -> this.client.index(indexRequest).actionGet());
                         success = true;
                         break;
 
@@ -379,9 +385,12 @@ public class IntegrationService {
      * @param listener notified once the document has been deleted.
      */
     public void deleteIntegrationDocAsync(String integrationId, ActionListener<Void> listener) {
-        this.client.delete(
+        DeleteRequest request =
                 new DeleteRequest(Constants.INDEX_INTEGRATIONS, integrationId)
-                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE),
+                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        PluginContext.<DeleteResponse>run(
+                this.client,
+                l -> this.client.delete(request, l),
                 ActionListener.wrap(response -> listener.onResponse(null), listener::onFailure));
     }
 

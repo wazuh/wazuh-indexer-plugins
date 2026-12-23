@@ -27,10 +27,12 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.bulk.BulkRequest;
+import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.GroupedActionListener;
@@ -60,6 +62,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.PluginContext;
 import com.wazuh.contentmanager.utils.TransientFailures;
 
 /** Service for retrieving resource information based on their Space. */
@@ -153,8 +156,9 @@ public class SpaceService {
                                 return;
                             }
                             bulkRequest.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-                            this.client.bulk(
-                                    bulkRequest,
+                            PluginContext.<BulkResponse>run(
+                                    this.client,
+                                    l -> this.client.bulk(bulkRequest, l),
                                     ActionListener.wrap(
                                             bulkResponse -> {
                                                 if (bulkResponse.hasFailures()) {
@@ -298,8 +302,9 @@ public class SpaceService {
                             .opType(DocWriteRequest.OpType.CREATE)
                             .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
 
-            this.client.index(
-                    request,
+            PluginContext.<IndexResponse>run(
+                    this.client,
+                    l -> this.client.index(request, l),
                     ActionListener.wrap(
                             indexResponse -> {
                                 log.info(Constants.I_LOG_SPACE_INITIALIZED, spaceName);
@@ -898,8 +903,9 @@ public class SpaceService {
                                     return;
                                 }
                                 bulkRequest.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-                                this.client.bulk(
-                                        bulkRequest,
+                                PluginContext.<BulkResponse>run(
+                                        this.client,
+                                        l -> this.client.bulk(bulkRequest, l),
                                         ActionListener.wrap(
                                                 response -> {
                                                     if (response.hasFailures()) {
@@ -960,8 +966,9 @@ public class SpaceService {
                                 return;
                             }
                             bulkRequest.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-                            this.client.bulk(
-                                    bulkRequest,
+                            PluginContext.<BulkResponse>run(
+                                    this.client,
+                                    l -> this.client.bulk(bulkRequest, l),
                                     ActionListener.wrap(
                                             response -> {
                                                 if (response.hasFailures()) {
@@ -1517,8 +1524,9 @@ public class SpaceService {
             return;
         }
         bulkUpdateRequest.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-        this.client.bulk(
-                bulkUpdateRequest,
+        PluginContext.<BulkResponse>run(
+                this.client,
+                l -> this.client.bulk(bulkUpdateRequest, l),
                 ActionListener.wrap(
                         bulkResponse -> {
                             if (bulkResponse.hasFailures()) {

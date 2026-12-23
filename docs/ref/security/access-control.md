@@ -87,8 +87,7 @@ Where such an index has to be touched while serving a user request — the resou
 taken and released inside a create request — the plugin stashes the caller's identity for the
 duration of that operation, so it is authorized as the plugin and not as the user. This is what keeps
 these indices out of every role, including custom roles that hold only `plugin:content_manager/*`
-permissions. The stash is scoped to the internal index: the content operation the request came for is
-still authorized against the user's own index permissions on `wazuh-threatintel-*`.
+permissions. The stash is scoped to the internal index. The content operation the request came for reads `wazuh-threatintel-*` with the user's own index permissions, and writes to it with the plugin's permissions once the request is authorized for its Content Manager action — see [What a role built from these groups also needs](./permissions.md#what-a-role-built-from-these-groups-also-needs).
 
 `.wazuh-internal-state` is deliberately not in this list. It is also written by the plugins in their
 own context, but it is additionally declared as a security-plugin system index

@@ -88,6 +88,7 @@ import com.wazuh.contentmanager.cti.catalog.utils.JsonPatch;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.PluginContext;
 import com.wazuh.contentmanager.utils.YamlUtils;
 
 /**
@@ -577,7 +578,7 @@ public class ContentIndex {
             JsonNode payload,
             ActionListener<IndexResponse> listener,
             WriteRequest.RefreshPolicy refreshPolicy) {
-        IndexRequest request;
+        final IndexRequest request;
         try {
             request =
                     new IndexRequest(this.getWriteIndex())
@@ -588,7 +589,7 @@ public class ContentIndex {
             listener.onFailure(e);
             return;
         }
-        this.client.index(request, listener);
+        PluginContext.run(this.client, l -> this.client.index(request, l), listener);
     }
 
     /**
@@ -1007,8 +1008,9 @@ public class ContentIndex {
             String id,
             ActionListener<DeleteResponse> listener,
             WriteRequest.RefreshPolicy refreshPolicy) {
-        this.client.delete(
-                new DeleteRequest(this.getWriteIndex(), id).setRefreshPolicy(refreshPolicy), listener);
+        DeleteRequest request =
+                new DeleteRequest(this.getWriteIndex(), id).setRefreshPolicy(refreshPolicy);
+        PluginContext.run(this.client, l -> this.client.delete(request, l), listener);
     }
 
     /**

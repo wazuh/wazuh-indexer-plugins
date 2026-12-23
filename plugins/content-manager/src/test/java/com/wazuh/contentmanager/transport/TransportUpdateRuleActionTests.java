@@ -229,9 +229,9 @@ public class TransportUpdateRuleActionTests extends OpenSearchTestCase {
     }
 
     /**
-     * A user who may write the rule to Security Analytics but not to {@code wazuh-threatintel-rules}
-     * is refused, and Security Analytics gets back the version the content still holds. The restore
-     * is sent as the plugin; the update itself was the caller's.
+     * An update whose content write fails with 403 after Security Analytics took the new version
+     * answers 403, and Security Analytics gets back the version the content still holds. The restore
+     * is sent as the plugin; the Security Analytics update itself was the caller's.
      */
     @SuppressWarnings("unchecked")
     public void testRefusedContentWriteRestoresTheStoredRuleAsThePlugin() throws Exception {

@@ -27,6 +27,7 @@ import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.Randomness;
@@ -53,6 +54,7 @@ import java.util.function.Supplier;
 import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.PluginContext;
 
 /**
  * Adds a resource id to, or removes one from, one of the id lists of a space's policy: {@code
@@ -65,7 +67,8 @@ import com.wazuh.contentmanager.utils.Constants;
  * <ul>
  *   <li>Within a node, the changes to one space's policy run one at a time, in arrival order. A
  *       burst of concurrent requests therefore causes no conflicts among themselves, however many
- *       there are. Each change still runs with its own request's thread context.
+ *       there are. Each change still reads the policy with its own request's thread context, and
+ *       writes it as the plugin.
  *   <li>Across nodes, and against the other writers of the policy document (the space hash update,
  *       for one), the policy is written with the {@code ifSeqNo}/{@code ifPrimaryTerm} it was read
  *       with, as in {@code UserOverridesService}. A version conflict re-reads it and applies the
@@ -240,10 +243,10 @@ final class PolicyDocumentWriter {
      * moves on as soon as the change is written or has failed, before {@code listener} is notified.
      *
      * <p>A queued change is started from inside the completion callback of the change before it, so
-     * it would otherwise run with that other request's thread context: its reads and its policy write
-     * would be authorized and audited as the previous request's user. The caller's context is
-     * therefore captured here and restored around the start of the change; every request it sends
-     * from there on carries that context.
+     * it would otherwise run with that other request's thread context: its reads would be authorized
+     * and audited as the previous request's user. The caller's context is therefore captured here and
+     * restored around the start of the change; every read it sends from there on, a retry's included,
+     * carries that context. Its policy write is sent as the plugin.
      */
     private static void submit(
             Client client, Target target, Predicate<ObjectNode> mutator, ActionListener<Void> listener) {
@@ -390,8 +393,9 @@ final class PolicyDocumentWriter {
                         .setIfSeqNo(policy.getSeqNo())
                         .setIfPrimaryTerm(policy.getPrimaryTerm());
 
-        client.index(
-                request,
+        PluginContext.<IndexResponse>run(
+                client,
+                l -> client.index(request, l),
                 ActionListener.wrap(
                         indexed -> listener.onResponse(null),
                         e -> {
