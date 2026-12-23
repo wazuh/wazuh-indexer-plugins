@@ -16,6 +16,7 @@
  */
 package com.wazuh.contentmanager.cti.catalog.service;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.transport.client.Client;
@@ -36,6 +37,7 @@ import com.wazuh.contentmanager.cti.catalog.model.RemoteConsumer;
 import com.wazuh.contentmanager.cti.console.service.TokenExchangeServiceImpl;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.TransientFailures;
 
 /**
  * Replaces the content of consumers through a blue/green swap. The new content of each consumer is
@@ -99,8 +101,16 @@ public class ShadowSwapService {
                     requests.add(request);
                 }
             } catch (Exception e) {
-                log.warn(Constants.W_LOG_SWAP_DECISION_FAILED, consumer.getConsumerType(), e.getMessage());
-                pass.recordSwapOutcome(consumer.getConsumerType(), SyncPass.SwapOutcome.HELD);
+                log.log(
+                        TransientFailures.levelFor(e, Level.WARN),
+                        Constants.W_LOG_SWAP_DECISION_FAILED,
+                        consumer.getConsumerType(),
+                        e.getMessage());
+                if (TransientFailures.clearsOnItsOwn(e)) {
+                    pass.holdUnavailable(consumer.getConsumerType(), e.toString());
+                } else {
+                    pass.recordSwapOutcome(consumer.getConsumerType(), SyncPass.SwapOutcome.HELD);
+                }
                 undecided.add(consumer.getConsumerType());
             }
         }

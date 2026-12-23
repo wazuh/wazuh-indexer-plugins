@@ -68,14 +68,20 @@ class InMemoryConsumersIndex extends ConsumersIndex {
     /** Whether single-document writes fail. */
     boolean writesFail;
 
+    /** When set, single-document writes that leave the consumer ready throw it. */
+    RuntimeException readyWriteFailure;
+
     /** Every time recorded as the last check of the CTI catalog, in order. */
     final List<Instant> catalogChecks = new ArrayList<>();
 
-    /** Whether recording the last check of the CTI catalog fails. */
-    boolean catalogCheckFails;
+    /** When set, recording the last check of the CTI catalog throws it. */
+    RuntimeException catalogCheckFailure;
 
     /** The consumer types whose document cannot be read while the others can. */
     final Set<String> unreadable = new HashSet<>();
+
+    /** When set, every read throws it. */
+    RuntimeException readFailure;
 
     /** When set, every write is also appended here, to order writes against other events. */
     List<String> events;
@@ -106,6 +112,9 @@ class InMemoryConsumersIndex extends ConsumersIndex {
         if (this.writesFail) {
             throw new IllegalStateException("write of [" + consumer.getType() + "] failed");
         }
+        if (this.readyWriteFailure != null && consumer.getStatus() == LocalConsumer.Status.READY) {
+            throw this.readyWriteFailure;
+        }
         this.documents.put(consumer.getType(), consumer);
         this.writes.add(new Write(false, List.of(consumer)));
         if (this.events != null) {
@@ -130,8 +139,8 @@ class InMemoryConsumersIndex extends ConsumersIndex {
 
     @Override
     public IndexResponse setLastCheckedAt(Instant checkedAt) {
-        if (this.catalogCheckFails) {
-            throw new IllegalStateException("write of [" + CATALOG_ID + "] failed");
+        if (this.catalogCheckFailure != null) {
+            throw this.catalogCheckFailure;
         }
         this.catalogChecks.add(checkedAt);
         return null;
@@ -157,6 +166,9 @@ class InMemoryConsumersIndex extends ConsumersIndex {
     public GetResponse getConsumer(String type) {
         if (this.readsFail) {
             throw new IllegalStateException("Index not ready");
+        }
+        if (this.readFailure != null) {
+            throw this.readFailure;
         }
         if (this.unreadable.contains(type)) {
             throw new IllegalStateException("No shard copy available for document [" + type + "]");

@@ -62,6 +62,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
 import com.wazuh.contentmanager.utils.PluginContext;
 import com.wazuh.contentmanager.utils.TransientFailures;
 
@@ -231,6 +232,18 @@ public class SpaceService {
     }
 
     /**
+     * Returns the level for a space that could not be written. The next start writes the default
+     * policies again, so when this node is stopping nothing is lost. Metadata kept from a reset is:
+     * the next start does not have it and writes the default one.
+     *
+     * @param preservedMetadata The metadata the write carried, or {@code null} for the default.
+     * @return the level to log the failure at.
+     */
+    private static Level initializeFailureLevel(Map<String, Object> preservedMetadata) {
+        return preservedMetadata == null ? NodeShutdown.levelFor(Level.ERROR) : Level.ERROR;
+    }
+
+    /**
      * Same as {@link #initializeSpace(String, String, ActionListener)}, but keeps the given metadata
      * block (title, author, description, references, documentation, …) on the re-seeded policy
      * instead of the default. The full space reset uses this so a reset does not wipe the space's own
@@ -325,11 +338,19 @@ public class SpaceService {
                                                             r -> listener.onResponse(null), re -> listener.onResponse(null)));
                                     return;
                                 }
-                                log.error(Constants.E_LOG_INITIALIZE_SPACE_FAILED, spaceName, e.getMessage());
+                                log.log(
+                                        initializeFailureLevel(preservedMetadata),
+                                        Constants.E_LOG_INITIALIZE_SPACE_FAILED,
+                                        spaceName,
+                                        e.getMessage());
                                 listener.onResponse(null);
                             }));
         } catch (Exception e) {
-            log.error(Constants.E_LOG_INITIALIZE_SPACE_FAILED, spaceName, e.getMessage());
+            log.log(
+                    initializeFailureLevel(preservedMetadata),
+                    Constants.E_LOG_INITIALIZE_SPACE_FAILED,
+                    spaceName,
+                    e.getMessage());
             listener.onResponse(null);
         }
     }
@@ -1254,12 +1275,20 @@ public class SpaceService {
                                     ActionListener.wrap(
                                             v -> executeBulkUpdateAsync(bulkUpdateRequest, changedSpaces, listener),
                                             e -> {
-                                                log.error(Constants.E_LOG_CALCULATE_HASHES_FAILED, e.getMessage(), e);
+                                                log.log(
+                                                        NodeShutdown.levelFor(Level.ERROR),
+                                                        Constants.E_LOG_CALCULATE_HASHES_FAILED,
+                                                        e.getMessage(),
+                                                        e);
                                                 listener.onResponse(changedSpaces);
                                             }));
                         },
                         e -> {
-                            log.error(Constants.E_LOG_CALCULATE_HASHES_FAILED, e.getMessage(), e);
+                            log.log(
+                                    NodeShutdown.levelFor(Level.ERROR),
+                                    Constants.E_LOG_CALCULATE_HASHES_FAILED,
+                                    e.getMessage(),
+                                    e);
                             listener.onResponse(new HashSet<>());
                         }));
     }
@@ -1530,8 +1559,10 @@ public class SpaceService {
                 ActionListener.wrap(
                         bulkResponse -> {
                             if (bulkResponse.hasFailures()) {
-                                log.error(
-                                        Constants.E_LOG_BULK_UPDATE_HASHES_FAILED, bulkResponse.buildFailureMessage());
+                                log.log(
+                                        NodeShutdown.levelFor(Level.ERROR),
+                                        Constants.E_LOG_BULK_UPDATE_HASHES_FAILED,
+                                        bulkResponse.buildFailureMessage());
                             }
                             if (!changedSpaces.isEmpty()) {
                                 log.info(Constants.I_LOG_CONTENT_HASH_CHANGED, changedSpaces);
@@ -1539,7 +1570,11 @@ public class SpaceService {
                             listener.onResponse(changedSpaces);
                         },
                         e -> {
-                            log.error(Constants.E_LOG_CALCULATE_HASHES_FAILED, e.getMessage(), e);
+                            log.log(
+                                    NodeShutdown.levelFor(Level.ERROR),
+                                    Constants.E_LOG_CALCULATE_HASHES_FAILED,
+                                    e.getMessage(),
+                                    e);
                             listener.onResponse(changedSpaces);
                         }));
     }

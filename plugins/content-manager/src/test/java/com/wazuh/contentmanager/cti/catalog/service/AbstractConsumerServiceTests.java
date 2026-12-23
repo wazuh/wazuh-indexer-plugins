@@ -19,8 +19,12 @@ package com.wazuh.contentmanager.cti.catalog.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import org.apache.logging.log4j.Level;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.NodeNotConnectedException;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
 import org.junit.Before;
@@ -39,6 +43,9 @@ import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
 import com.wazuh.contentmanager.cti.catalog.model.RemoteConsumer;
 import com.wazuh.contentmanager.cti.console.model.Plan;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
+import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.NodeShutdownTests;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -622,12 +629,45 @@ public class AbstractConsumerServiceTests extends OpenSearchTestCase {
     /** A check that cannot be recorded does not stop the pass. */
     public void testUnrecordedCheckDoesNotStopThePass() {
         this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1000, 1000));
-        this.consumersIndex.catalogCheckFails = true;
+        this.consumersIndex.catalogCheckFailure = new IllegalStateException("boom");
         this.consumer.setRemote(remote("open-iocs", 1150, 900));
 
         assertFalse(this.consumer.synchronize(SyncPass.withPlan(null)));
 
         assertEquals("ready 1150/1150", state(this.consumersIndex.documents.get(IOCS)));
+    }
+
+    /**
+     * A check that cannot be recorded because this node is stopping, or because another one is away,
+     * is not a warning: the next pass that reaches the catalog records its own. Another failure still
+     * is. The pass goes on in every case.
+     */
+    public void testUnrecordedCheckIsAWarningOnlyForARealFailure() {
+        RuntimeException real = new IllegalStateException("boom");
+        assertEquals(0, this.warningsOfUnrecordedCheck(new NodeClosedException((DiscoveryNode) null)));
+        assertEquals(
+                0,
+                this.warningsOfUnrecordedCheck(new NodeNotConnectedException(null, "Node not connected")));
+        assertEquals(1, this.warningsOfUnrecordedCheck(real));
+
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(0, this.warningsOfUnrecordedCheck(real));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+    }
+
+    /** Runs a pass whose check of the catalog cannot be recorded and counts its warnings. */
+    private long warningsOfUnrecordedCheck(RuntimeException failure) {
+        this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1150, 1150));
+        this.consumersIndex.catalogCheckFailure = failure;
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+        try (CapturingAppender appender = CapturingAppender.attach(AbstractConsumerService.class)) {
+            assertFalse(this.consumer.synchronize(SyncPass.withPlan(null)));
+            assertEquals("ready 1150/1150", state(this.consumersIndex.documents.get(IOCS)));
+            return appender.count(Level.WARN);
+        }
     }
 
     /** Asserts that a recorded time is in milliseconds, at or after {@code start}, and not ahead. */
@@ -730,5 +770,115 @@ public class AbstractConsumerServiceTests extends OpenSearchTestCase {
         ObjectNode plan = mapper.createObjectNode().put("name", "Pro").put("is_public", false);
         plan.putArray("features").addObject().put("type", IOCS).put("resource", PRO_IOCS);
         return mapper.convertValue(plan, Plan.class);
+    }
+
+    /**
+     * When a peer that is away holds the consumer document, the pass ends before it changes anything:
+     * no snapshot, no update, no write. It asks for a retry that can wait (wazuh-indexer#2232).
+     */
+    public void testUnavailableConsumerDocumentEndsThePassUntouched() throws Exception {
+        this.placeSnapshotFile();
+        this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1000, 1000));
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+        when(this.consumer.consumerService.getLocalConsumer())
+                .thenThrow(
+                        new LocalConsumerUnavailableException(
+                                IOCS, new NodeNotConnectedException(null, "Node not connected")));
+
+        assertTrue(this.consumer.synchronize(SyncPass.withPlan(null)));
+
+        assertTrue(this.consumer.isRetryDeferred());
+        assertTrue(this.events.isEmpty());
+        assertTrue(this.consumersIndex.writes.isEmpty());
+
+        // The next pass finds the document again and applies just the changes.
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+        assertFalse(this.consumer.synchronize(SyncPass.withPlan(null)));
+        assertFalse(this.consumer.isRetryDeferred());
+        assertEquals(List.of("update iocs 1000->1150", "post-sync iocs updated=true"), this.events);
+    }
+
+    /**
+     * A finished pass whose last status write met a peer that is away asks for a retry that can wait,
+     * so the consumer does not read as running until the next scheduled run. Another failure of that
+     * write is still a warning and asks for nothing.
+     */
+    public void testReadyStatusNotWritten() {
+        this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1150, 1150));
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+
+        try (CapturingAppender appender = CapturingAppender.attach(AbstractConsumerService.class)) {
+            this.consumersIndex.readyWriteFailure =
+                    new NodeNotConnectedException(null, "Node not connected");
+            assertTrue(this.consumer.synchronize(SyncPass.withPlan(null)));
+            assertTrue(this.consumer.isRetryDeferred());
+            assertEquals(0, appender.count(Level.WARN));
+
+            this.consumersIndex.readyWriteFailure = new IllegalStateException("boom");
+            assertFalse(this.consumer.synchronize(SyncPass.withPlan(null)));
+            assertEquals(1, appender.count(Level.WARN));
+        }
+    }
+
+    /** A pass cut in two places keeps both causes: only the last warning shows them. */
+    public void testDeferredRetryKeepsEveryCause() {
+        this.consumer.requestDeferredRetry("first");
+        this.consumer.requestDeferredRetry("second");
+
+        assertEquals("first; second", this.consumer.deferredRetryCause());
+    }
+
+    /** An unreachable feed needs the immediate retry, whatever else can wait. */
+    public void testImmediateRetryWinsOverADeferredOne() {
+        this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1150, 1150));
+        this.consumer.customCatalogUri = resource("open-iocs");
+        this.consumer.setRemote(null);
+        this.consumersIndex.readyWriteFailure =
+                new NodeNotConnectedException(null, "Node not connected");
+
+        assertTrue(this.consumer.synchronize(SyncPass.withPlan(null)));
+        assertFalse(this.consumer.isRetryDeferred());
+        // The job still learns that the other kind is needed too.
+        assertNotNull(this.consumer.deferredRetryCause());
+    }
+
+    /**
+     * A swap whose pass was cut before it could record when the content changed leaves that to the
+     * next pass, although that one changes nothing itself.
+     */
+    public void testUpdateTimeOfASwapCutByAnUnavailableDocument() throws Exception {
+        this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1150, 1150));
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+        when(this.consumer.consumerService.getLocalConsumer())
+                .thenThrow(
+                        new LocalConsumerUnavailableException(
+                                IOCS, new NodeNotConnectedException(null, "Node not connected")));
+        SyncPass swapped = SyncPass.withPlan(null);
+        swapped.recordSwapOutcome(IOCS, SyncPass.SwapOutcome.SWAPPED);
+        assertTrue(this.consumer.synchronize(swapped));
+        assertTrue(this.consumer.deferredRetryCause().contains("Node not connected"));
+
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+        assertFalse(this.consumer.synchronize(SyncPass.withPlan(null)));
+        assertNull(this.consumer.deferredRetryCause());
+        this.consumer.setRemote(remote("open-iocs", 1150, 900));
+        assertFalse(this.consumer.synchronize(SyncPass.withPlan(null)));
+        assertEquals(
+                List.of("post-sync iocs updated=true", "post-sync iocs updated=false"), this.events);
+    }
+
+    /** Pending phases that cannot be written are a warning only for a real failure. */
+    public void testPendingPhasesNotWritten() {
+        this.consumersIndex.put(document(OPEN_IOCS, LocalConsumer.Status.READY, 1150, 1150));
+        try (CapturingAppender appender = CapturingAppender.attach(AbstractConsumerService.class)) {
+            this.consumersIndex.readyWriteFailure =
+                    new RuntimeException(new NodeClosedException((DiscoveryNode) null));
+            this.consumer.setPendingSyncPhases(List.of("first"));
+            assertEquals(0, appender.count(Level.WARN));
+
+            this.consumersIndex.readyWriteFailure = new IllegalStateException("boom");
+            this.consumer.setPendingSyncPhases(List.of("first"));
+            assertEquals(1, appender.count(Level.WARN));
+        }
     }
 }

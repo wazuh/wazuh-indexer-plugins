@@ -16,6 +16,7 @@
  */
 package com.wazuh.contentmanager.cti.catalog.service;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TotalHits;
@@ -49,6 +50,7 @@ import java.util.function.Consumer;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.TransientFailures;
 
 /**
  * Removes from Security Analytics the standard integrations, rules and detectors that CTI no longer
@@ -206,16 +208,29 @@ class StandardSpaceReconciler {
      * @param deletedDetectors how many detectors were deleted.
      * @param deletedRules how many rules were deleted.
      * @param deletedIntegrations how many integrations were deleted.
+     * @param compared whether both sides were read and compared.
+     * @param unavailableCause what failed when a node or shard that is not available cut the read,
+     *     {@code null} otherwise.
      */
     record Result(
             Set<String> pending,
             int deletedDetectors,
             int deletedRules,
             int deletedIntegrations,
-            boolean compared) {
+            boolean compared,
+            String unavailableCause) {
 
         private static final Result NOTHING = new Result(Collections.emptySet(), 0, 0, 0, true);
         private static final Result ABSTAINED = new Result(Collections.emptySet(), 0, 0, 0, false);
+
+        Result(
+                Set<String> pending,
+                int deletedDetectors,
+                int deletedRules,
+                int deletedIntegrations,
+                boolean compared) {
+            this(pending, deletedDetectors, deletedRules, deletedIntegrations, compared, null);
+        }
 
         /** Both sides were read and compared, and there was nothing left over. */
         static Result nothing() {
@@ -229,6 +244,20 @@ class StandardSpaceReconciler {
          */
         static Result abstained() {
             return ABSTAINED;
+        }
+
+        /**
+         * Abstained because a node or shard is not available. The read logs it at debug, so the caller
+         * asks for a deferred retry, which ends in a warning if the shard does not come back.
+         *
+         * @param cause what failed, for that warning.
+         */
+        static Result unavailable(String cause) {
+            return new Result(Collections.emptySet(), 0, 0, 0, false, cause);
+        }
+
+        boolean isUnavailable() {
+            return this.unavailableCause != null;
         }
 
         boolean deletedAnything() {
@@ -249,8 +278,14 @@ class StandardSpaceReconciler {
         } catch (Exception e) {
             // Never read a failure as "the content is gone, delete everything". The cause goes in
             // because the message alone is often just "all shards failed".
-            log.warn(Constants.W_LOG_SAP_RECONCILE_READ_FAILED, e.getMessage(), e);
-            return Result.abstained();
+            log.log(
+                    TransientFailures.levelFor(e, Level.WARN),
+                    Constants.W_LOG_SAP_RECONCILE_READ_FAILED,
+                    e.getMessage(),
+                    e);
+            return TransientFailures.clearsOnItsOwn(e)
+                    ? Result.unavailable(e.toString())
+                    : Result.abstained();
         }
 
         if (inventory.contentRules().isEmpty()) {

@@ -77,6 +77,7 @@ public final class SyncPass {
     private final boolean offline;
 
     private final Map<String, SwapOutcome> swapOutcomes = new HashMap<>();
+    private final Map<String, String> unavailableConsumers = new HashMap<>();
     private final Map<String, AbstractConsumerService.ContentSource> contentSources = new HashMap<>();
 
     private SyncPass(Plan plan, boolean tokenRejected, CtiConsoleUnavailableException planFailure) {
@@ -223,6 +224,29 @@ public final class SyncPass {
      */
     void recordSwapOutcome(String consumerType, SwapOutcome outcome) {
         this.swapOutcomes.put(consumerType, outcome);
+    }
+
+    /**
+     * Leaves a consumer untouched in this pass because a node or shard that is not available for now
+     * made it impossible to determine whether the consumer changes data source.
+     *
+     * @param consumerType the consumer type.
+     * @param cause what failed.
+     */
+    void holdUnavailable(String consumerType, String cause) {
+        this.recordSwapOutcome(consumerType, SwapOutcome.HELD);
+        this.unavailableConsumers.put(consumerType, cause);
+    }
+
+    /**
+     * Returns why a consumer is on hold, if it is only because of {@link #holdUnavailable(String,
+     * String)}. Its retry can wait then.
+     *
+     * @param consumerType the consumer type.
+     * @return what failed, or {@code null} if it is not on hold for that.
+     */
+    String unavailableCause(String consumerType) {
+        return this.unavailableConsumers.get(consumerType);
     }
 
     /**

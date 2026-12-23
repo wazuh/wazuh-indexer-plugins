@@ -62,6 +62,7 @@ import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.TransientFailures;
 
 /**
  * Handles synchronization logic for the IOC consumer. Processes IOCs and handles post-sync
@@ -127,6 +128,9 @@ public class ConsumerIocService extends AbstractConsumerService {
      * {@link #PHASE_IOC_LOAD} as pending, so a failure leaves it there for the next pass, and only a
      * completed load clears it.
      *
+     * <p>A failure that clears on its own, such as a peer node restarting, is logged at debug and
+     * retried after a delay: an immediate retry would meet the same peer still away.
+     *
      * @param isUpdated True if the content changed in this pass.
      */
     @Override
@@ -138,9 +142,14 @@ public class ConsumerIocService extends AbstractConsumerService {
         try {
             this.loadIocs();
         } catch (Exception e) {
-            Level level = NodeShutdown.levelFor(e, Level.ERROR);
-            log.log(level, Constants.E_LOG_IOC_LOAD_FAILED, e.getMessage(), e);
-            if (level == Level.ERROR) {
+            log.log(
+                    TransientFailures.levelFor(e, Level.ERROR),
+                    Constants.E_LOG_IOC_LOAD_FAILED,
+                    e.getMessage(),
+                    e);
+            if (TransientFailures.clearsOnItsOwn(e)) {
+                this.requestDeferredRetry(e.toString());
+            } else {
                 this.requestImmediateRetry();
             }
             return;

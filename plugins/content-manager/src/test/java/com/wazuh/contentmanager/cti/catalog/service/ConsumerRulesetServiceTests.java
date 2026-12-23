@@ -25,11 +25,14 @@ import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequestBu
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.admin.indices.resolve.ResolveIndexAction;
 import org.opensearch.action.get.GetResponse;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.action.ActionFuture;
+import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.env.Environment;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
@@ -54,6 +57,8 @@ import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.NodeShutdownTests;
 import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -1681,6 +1686,48 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
     }
 
     /**
+     * A reconciliation cut by a node or shard that is not available is logged at debug, so it asks
+     * for a deferred retry: if the shard never comes back, those retries end in a warning.
+     */
+    @SuppressWarnings("unchecked")
+    public void testSynchronize_unavailableReconciliationRequestsDeferredRetry() throws Exception {
+        this.mockExistingConsumerDoc(List.of());
+        this.mockIndexResolution(name -> false);
+
+        ConsumerRulesetService svc =
+                new ConsumerRulesetService(
+                        this.client,
+                        this.consumersIndex,
+                        this.environment,
+                        this.spaceService,
+                        this.securityAnalyticsService,
+                        this.userOverridesService);
+        svc.setStandardSpaceReconciler(
+                new RecordingReconciler(
+                        List.of(StandardSpaceReconciler.Result.unavailable("Node not connected")), null));
+
+        ConsumerService consumerService = mock(ConsumerService.class);
+        when(consumerService.getLocalConsumer())
+                .thenReturn(
+                        new LocalConsumer(
+                                "ctx",
+                                "name",
+                                "cti:catalog:consumer:ruleset",
+                                "",
+                                true,
+                                LocalConsumer.Status.READY,
+                                100L,
+                                100L,
+                                List.of()));
+        svc.setConsumerService(consumerService);
+
+        Assert.assertTrue(svc.synchronize());
+        Assert.assertTrue(svc.isRetryDeferred());
+        Assert.assertTrue(
+                svc.deferredRetryCause(), svc.deferredRetryCause().endsWith("Node not connected"));
+    }
+
+    /**
      * A reconciliation that could not delete everything asks the sync job for its one immediate
      * retry, rather than leaving the resource behind for a full sync interval -- 60 minutes by
      * default. Same reasoning as the pending phases, and what the reviewer asked for on #1773.
@@ -1753,5 +1800,150 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
         svc.setConsumerService(consumerService);
 
         Assert.assertFalse(svc.synchronize());
+    }
+
+    // --- The node stops during the pass -----------------------------------------------------
+
+    /**
+     * A pass the node stop cuts while it sends the detectors logs no error or warning
+     * (wazuh-indexer#2249). The same failure on a running node is still reported and retried.
+     */
+    public void testSynchronize_nodeStopsDuringThePass() throws Exception {
+        ConsumerRulesetService running = this.serviceWithOneDetector(this.failingSapService());
+        try (CapturingAppender logs = CapturingAppender.attach(ConsumerRulesetService.class)) {
+            Assert.assertTrue(running.synchronize(SyncPass.withPlan(null)));
+            Assert.assertEquals(2, logs.count(Level.ERROR));
+        }
+
+        AbstractLifecycleComponent clusterService = NodeShutdownTests.idleComponent();
+        NodeShutdown.watch(clusterService);
+        clusterService.start();
+        try (CapturingAppender logs = CapturingAppender.attach(ConsumerRulesetService.class)) {
+            SecurityAnalyticsServiceImpl sapServiceImpl = mock(SecurityAnalyticsServiceImpl.class);
+            doAnswer(
+                            invocation -> {
+                                clusterService.stop();
+                                invocation
+                                        .<ActionListener<Object>>getArgument(4)
+                                        .onFailure(new NodeClosedException((DiscoveryNode) null));
+                                return null;
+                            })
+                    .when(sapServiceImpl)
+                    .upsertDetectorAsync(any(), anyBoolean(), any(), any(), any());
+            ConsumerRulesetService stopping = this.serviceWithOneDetector(sapServiceImpl);
+            stopping.onSyncComplete(false);
+
+            Assert.assertEquals(List.of(), logs.messages(Level.ERROR));
+            Assert.assertEquals(List.of(), logs.messages(Level.WARN));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+    }
+
+    /**
+     * A pass the node stop cuts leaves the pending phases as recorded before the content changed,
+     * even if it saw none of them fail, so the next start redoes them.
+     */
+    public void testOnSyncComplete_nodeStopsDuringThePass_keepsThePhasesPending() throws Exception {
+        AbstractLifecycleComponent clusterService = NodeShutdownTests.idleComponent();
+        NodeShutdown.watch(clusterService);
+        clusterService.start();
+        List<String> order = new ArrayList<>();
+        this.mockExistingConsumerDoc(List.of("integrations", "rules", "detectors"));
+        this.mockIndexResolution(name -> false);
+        SpaceService spaceService = this.stubSpaceServiceRecording(order);
+        doAnswer(
+                        invocation -> {
+                            clusterService.stop();
+                            invocation
+                                    .<ActionListener<Set<String>>>getArgument(1)
+                                    .onResponse(Collections.emptySet());
+                            return null;
+                        })
+                .when(spaceService)
+                .calculateAndUpdate(any(), any());
+        try {
+            this.synchronizerWith(spaceService, this.stubOverridesServiceRecording(order))
+                    .onSyncComplete(false);
+
+            verify(this.consumersIndex, never()).setConsumer(any());
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+    }
+
+    /**
+     * Overrides that could not be applied are an error unless this node is stopping: with a peer away
+     * the pass goes on without them, and nothing applies them until the content changes again.
+     */
+    public void testOnSyncComplete_overridesNotAppliedIsAnErrorUnlessTheNodeStops() throws Exception {
+        this.mockIndexResolution(name -> false);
+        this.mockResourcesBySpace(Constants.INDEX_INTEGRATIONS, Collections.emptyMap());
+        this.mockResourcesBySpace(Constants.INDEX_RULES, Collections.emptyMap());
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<Void>>getArgument(1)
+                                    .onFailure(new NodeClosedException((DiscoveryNode) null));
+                            return null;
+                        })
+                .when(this.userOverridesService)
+                .apply(any(), any());
+        for (boolean stopping : new boolean[] {false, true}) {
+            if (stopping) {
+                NodeShutdownTests.stopNode();
+            }
+            try (CapturingAppender logs = CapturingAppender.attach(ConsumerRulesetService.class)) {
+                this.synchronizer.onSyncComplete(true);
+                Assert.assertEquals(stopping ? 0 : 1, registryReadFailures(logs));
+            } finally {
+                NodeShutdown.watch(NodeShutdownTests.idleComponent());
+            }
+        }
+    }
+
+    /** The same for the read made before the detectors are sent, which go without the overrides. */
+    @SuppressWarnings("unchecked")
+    public void testSyncDetectors_overridesNotReadIsAnErrorUnlessTheNodeStops() throws Exception {
+        SecurityAnalyticsServiceImpl sapServiceImpl = mock(SecurityAnalyticsServiceImpl.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<Object>>getArgument(4).onResponse(null);
+                            return null;
+                        })
+                .when(sapServiceImpl)
+                .upsertDetectorAsync(any(), anyBoolean(), any(), any(), any());
+        ConsumerRulesetService service = this.serviceWithOneDetector(sapServiceImpl);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<UserOverrides>>getArgument(1)
+                                    .onFailure(new NodeClosedException((DiscoveryNode) null));
+                            return null;
+                        })
+                .when(this.userOverridesService)
+                .read(any(), any());
+        for (boolean stopping : new boolean[] {false, true}) {
+            if (stopping) {
+                NodeShutdownTests.stopNode();
+            }
+            try (CapturingAppender logs = CapturingAppender.attach(ConsumerRulesetService.class)) {
+                service.onSyncComplete(false);
+                Assert.assertEquals(stopping ? 0 : 1, registryReadFailures(logs));
+            } finally {
+                NodeShutdown.watch(NodeShutdownTests.idleComponent());
+            }
+        }
+        verify(sapServiceImpl, org.mockito.Mockito.times(2))
+                .upsertDetectorAsync(any(), anyBoolean(), any(), any(), any());
+    }
+
+    /** Counts the failed reads of the overrides registry logged at ERROR or WARN. */
+    private static long registryReadFailures(CapturingAppender logs) {
+        List<String> visible = new ArrayList<>(logs.messages(Level.ERROR));
+        visible.addAll(logs.messages(Level.WARN));
+        return visible.stream()
+                .filter(m -> m.startsWith("Failed to read the user overrides registry"))
+                .count();
     }
 }

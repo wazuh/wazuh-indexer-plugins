@@ -353,6 +353,49 @@ public class SpaceServiceTests extends OpenSearchTestCase {
         assertTrue(gotResponse.get());
     }
 
+    /**
+     * A default space that cannot be written is an error unless this node is stopping: the next start
+     * writes it. A reset that keeps the metadata of the space is always an error, because the next
+     * start does not have that metadata.
+     */
+    public void testInitializeSpaceFailureLevel() {
+        RuntimeException closed = new NodeClosedException((DiscoveryNode) null);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<IndexResponse>>getArgument(1).onFailure(closed);
+                            return null;
+                        })
+                .when(this.client)
+                .index(any(IndexRequest.class), any());
+        assertEquals(1, this.errorsOfInitializeSpace(null));
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(0, this.errorsOfInitializeSpace(null));
+            assertEquals(1, this.errorsOfInitializeSpace(Map.of("title", "My space")));
+
+            // The request can also be refused before it is sent.
+            org.mockito.Mockito.doThrow(closed).when(this.client).index(any(IndexRequest.class), any());
+            assertEquals(0, this.errorsOfInitializeSpace(null));
+            assertEquals(1, this.errorsOfInitializeSpace(Map.of("title", "My space")));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+        assertEquals(1, this.errorsOfInitializeSpace(null));
+    }
+
+    /**
+     * Initializes a space, checks that the caller is answered, and counts the errors and warnings.
+     */
+    private long errorsOfInitializeSpace(Map<String, Object> metadata) {
+        AtomicReference<Boolean> answered = new AtomicReference<>(false);
+        try (CapturingAppender appender = CapturingAppender.attach(SpaceService.class)) {
+            this.policyHashService.initializeSpace(
+                    "draft", "test-doc-id", metadata, ActionListener.wrap(r -> answered.set(true), e -> {}));
+            assertTrue(answered.get());
+            return appender.count(Level.ERROR) + appender.count(Level.WARN);
+        }
+    }
+
     /** Tests that initializeSpace sets enabled=true for the draft space. */
     public void testInitializeSpace_DraftPolicyEnabledTrue() {
         // Arrange
@@ -1224,5 +1267,69 @@ public class SpaceServiceTests extends OpenSearchTestCase {
         }
 
         Assert.assertEquals(List.of("index:null", "listener:alice"), this.seen);
+    }
+
+    /** Recalculates the hashes when the policies search fails; returns the ERROR lines logged. */
+    private long errorsCalculatingHashes(Exception failure) {
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any());
+        try (CapturingAppender appender = CapturingAppender.attach(SpaceService.class)) {
+            this.policyHashService.calculateAndUpdate(
+                    List.of(Space.STANDARD.toString()),
+                    ActionListener.wrap(r -> {}, e -> fail("the failure is answered as no change")));
+            return appender.count(Level.ERROR) + appender.count(Level.WARN);
+        }
+    }
+
+    /**
+     * Only this node stopping makes a failed hash calculation expected. With a peer away the space
+     * keeps its old hash and nothing recalculates it, so that is still an error (wazuh-indexer#2249).
+     */
+    public void testFailedHashCalculationIsAnErrorUnlessTheNodeStops() {
+        Exception closed = localShutdown();
+        assertEquals(1, this.errorsCalculatingHashes(closed));
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(0, this.errorsCalculatingHashes(closed));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+    }
+
+    /** The same for the bulk that writes the hashes, whose items a stop fails one by one. */
+    @SuppressWarnings("unchecked")
+    public void testHashesNotWrittenAreAnErrorUnlessTheNodeStops() {
+        this.recordClientCalls(
+                this.searchResponse(
+                        this.policyHit(
+                                "{\"space\":{\"name\":\"draft\"},\"hash\":{\"sha256\":\"doc-hash\"},"
+                                        + "\"document\":{\"integrations\":[\"an-invented-integration\"]}}")));
+        BulkResponse failed = org.mockito.Mockito.mock(BulkResponse.class);
+        when(failed.hasFailures()).thenReturn(true);
+        when(failed.buildFailureMessage()).thenReturn("node closed");
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<BulkResponse>>getArgument(1).onResponse(failed);
+                            return null;
+                        })
+                .when(this.client)
+                .bulk(any(BulkRequest.class), any());
+        try (CapturingAppender appender = CapturingAppender.attach(SpaceService.class)) {
+            this.policyHashService.calculateAndUpdate(
+                    List.of(Space.DRAFT.toString()), this.recordingListener());
+            assertEquals(1, appender.count(Level.ERROR));
+            NodeShutdownTests.stopNode();
+            this.policyHashService.calculateAndUpdate(
+                    List.of(Space.DRAFT.toString()), this.recordingListener());
+            assertEquals(1, appender.count(Level.ERROR));
+            assertEquals(0, appender.count(Level.WARN));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
     }
 }

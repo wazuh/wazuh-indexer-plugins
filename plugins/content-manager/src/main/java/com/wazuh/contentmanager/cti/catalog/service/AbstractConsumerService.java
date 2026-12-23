@@ -52,6 +52,7 @@ import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.transport.TransportPromoteSnapshotAction;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.TransientFailures;
 import com.wazuh.contentmanager.utils.UrlUtils;
 
 /**
@@ -92,6 +93,24 @@ public abstract class AbstractConsumerService {
      * retry
      */
     private volatile boolean immediateRetryRequested;
+
+    /**
+     * Set by {@link #requestDeferredRetry(String)} when a pass was cut by a node or shard that is not
+     * available for now, so a retry only makes sense after a delay.
+     */
+    private volatile boolean deferredRetryRequested;
+
+    /** What cut the last pass, or {@code null}. See {@link #deferredRetryCause()}. */
+    private volatile String deferredRetryCause;
+
+    /**
+     * Whether a swap changed the content but the pass was cut before recording its update time. Only
+     * the pass of the swap knows about it, so the next one takes it from here.
+     */
+    private volatile boolean swapTimeOwed;
+
+    /** Whether the retry the last pass asked for can wait. See {@link #isRetryDeferred()}. */
+    private volatile boolean retryDeferred;
 
     /**
      * Constructs a new AbstractConsumerService.
@@ -247,6 +266,39 @@ public abstract class AbstractConsumerService {
     }
 
     /**
+     * Requests that the caller retry this consumer after a delay, because a node or shard that is not
+     * available for now cut the pass. An immediate retry would most likely meet the same condition.
+     *
+     * @param cause What failed, for the warning logged if no retry gets past it. A pass can be cut in
+     *     several places, so it is added to the causes it already has.
+     */
+    protected void requestDeferredRetry(String cause) {
+        this.deferredRetryRequested = true;
+        this.deferredRetryCause =
+                this.deferredRetryCause == null ? cause : this.deferredRetryCause + "; " + cause;
+    }
+
+    /**
+     * Returns what cut the last {@link #synchronize(SyncPass)} because a node or shard is not
+     * available, also when that pass asked for an immediate retry for another reason.
+     *
+     * @return the failure, or {@code null} if nothing did.
+     */
+    public String deferredRetryCause() {
+        return this.deferredRetryCause;
+    }
+
+    /**
+     * Returns whether the retry the last {@link #synchronize(SyncPass)} asked for is a deferred one.
+     * False when the pass also left something that needs an immediate retry.
+     *
+     * @return {@code true} if the caller should wait before retrying.
+     */
+    public boolean isRetryDeferred() {
+        return this.retryDeferred;
+    }
+
+    /**
      * Synchronizes this consumer alone, in a pass of its own: looks the plan up, moves the consumer
      * to a new data source if it has one, through {@link ShadowSwapService}, and then runs {@link
      * #synchronize(SyncPass)}.
@@ -292,16 +344,26 @@ public abstract class AbstractConsumerService {
      *     still moved to {@link LocalConsumer.Status#READY}), the target indices were not yet
      *     provisioned (nothing was synced, status stays {@code RUNNING}), a change of data source is
      *     still to be applied, or {@link #onSyncComplete(boolean)} called {@link
-     *     #requestImmediateRetry()} because the pass left work undone. {@code false} when the pass
-     *     reached the state it was meant to reach.
+     *     #requestImmediateRetry()} because the pass left work undone. Also {@code true} when a node
+     *     or shard that is not available cut the pass, in which case {@link #isRetryDeferred()} tells
+     *     the caller to wait first. {@code false} when the pass reached the state it was meant to
+     *     reach.
      */
     public boolean synchronize(SyncPass pass) {
         this.immediateRetryRequested = false;
+        this.deferredRetryRequested = false;
+        this.deferredRetryCause = null;
+        this.retryDeferred = false;
         SyncPass.SwapOutcome swap = pass.swapOutcome(this.getConsumerType());
         if (swap == SyncPass.SwapOutcome.HELD) {
             // The document may name the data source a swap is moving this consumer to rather than
             // its live content: only a swap may change either of them.
-            log.warn(Constants.W_LOG_SWAP_HELD, this.getConsumerType());
+            this.deferredRetryCause = pass.unavailableCause(this.getConsumerType());
+            this.retryDeferred = this.deferredRetryCause != null;
+            log.log(
+                    this.retryDeferred ? Level.DEBUG : Level.WARN,
+                    Constants.W_LOG_SWAP_HELD,
+                    this.getConsumerType());
             return true;
         }
         try {
@@ -314,7 +376,8 @@ public abstract class AbstractConsumerService {
                 // provisioning within seconds.
                 return true;
             }
-            boolean contentChanged = result.updated() || swap == SyncPass.SwapOutcome.SWAPPED;
+            boolean contentChanged =
+                    result.updated() || swap == SyncPass.SwapOutcome.SWAPPED || this.swapTimeOwed;
             // A prior pass may have changed the content but been cut before onSyncComplete finished its
             // post-sync phases, which it records as pending. This pass applies no new offset, so
             // result.updated() is false, but when it completes those owed phases the content update
@@ -329,9 +392,18 @@ public abstract class AbstractConsumerService {
                     LocalConsumer.Status.READY,
                     null,
                     contentUpdateRecorded ? AbstractConsumerService.currentTime().toString() : null);
-            return result.feedUnreachable()
-                    || result.sourceChangePending()
-                    || this.immediateRetryRequested;
+            this.swapTimeOwed = false;
+            boolean immediateRetry =
+                    result.feedUnreachable() || result.sourceChangePending() || this.immediateRetryRequested;
+            this.retryDeferred = !immediateRetry && this.deferredRetryRequested;
+            return immediateRetry || this.retryDeferred;
+        } catch (LocalConsumerUnavailableException e) {
+            // This pass touched nothing yet, so the status still describes the content. A swap did.
+            this.swapTimeOwed |= swap == SyncPass.SwapOutcome.SWAPPED;
+            log.debug(Constants.D_LOG_CONSUMER_READ_DEFERRED, this.getConsumerType(), e.getMessage());
+            this.deferredRetryCause = e.getMessage();
+            this.retryDeferred = true;
+            return true;
         } catch (Exception e) {
             this.setConsumerStatus(LocalConsumer.Status.FAILED);
             throw new RuntimeException(
@@ -455,11 +527,15 @@ public abstract class AbstractConsumerService {
             }
         } catch (Exception e) {
             log.log(
-                    NodeShutdown.levelFor(e, Level.WARN),
+                    TransientFailures.levelFor(e, Level.WARN),
                     Constants.W_LOG_CONSUMER_STATUS_FAILED,
                     consumerType,
                     status,
                     e.getMessage());
+            if (status == LocalConsumer.Status.READY && TransientFailures.clearsOnItsOwn(e)) {
+                // Otherwise the consumer would read as running until the next scheduled run.
+                this.requestDeferredRetry(e.toString());
+            }
         }
     }
 
@@ -474,7 +550,10 @@ public abstract class AbstractConsumerService {
             this.consumersIndex.setLastCheckedAt(checkedAt);
             log.debug(Constants.D_LOG_CATALOG_CHECKED_AT, checkedAt);
         } catch (Exception e) {
-            log.warn(Constants.W_LOG_CATALOG_CHECKED_AT_FAILED, e.getMessage());
+            log.log(
+                    TransientFailures.levelFor(e, Level.WARN),
+                    Constants.W_LOG_CATALOG_CHECKED_AT_FAILED,
+                    e.getMessage());
         }
     }
 
@@ -560,7 +639,11 @@ public abstract class AbstractConsumerService {
                             .withUpdatedAt(current.getUpdatedAt());
             this.consumersIndex.setConsumer(updated);
         } catch (Exception e) {
-            log.warn(Constants.W_LOG_CONSUMER_PENDING_PHASES_FAILED, consumerType, e.getMessage());
+            log.log(
+                    TransientFailures.levelFor(e, Level.WARN),
+                    Constants.W_LOG_CONSUMER_PENDING_PHASES_FAILED,
+                    consumerType,
+                    e.getMessage());
         }
     }
 

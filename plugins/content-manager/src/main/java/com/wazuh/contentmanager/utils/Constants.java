@@ -585,6 +585,9 @@ public class Constants {
             "The same {} resource(s) still cannot be deleted from Security Analytics; already"
                     + " reported.";
 
+    public static final String D_LOG_SAP_SYNC_NODE_STOPPING =
+            "The node is stopping; the Security Analytics content sync of consumer [{}] is left for the "
+                    + "next start. Phase(s) cut in this pass: {}.";
     public static final String E_LOG_SAP_SYNC_DEGRADED =
             "Security Analytics content sync degraded for consumer [{}]: phase(s) {} still pending. "
                     + "One immediate retry follows; after that the phase is retried on every scheduled "
@@ -1204,6 +1207,9 @@ public class Constants {
     // IOC export
     public static final String IOC_EXPORT_FILENAME = "iocs.ndjson";
     public static final String D_LOG_IOC_EXPORT_COMPLETE = "IOC export completed: {}";
+    public static final String D_LOG_CONSUMER_READ_DEFERRED =
+            "Consumer [{}] could not be read because a node or shard is not available; the pass ends "
+                    + "before changing its content: {}";
     public static final String E_LOG_IOC_LOAD_FAILED =
             "Failed to store the IOC type hashes or export the IOCs: {}";
     public static final String I_LOG_IOC_ENGINE_NOTIFIED =

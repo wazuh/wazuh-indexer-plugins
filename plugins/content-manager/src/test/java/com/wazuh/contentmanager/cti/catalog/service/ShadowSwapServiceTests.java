@@ -20,8 +20,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import org.apache.logging.log4j.Level;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.NodeNotConnectedException;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
 import org.junit.Before;
@@ -41,6 +43,7 @@ import com.wazuh.contentmanager.cti.catalog.model.LocalConsumer;
 import com.wazuh.contentmanager.cti.catalog.model.RemoteConsumer;
 import com.wazuh.contentmanager.cti.console.model.Plan;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -672,5 +675,32 @@ public class ShadowSwapServiceTests extends OpenSearchTestCase {
             this.events.add("delete " + names);
             this.indices.removeAll(names);
         }
+    }
+
+    /**
+     * When a peer that is away holds the consumer documents, every consumer is left untouched with no
+     * warning, and its retry can wait. Any other failure still warns and is retried at once.
+     */
+    public void testUnavailableDocumentDefersTheConsumer() {
+        SyncPass deferred = SyncPass.withPlan(plan(IOCS));
+        SyncPass failed = SyncPass.withPlan(plan(IOCS));
+        try (CapturingAppender logs = CapturingAppender.attach(ShadowSwapService.class);
+                CapturingAppender consumerLogs = CapturingAppender.attach(AbstractConsumerService.class)) {
+            this.consumersIndex.readFailure =
+                    new RuntimeException(new NodeNotConnectedException(null, "Node not connected"));
+            this.swapService.swapChangedSources(this.consumers(), deferred);
+            assertEquals(SyncPass.SwapOutcome.HELD, deferred.swapOutcome(IOCS));
+            assertTrue(this.iocs.synchronize(deferred));
+            assertTrue(this.iocs.isRetryDeferred());
+            assertEquals(0, logs.count(Level.WARN) + consumerLogs.count(Level.WARN));
+
+            this.consumersIndex.readFailure = new IllegalStateException("boom");
+            this.swapService.swapChangedSources(this.consumers(), failed);
+            assertTrue(this.iocs.synchronize(failed));
+            assertFalse(this.iocs.isRetryDeferred());
+            assertEquals(3, logs.count(Level.WARN));
+            assertEquals(1, consumerLogs.count(Level.WARN));
+        }
+        assertTrue(this.consumersIndex.writes.isEmpty());
     }
 }

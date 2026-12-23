@@ -16,9 +16,13 @@
  */
 package com.wazuh.contentmanager.cti.catalog.service;
 
+import org.apache.logging.log4j.Level;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.NodeNotConnectedException;
 import org.opensearch.transport.client.Client;
 import org.junit.Assert;
 import org.junit.Before;
@@ -31,7 +35,9 @@ import java.util.Set;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
 
+import static com.wazuh.contentmanager.utils.TransientFailuresTests.allShardsFailed;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -666,5 +672,45 @@ public class StandardSpaceReconcilerTests extends OpenSearchTestCase {
         Assert.assertFalse(result.deletedAnything());
         Assert.assertTrue(result.pending().isEmpty());
         verifyNoInteractions(this.sapService);
+    }
+
+    /** Reconciles with a read that fails and returns the WARN lines logged. */
+    private long warningsWhenTheReadFails(RuntimeException failure) {
+        StandardSpaceReconciler reconciler =
+                new StandardSpaceReconciler(this.client, this.sapService) {
+                    @Override
+                    StandardSpaceReconciler.Inventory read() {
+                        throw failure;
+                    }
+                };
+        try (CapturingAppender appender = CapturingAppender.attach(StandardSpaceReconciler.class)) {
+            StandardSpaceReconciler.Result result = reconciler.reconcile();
+            Assert.assertFalse(result.compared());
+            Assert.assertTrue(result.pending().isEmpty());
+            Assert.assertFalse(result.deletedAnything());
+            long warnings = appender.count(Level.WARN);
+            Assert.assertEquals(
+                    "a failure kept at debug needs a retry", warnings == 0, result.isUnavailable());
+            // It is only at debug here, so the caller needs it for its own warning.
+            Assert.assertEquals(warnings == 0 ? failure.toString() : null, result.unavailableCause());
+            return warnings;
+        }
+    }
+
+    /**
+     * A read cut by this node stopping, or by a peer leaving, is not a warning: the pass abstains and
+     * the next one compares again (wazuh-indexer#2239). Any other failure still is.
+     */
+    public void testReconcile_readCutByANodeLeavingIsNotAWarning() {
+        Assert.assertEquals(
+                0,
+                this.warningsWhenTheReadFails(
+                        allShardsFailed(new NodeClosedException((DiscoveryNode) null))));
+        Assert.assertEquals(
+                0,
+                this.warningsWhenTheReadFails(
+                        allShardsFailed(new NodeNotConnectedException(null, "Node not connected"))));
+        Assert.assertEquals(
+                1, this.warningsWhenTheReadFails(allShardsFailed(new IllegalArgumentException("bad"))));
     }
 }

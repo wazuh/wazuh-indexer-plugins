@@ -32,6 +32,8 @@ import org.opensearch.action.search.DeletePitAction;
 import org.opensearch.action.search.DeletePitRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.action.ActionFuture;
@@ -46,6 +48,7 @@ import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.ShardDocSortBuilder;
 import org.opensearch.search.sort.SortBuilder;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.NodeDisconnectedException;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
 import org.junit.Assert;
@@ -56,6 +59,7 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
@@ -73,9 +77,11 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
+import static com.wazuh.contentmanager.utils.TransientFailuresTests.allShardsFailed;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -863,5 +869,69 @@ public class ConsumerIocServiceTests extends OpenSearchTestCase {
                 wiper instanceof StandardSpaceWiper);
         assertTrue(wiper.wipe());
         verify(index).clear();
+    }
+
+    /** Runs a pass with the IOC load pending whose hash search fails with {@code failure}. */
+    private void synchronizeWithFailingSearch(Exception failure) throws Exception {
+        this.mockExistingConsumerDoc(List.of(ConsumerIocService.PHASE_IOC_LOAD));
+        this.mockPitLifecycle();
+        when(this.client.admin().indices().prepareExists(anyString()).get().isExists())
+                .thenReturn(true);
+        when(this.client.prepareSearch(anyString())).thenThrow(new IllegalStateException("no count"));
+        when(this.client.search(any(SearchRequest.class))).thenThrow(failure);
+        ConsumerService consumerService = mock(ConsumerService.class);
+        when(consumerService.getLocalConsumer())
+                .thenReturn(
+                        new LocalConsumer(
+                                "ctx",
+                                "name",
+                                Constants.CONSUMER_TYPE_IOCS,
+                                "",
+                                true,
+                                LocalConsumer.Status.READY,
+                                100L,
+                                100L,
+                                List.of(ConsumerIocService.PHASE_IOC_LOAD)));
+        this.service.setConsumerService(consumerService);
+        assertTrue(this.service.synchronize(SyncPass.withPlan(null)));
+    }
+
+    /** Asserts that no write of the last pass cleared the pending load. */
+    private void assertLoadStillPending() throws Exception {
+        ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
+        verify(this.consumersIndex, atLeastOnce()).setConsumer(captor.capture());
+        for (LocalConsumer written : captor.getAllValues()) {
+            assertEquals(List.of(ConsumerIocService.PHASE_IOC_LOAD), written.getPendingSyncPhases());
+        }
+    }
+
+    /**
+     * A peer that leaves during the load is not an error: the load stays pending and its retry waits,
+     * since an immediate one would meet the same peer still away (wazuh-indexer#2232).
+     */
+    public void testDepartingPeerDefersTheLoad() throws Exception {
+        try (CapturingAppender appender = CapturingAppender.attach(ConsumerIocService.class)) {
+            this.synchronizeWithFailingSearch(
+                    allShardsFailed(
+                            new NodeDisconnectedException(null, "indices:data/read/search[phase/query]")));
+
+            assertEquals(0, appender.count(Level.ERROR));
+            assertEquals(0, appender.count(Level.WARN));
+        }
+        assertTrue(this.service.isRetryDeferred());
+        this.assertLoadStillPending();
+    }
+
+    /** A read-only index does not clear on its own: error, and the immediate retry of before. */
+    public void testReadOnlyIndexIsStillAnError() throws Exception {
+        try (CapturingAppender appender = CapturingAppender.attach(ConsumerIocService.class)) {
+            this.synchronizeWithFailingSearch(
+                    new ClusterBlockException(
+                            Map.of(Constants.INDEX_IOCS, Set.of(IndexMetadata.INDEX_READ_ONLY_BLOCK))));
+
+            assertEquals(1, appender.count(Level.ERROR));
+        }
+        assertFalse(this.service.isRetryDeferred());
+        this.assertLoadStillPending();
     }
 }

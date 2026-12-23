@@ -97,4 +97,20 @@ public final class NodeShutdown {
     public static Level levelFor(Throwable e, Level level) {
         return isShutdownFailure(e) ? Level.DEBUG : level;
     }
+
+    /**
+     * Returns the level to log a failure at when only a stop of the local node makes it expected:
+     * debug once it has started shutting down, the given level otherwise.
+     *
+     * <p>Unlike {@link #levelFor(Throwable, Level)}, it does not look at the exception, because a
+     * peer that is shutting down can answer with a {@link NodeClosedException} too. It suits work
+     * that nothing repeats while this node keeps running, and summaries of failed items, which have
+     * no exception to classify.
+     *
+     * @param level the level for a real failure.
+     * @return the level to log the failure at.
+     */
+    public static Level levelFor(Level level) {
+        return isStopping() ? Level.DEBUG : level;
+    }
 }
