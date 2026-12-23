@@ -18,17 +18,19 @@ Each resource exposes `create`, `update` and `delete`, plus a `*` action group t
 - `plugin:content_manager/rule/{create,update,delete}` (and `plugin:content_manager/rule/*`)
 - `plugin:content_manager/kvdb/{create,update,delete}` (and `plugin:content_manager/kvdb/*`)
 - `plugin:content_manager/filter/{create,update,delete}` (and `plugin:content_manager/filter/*`)
+- `plugin:content_manager/sigma_filter/{create,update,delete}` (and `plugin:content_manager/sigma_filter/*`) — manage [Sigma filters](../modules/ruleset-management/sigma-filters.md) (`POST /_plugins/_content_manager/sigma_filters`, `PUT` and `DELETE /_plugins/_content_manager/sigma_filters/{id}`). They resolve to `cluster:admin/content_manager/sigma_filter/{create,update,delete}`. `create` and `update` also grant `cluster:admin/wazuh/securityanalytics/rule/validate`, which checks the target rules with the filter applied. The filter is written with the caller's permissions, so a role that uses these groups also needs the cluster `indices:data/write/bulk` and `read` and `write` on the `wazuh-threatintel-*` indices; `delete` also needs `indices:admin/exists` on them.
 
 Other Content Manager permissions:
 
 - `plugin:content_manager/policy/update` — create/update a policy (`PUT /_plugins/_content_manager/policy/{space}`)
 - `plugin:content_manager/policy/resources/get` — list a space's resources grouped by pipeline phase (`GET /_plugins/_content_manager/policy/resources`)
+- `plugin:content_manager/effective_rule/get` — read a rule with the Sigma filters it runs with in a space ([`GET /_plugins/_content_manager/rules/{id}/effective`](../modules/content-manager/api.md#get-effective-rule)). It resolves to `cluster:monitor/content_manager/effective_rule/get` and also grants the two Ruleset Management actions the view runs with the caller's permissions: `cluster:admin/wazuh/securityanalytics/rule/validate` (compile the effective rule for `include_query=true`, and check that a Standard rule fits with its Custom filters, as the CTI synchronization does) and `cluster:admin/wazuh/securityanalytics/rule/get` (read the query the detectors run, for `include_query=true`). It is not part of `plugin:content_manager/rule/*`, which writes rules.
 - `plugin:content_manager/update` — trigger an on-demand CTI catalog sync (`POST /_plugins/_content_manager/update`)
 - `plugin:content_manager/subscription/get` — read the CTI subscription
 - `plugin:content_manager/subscription/post` — create/update the CTI subscription. Also the permission evaluated by `POST /_plugins/_content_manager/subscription?perform_permission_check=true`, which reports whether the caller holds it instead of registering.
 - `plugin:content_manager/subscription/delete` — delete the CTI subscription. Also the permission evaluated by `DELETE /_plugins/_content_manager/subscription?perform_permission_check=true`, which reports whether the caller holds it instead of deleting.
 - `plugin:content_manager/promote/get` — preview a promotion diff
-- `plugin:content_manager/promote/post` — execute a space promotion
+- `plugin:content_manager/promote/post` — execute a space promotion. When a promotion changes Sigma filters in the Custom space, the rules they target are sent to Ruleset Management again with the caller's permissions, and the detectors that use them are rebuilt once: the group also grants `cluster:admin/wazuh/securityanalytics/rule/write` and `cluster:admin/wazuh/securityanalytics/rule/custom/write` (Standard and custom rules), `cluster:admin/opensearch/securityanalytics/rule/write` (which the custom rule write runs) and `cluster:admin/wazuh/securityanalytics/detectors/refresh`. Without them the promotion is refused with `403` and rolled back: the Sigma filters and the policy of the Custom space, and the rules in Ruleset Management, stay as they were.
 - `plugin:content_manager/promote/*` — groups `promote/get` and `promote/post`
 - `plugin:content_manager/logtest` — run the combined logtest (`POST /_plugins/_content_manager/logtest`). Also grants `cluster:admin/wazuh/securityanalytics/rules/evaluate`, which the logtest needs downstream.
 - `plugin:content_manager/logtest/detection`, `plugin:content_manager/logtest/normalization` — run each logtest phase on its own (`POST /_plugins/_content_manager/logtest/detection`, `POST /_plugins/_content_manager/logtest/normalization`). `logtest/detection` also grants `cluster:admin/wazuh/securityanalytics/rules/evaluate`; `logtest/normalization` does not need it.
@@ -49,6 +51,7 @@ The Content Manager runs part of each request as the user who sent it: the Rules
 | `rule/delete` | `cluster:admin/wazuh/securityanalytics/rule/custom/delete`, `cluster:admin/opensearch/securityanalytics/rule/delete`, `indices:data/read/scroll`, `indices:data/read/scroll/clear` | `read`, `write` on `wazuh-threatintel-*`; `read`, `write`, `indices:admin/refresh*` on `.opensearch-sap-custom-rules-config` (the Security Analytics rule delete runs a delete by query and refreshes the index) |
 | `decoder/*`, `kvdb/*`, `filter/*`, `policy/update` | — | `read`, `write` on `wazuh-threatintel-*` |
 | `promote/get` | — | `read` on `wazuh-threatintel-*` |
+| `effective_rule/get` | `cluster:admin/wazuh/securityanalytics/rule/validate`, `cluster:admin/wazuh/securityanalytics/rule/get` | `read` on `wazuh-threatintel-*` |
 | `promote/post` | the `rule/custom/write`, `rule/custom/delete`, `logtype/write` and `logtype/delete` pairs above, `cluster:admin/opensearch/securityanalytics/detector/write`, `indices:data/read/scroll`, `indices:data/read/scroll/clear` | `read`, `write` on `wazuh-threatintel-*`; `read` on `.opensearch-sap-detectors-config` and `.opensearch-sap-log-types-config`; `read`, `write`, `indices:admin/refresh*` on `.opensearch-sap-custom-rules-config`; `read` on the event indices the detectors read (`wazuh-events-v5-*`), when the promotion changes the rules of a detector: Ruleset Management checks that the user who changes a detector can read its source indices. |
 
 The action groups are reserved, so a running cluster keeps the ones it was set up with until the security configuration is applied again (for example with `securityadmin.sh -t actiongroups`).
@@ -98,6 +101,8 @@ Wazuh custom actions:
 - `cluster:admin/wazuh/securityanalytics/rule/custom/write`
 - `cluster:admin/wazuh/securityanalytics/rule/custom/delete`
 - `cluster:admin/wazuh/securityanalytics/rules/evaluate`
+- `cluster:admin/wazuh/securityanalytics/rule/validate` — check a rule as it would be compiled, without storing it (used by the Content Manager when a Sigma filter is created or updated)
+- `cluster:admin/wazuh/securityanalytics/detectors/refresh` — rebuild, once each, the detectors that use a set of rules (used by the Content Manager when a promotion changes Sigma filters in the Custom space)
 - `cluster:admin/wazuh/securityanalytics/space/delete`
 
 No default role grants the upstream OpenSearch Security Analytics actions (`cluster:admin/opensearch/securityanalytics/*`); the full `/*` set is held only by `all_access`.

@@ -1,7 +1,7 @@
 {
   "_meta": {
     "compat_version": 50000,
-    "schema_version": 50000
+    "schema_version": 50100
   },
   "dynamic": "true",
   "properties": {
@@ -67,6 +67,10 @@
           }
         },
         "root_decoder": {
+          "ignore_above": 4096,
+          "type": "keyword"
+        },
+        "sigma_filters": {
           "ignore_above": 4096,
           "type": "keyword"
         }

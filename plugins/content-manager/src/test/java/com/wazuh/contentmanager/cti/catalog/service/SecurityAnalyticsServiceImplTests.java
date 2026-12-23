@@ -23,11 +23,11 @@ import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.support.WriteRequest;
-import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.rest.RestRequest.Method;
@@ -39,11 +39,12 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
-import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
-import org.junit.Assert;
 import org.junit.Before;
+
+import org.opensearch.threadpool.ThreadPool;
+import org.junit.Assert;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,12 +58,18 @@ import java.util.function.Consumer;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WIndexCustomRuleRequest;
+import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
+import com.wazuh.securityanalytics.action.WIndexRuleRequest;
+import com.wazuh.securityanalytics.action.WRefreshDetectorsAction;
+import com.wazuh.securityanalytics.action.WRefreshDetectorsRequest;
+import com.wazuh.securityanalytics.action.WValidateRuleAction;
+import com.wazuh.securityanalytics.action.WValidateRuleRequest;
 import com.wazuh.securityanalytics.action.WAddRuleToDetectorsAction;
 import com.wazuh.securityanalytics.action.WAddRuleToDetectorsRequest;
 import com.wazuh.securityanalytics.action.WDeleteDetectorAction;
 import com.wazuh.securityanalytics.action.WDeleteIntegrationAction;
 import com.wazuh.securityanalytics.action.WEvaluateRulesResponse;
-import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -148,7 +155,6 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
             if (i > 0) rules.append(",");
             rules.append("\"").append(ruleIds[i]).append("\"");
         }
-
 
         String detectorPart = (detectorJson != null && !detectorJson.isEmpty())
             ? ",\"detector\": " + detectorJson
@@ -573,6 +579,63 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
         ActionListener<ActionResponse> listener = mock(ActionListener.class);
         this.service.upsertIntegration(doc, Space.DRAFT, Method.POST, listener);
         verify(listener).onResponse(null);
+    }
+
+    // ── Sigma filters: skipping the per-rule rebuild, and the refresh ────────
+
+    private static JsonNode ruleDoc() throws Exception {
+        return MAPPER.readTree(
+                "{\"id\":\"" + RULE_1 + "\",\"metadata\":{\"title\":\"r\"},"
+                        + "\"logsource\":{\"product\":\"apache-http\"}}");
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testUpsertRuleCarriesTheSkipFlagForStandardAndCustomRules() throws Exception {
+        org.mockito.ArgumentCaptor<org.opensearch.action.ActionRequest> requests =
+                org.mockito.ArgumentCaptor.forClass(org.opensearch.action.ActionRequest.class);
+
+        this.service.upsertRule(
+                ruleDoc(), Space.STANDARD, Method.POST, true, ActionListener.wrap(r -> {}, e -> {}));
+        this.service.upsertRule(
+                ruleDoc(), Space.CUSTOM, Method.PUT, true, ActionListener.wrap(r -> {}, e -> {}));
+        this.service.upsertRule(
+                ruleDoc(), Space.CUSTOM, Method.PUT, ActionListener.wrap(r -> {}, e -> {}));
+
+        verify(this.client, org.mockito.Mockito.times(3))
+                .execute(any(), requests.capture(), any(ActionListener.class));
+        List<org.opensearch.action.ActionRequest> sent = requests.getAllValues();
+        assertTrue(((WIndexRuleRequest) sent.get(0)).isSkipDetectorRebuild());
+        assertTrue(((WIndexCustomRuleRequest) sent.get(1)).isSkipDetectorRebuild());
+        assertFalse(
+                "the four-argument upsert keeps rebuilding the detectors",
+                ((WIndexCustomRuleRequest) sent.get(2)).isSkipDetectorRebuild());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRefreshDetectorsSendsTheRuleIds() {
+        org.mockito.ArgumentCaptor<WRefreshDetectorsRequest> request =
+                org.mockito.ArgumentCaptor.forClass(WRefreshDetectorsRequest.class);
+
+        this.service.refreshDetectors(List.of(RULE_1, RULE_2), ActionListener.wrap(r -> {}, e -> {}));
+
+        verify(this.client).execute(eq(WRefreshDetectorsAction.INSTANCE), request.capture(), any(ActionListener.class));
+        assertEquals(List.of(RULE_1, RULE_2), request.getValue().getRuleIds());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testValidateRuleCompilesStandardAndCustomRulesInTheirConfiguration() throws Exception {
+        org.mockito.ArgumentCaptor<WValidateRuleRequest> requests =
+                org.mockito.ArgumentCaptor.forClass(WValidateRuleRequest.class);
+
+        this.service.validateRule(ruleDoc(), Space.STANDARD, ActionListener.wrap(r -> {}, e -> {}));
+        this.service.validateRule(ruleDoc(), Space.CUSTOM, ActionListener.wrap(r -> {}, e -> {}));
+
+        verify(this.client, times(2))
+                .execute(eq(WValidateRuleAction.INSTANCE), requests.capture(), any(ActionListener.class));
+        assertEquals("apache-http", requests.getAllValues().get(0).getLogType());
+        assertFalse(requests.getAllValues().get(0).isCustom());
+        assertTrue(requests.getAllValues().get(1).isCustom());
+        assertEquals(ruleDoc().toString(), requests.getAllValues().get(1).getRule());
     }
 
     // --- Deleting an integration that has no detector (wazuh-indexer-plugins#1818) -------------

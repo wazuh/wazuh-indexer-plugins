@@ -24,9 +24,11 @@ import com.fasterxml.jackson.databind.exc.ValueInstantiationException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.ContextPreservingActionListener;
+import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -59,8 +61,10 @@ import com.wazuh.contentmanager.action.PostPromoteRequest;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
+import com.wazuh.contentmanager.cti.catalog.service.SigmaFilterService;
 import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
 import com.wazuh.contentmanager.cti.catalog.utils.DetectorRuleGuard;
+import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.rest.model.SpaceDiff;
@@ -84,7 +88,8 @@ public class TransportPostPromoteAction
                     Constants.KEY_KVDBS,
                     Constants.KEY_DECODERS,
                     Constants.KEY_FILTERS,
-                    Constants.KEY_RULES);
+                    Constants.KEY_RULES,
+                    Constants.KEY_SIGMA_FILTERS);
 
     /** Resource types that support DELETE operations (policy cannot be deleted). */
     private static final List<String> DELETE_RESOURCE_TYPES =
@@ -93,13 +98,15 @@ public class TransportPostPromoteAction
                     Constants.KEY_KVDBS,
                     Constants.KEY_DECODERS,
                     Constants.KEY_FILTERS,
-                    Constants.KEY_RULES);
+                    Constants.KEY_RULES,
+                    Constants.KEY_SIGMA_FILTERS);
 
     private final SpaceService spaceService;
     private final EngineService engine;
     private final SecurityAnalyticsService securityAnalyticsService;
     private final Client client;
     private final DetectorLookupService detectorLookupService;
+    private SigmaFilterService sigmaFilterService;
 
     @Inject
     public TransportPostPromoteAction(
@@ -134,6 +141,12 @@ public class TransportPostPromoteAction
         this.securityAnalyticsService = securityAnalyticsService;
         this.client = client;
         this.detectorLookupService = detectorLookupService;
+        this.sigmaFilterService = new SigmaFilterService(client);
+    }
+
+    /** Injects a {@link SigmaFilterService} instance, used by tests to provide a mock. */
+    void setSigmaFilterService(SigmaFilterService sigmaFilterService) {
+        this.sigmaFilterService = sigmaFilterService;
     }
 
     // ── Entry point ──────────────────────────────────────────────────────────
@@ -215,12 +228,14 @@ public class TransportPostPromoteAction
                             Map<String, Map<String, Object>> decodersToApply = new HashMap<>();
                             Map<String, Map<String, Object>> filtersToApply = new HashMap<>();
                             Map<String, Map<String, Object>> rulesToApply = new HashMap<>();
+                            Map<String, Map<String, Object>> sigmaFiltersToApply = new HashMap<>();
 
                             Set<String> integrationsToDelete = new HashSet<>();
                             Set<String> kvdbsToDelete = new HashSet<>();
                             Set<String> decodersToDelete = new HashSet<>();
                             Set<String> filtersToDelete = new HashSet<>();
                             Set<String> rulesToDelete = new HashSet<>();
+                            Set<String> sigmaFiltersToDelete = new HashSet<>();
 
                             List<ResourceChangeEntry> entries =
                                     List.of(
@@ -247,7 +262,12 @@ public class TransportPostPromoteAction
                                                     filtersToApply,
                                                     filtersToDelete),
                                             new ResourceChangeEntry(
-                                                    changes.getRules(), Constants.KEY_RULES, rulesToApply, rulesToDelete));
+                                                    changes.getRules(), Constants.KEY_RULES, rulesToApply, rulesToDelete),
+                                            new ResourceChangeEntry(
+                                                    changes.getSigmaFilters(),
+                                                    Constants.KEY_SIGMA_FILTERS,
+                                                    sigmaFiltersToApply,
+                                                    sigmaFiltersToDelete));
 
                             ChangeCheck check = new ChangeCheck();
                             processAllResourceTypesAsync(
@@ -270,11 +290,13 @@ public class TransportPostPromoteAction
                                                         decodersToApply,
                                                         filtersToApply,
                                                         rulesToApply,
+                                                        sigmaFiltersToApply,
                                                         integrationsToDelete,
                                                         kvdbsToDelete,
                                                         decodersToDelete,
                                                         filtersToDelete,
                                                         rulesToDelete,
+                                                        sigmaFiltersToDelete,
                                                         spaceDiff,
                                                         listener);
                                             },
@@ -329,11 +351,13 @@ public class TransportPostPromoteAction
             Map<String, Map<String, Object>> decodersToApply,
             Map<String, Map<String, Object>> filtersToApply,
             Map<String, Map<String, Object>> rulesToApply,
+            Map<String, Map<String, Object>> sigmaFiltersToApply,
             Set<String> integrationsToDelete,
             Set<String> kvdbsToDelete,
             Set<String> decodersToDelete,
             Set<String> filtersToDelete,
             Set<String> rulesToDelete,
+            Set<String> sigmaFiltersToDelete,
             SpaceDiff spaceDiff,
             ActionListener<MessageStatusResponse> listener) {
         this.spaceService.buildEnginePayload(
@@ -358,11 +382,13 @@ public class TransportPostPromoteAction
                                             decodersToApply,
                                             filtersToApply,
                                             rulesToApply,
+                                            sigmaFiltersToApply,
                                             integrationsToDelete,
                                             kvdbsToDelete,
                                             decodersToDelete,
                                             filtersToDelete,
                                             rulesToDelete,
+                                            sigmaFiltersToDelete,
                                             targetSpace.toString());
 
                             captureAllOldVersionsAsync(
@@ -1007,10 +1033,11 @@ public class TransportPostPromoteAction
 
     /**
      * Sends the promoted rules and integrations to Security Analytics, one at a time. A resource that
-     * Security Analytics refuses (see {@link #isRefusal}) is recorded in {@link
-     * PromotionContext#sapRefusals} and the sync goes on with the next one, so the answer can name
-     * every refused resource; the caller rolls the promotion back when any was refused, because the
-     * user may not make that change. Other failures are only logged. The resources Security Analytics
+     * Security Analytics refuses (see {@link #isRefusal}), or a rule it cannot store (see {@link
+     * #isRuleRejection}), is recorded in {@link PromotionContext#sapRefusals} and the sync goes on
+     * with the next one, so the answer can name every refused resource; the caller rolls the
+     * promotion back when any was refused, because the user may not make that change or the detectors
+     * would keep the old rule. Other failures are only logged. The resources Security Analytics
      * deleted are recorded in {@link PromotionContext#sapDeleted}, for the rollback to restore.
      */
     private void sapSyncAsync(PromotionContext context, ActionListener<Void> listener) {
@@ -1082,7 +1109,11 @@ public class TransportPostPromoteAction
                                                                                         context,
                                                                                         context.rulesToApply,
                                                                                         Constants.KEY_RULES,
-                                                                                        listener),
+                                                                                        ActionListener.wrap(
+                                                                                                v4 ->
+                                                                                                        this.resyncSigmaFilterTargetsAsync(
+                                                                                                                context, listener),
+                                                                                                listener::onFailure)),
                                                                         listener::onFailure)),
                                                 listener::onFailure)),
                         listener::onFailure));
@@ -1171,7 +1202,9 @@ public class TransportPostPromoteAction
                                     entry.getKey(),
                                     context.targetSpace,
                                     e.getMessage());
-                            if (TransportPostPromoteAction.isRefusal(e)) {
+                            if (TransportPostPromoteAction.isRefusal(e)
+                                    || (!Constants.KEY_INTEGRATIONS.equals(resourceType)
+                                            && TransportPostPromoteAction.isRuleRejection(e))) {
                                 context.sapRefusals.put(
                                         TransportPostPromoteAction.sapKey(resourceType, entry.getKey()), e);
                             }
@@ -1183,8 +1216,166 @@ public class TransportPostPromoteAction
             this.securityAnalyticsService.upsertIntegration(
                     MAPPER.valueToTree(document), targetSpaceEnum, method, itemListener);
         } else {
-            this.securityAnalyticsService.upsertRule(
-                    MAPPER.valueToTree(document), targetSpaceEnum, method, itemListener);
+            this.upsertSapRule(
+                    MAPPER.valueToTree(document), targetSpaceEnum, method, false, itemListener);
+        }
+    }
+
+    /**
+     * Sends a rule to Security Analytics. A Standard or Custom rule is sent with the Custom Sigma
+     * filters that target it applied, as the CTI sync sends the Standard ones; the rule document
+     * itself is not rewritten.
+     */
+    private void upsertSapRule(
+            JsonNode rule,
+            Space space,
+            RestRequest.Method method,
+            boolean skipDetectorRebuild,
+            ActionListener<ActionResponse> listener) {
+        if (space != Space.CUSTOM && space != Space.STANDARD) {
+            this.securityAnalyticsService.upsertRule(rule, space, method, skipDetectorRebuild, listener);
+            return;
+        }
+        this.sigmaFilterService.filtersByRule(
+                Space.CUSTOM,
+                List.of(rule.path(Constants.KEY_ID).asText()),
+                ActionListener.wrap(
+                        filters ->
+                                this.securityAnalyticsService.upsertRule(
+                                        SigmaFilterComposer.applyOrKeep(rule, filters),
+                                        space,
+                                        method,
+                                        skipDetectorRebuild,
+                                        listener),
+                        listener::onFailure));
+    }
+
+    /**
+     * After Sigma filters change in the Custom space, re-sends every rule they target or targeted,
+     * with the Custom filters now in place, then rebuilds each affected detector once. The rules
+     * promoted by the same request were already sent with their filters, and are left out.
+     * Best-effort, like the rest of the Security Analytics sync.
+     */
+    private void resyncSigmaFilterTargetsAsync(
+            PromotionContext context, ActionListener<Void> listener) {
+        Space targetSpace = Space.fromValue(context.targetSpace);
+        Set<String> ruleIds = new HashSet<>();
+        if (targetSpace == Space.CUSTOM) {
+            List<Map<String, Object>> changed = new ArrayList<>(context.sigmaFiltersToApply.values());
+            changed.addAll(
+                    context
+                            .oldVersions
+                            .getOrDefault(Constants.KEY_SIGMA_FILTERS, Collections.emptyMap())
+                            .values());
+            changed.addAll(
+                    context
+                            .deleteSnapshots
+                            .getOrDefault(Constants.KEY_SIGMA_FILTERS, Collections.emptyMap())
+                            .values());
+            for (Map<String, Object> filter : changed) {
+                if (filter != null) {
+                    MAPPER
+                            .valueToTree(filter)
+                            .path(Constants.KEY_DOCUMENT)
+                            .path(Constants.KEY_FILTER)
+                            .path(Constants.KEY_RULES)
+                            .forEach(id -> ruleIds.add(id.asText()));
+                }
+            }
+            ruleIds.removeAll(context.rulesToApply.keySet());
+        }
+        if (ruleIds.isEmpty()) {
+            listener.onResponse(null);
+            return;
+        }
+        ActionListener<Void> done =
+                ActionListener.wrap(
+                        v -> listener.onResponse(null),
+                        e -> {
+                            log.warn(
+                                    Constants.W_LOG_SAP_SYNC_RESOURCE_FAILED,
+                                    "rules",
+                                    ruleIds,
+                                    targetSpace,
+                                    e.getMessage());
+                            listener.onResponse(null);
+                        });
+        this.sigmaFilterService.findRulesInSpace(
+                ruleIds,
+                Space.CUSTOM,
+                ActionListener.wrap(
+                        customRules ->
+                                this.sigmaFilterService.findRulesInSpace(
+                                        ruleIds,
+                                        Space.STANDARD,
+                                        ActionListener.wrap(
+                                                standardRules -> {
+                                                    List<Map.Entry<Space, JsonNode>> sends = new ArrayList<>();
+                                                    customRules.values().forEach(r -> sends.add(Map.entry(Space.CUSTOM, r)));
+                                                    standardRules
+                                                            .values()
+                                                            .forEach(r -> sends.add(Map.entry(Space.STANDARD, r)));
+                                                    this.resendRulesThenRefresh(context, sends, done);
+                                                },
+                                                done::onFailure)),
+                        done::onFailure));
+    }
+
+    /**
+     * Re-sends the rules without rebuilding their detectors, then rebuilds each detector once. A rule
+     * or a detector rebuild Security Analytics refuses is recorded in {@link
+     * PromotionContext#sapRefusals}, so the promotion is rolled back and answered with the refusal,
+     * as for the rules the promotion itself sends.
+     */
+    private void resendRulesThenRefresh(
+            PromotionContext context,
+            List<Map.Entry<Space, JsonNode>> rules,
+            ActionListener<Void> listener) {
+        if (rules.isEmpty()) {
+            listener.onResponse(null);
+            return;
+        }
+        Set<String> ids = new HashSet<>();
+        GroupedActionListener<Void> group =
+                new GroupedActionListener<>(
+                        ActionListener.wrap(
+                                v ->
+                                        this.securityAnalyticsService.refreshDetectors(
+                                                new ArrayList<>(ids),
+                                                ActionListener.wrap(
+                                                        r -> listener.onResponse(null),
+                                                        e -> {
+                                                            if (TransportPostPromoteAction.isRefusal(e)) {
+                                                                context.sapRefusals.put(DETECTOR_REFRESH_REFUSAL, e);
+                                                            }
+                                                            listener.onFailure(e);
+                                                        })),
+                                listener::onFailure),
+                        rules.size());
+        for (Map.Entry<Space, JsonNode> rule : rules) {
+            String id = rule.getValue().path(Constants.KEY_ID).asText();
+            ids.add(id);
+            this.upsertSapRule(
+                    rule.getValue(),
+                    rule.getKey(),
+                    rule.getKey() == Space.CUSTOM ? RestRequest.Method.PUT : RestRequest.Method.POST,
+                    true,
+                    ActionListener.wrap(
+                            r -> group.onResponse(null),
+                            e -> {
+                                log.warn(
+                                        Constants.W_LOG_SAP_SYNC_RESOURCE_FAILED,
+                                        Constants.KEY_RULES,
+                                        id,
+                                        rule.getKey(),
+                                        e.getMessage());
+                                if (TransportPostPromoteAction.isRefusal(e)
+                                        || TransportPostPromoteAction.isRuleRejection(e)) {
+                                    context.sapRefusals.put(
+                                            TransportPostPromoteAction.sapKey(Constants.KEY_RULES, id), e);
+                                }
+                                group.onResponse(null);
+                            }));
         }
     }
 
@@ -1219,6 +1410,21 @@ public class TransportPostPromoteAction
         return TransportActionHelper.extractSecurityException(e) != null
                 || ExceptionsHelper.status(e) == RestStatus.FORBIDDEN;
     }
+
+    /**
+     * Whether Security Analytics refused to store a rule with a {@code 400}, such as a rule that,
+     * with the Custom Sigma filters applied, compiles to a query longer than a detector can store.
+     * The detectors would keep the old rule, so the promotion is rolled back as for a refusal.
+     */
+    private static boolean isRuleRejection(Exception e) {
+        OpenSearchException rejection =
+                (OpenSearchException) ExceptionsHelper.unwrap(e, OpenSearchException.class);
+        return rejection != null && rejection.status() == RestStatus.BAD_REQUEST;
+    }
+
+    /** The key a refused detector rebuild is recorded under in the promotion context. */
+    private static final String DETECTOR_REFRESH_REFUSAL =
+            "the rebuild of the detectors that use them";
 
     /** The key a rule or an integration is recorded under in the promotion context. */
     private static String sapKey(String resourceType, String id) {
@@ -1432,9 +1638,14 @@ public class TransportPostPromoteAction
 
     // ── SAP reconciliation after rollback (best-effort) ──────────────────────
 
-    private void reconcileSapAfterRollbackAsync(
-            PromotionContext context, ActionListener<Void> listener) {
+    private void reconcileSapAfterRollbackAsync(PromotionContext context, ActionListener<Void> done) {
         Space targetSpaceEnum = Space.fromValue(context.targetSpace);
+        // The rules the Sigma filter resync re-sent carry the promoted filters: send them again,
+        // composed with the filters the rollback restored, and rebuild their detectors.
+        ActionListener<Void> listener =
+                ActionListener.wrap(
+                        v -> this.resyncSigmaFilterTargetsAsync(context, done),
+                        e -> this.resyncSigmaFilterTargetsAsync(context, done));
 
         revertSapAppliedAsync(
                 context.rulesToApply,
@@ -1577,8 +1788,7 @@ public class TransportPostPromoteAction
                 this.securityAnalyticsService.upsertIntegration(
                         docNode, targetSpaceEnum, RestRequest.Method.PUT, sapListener);
             } else {
-                this.securityAnalyticsService.upsertRule(
-                        docNode, targetSpaceEnum, RestRequest.Method.PUT, sapListener);
+                this.upsertSapRule(docNode, targetSpaceEnum, RestRequest.Method.PUT, false, sapListener);
             }
             log.debug(Constants.D_LOG_SAP_ROLLBACK_RESTORED, resourceType, id, targetSpaceEnum);
         } else {
@@ -1683,8 +1893,7 @@ public class TransportPostPromoteAction
                 this.securityAnalyticsService.upsertIntegration(
                         docNode, targetSpaceEnum, RestRequest.Method.POST, sapListener);
             } else {
-                this.securityAnalyticsService.upsertRule(
-                        docNode, targetSpaceEnum, RestRequest.Method.POST, sapListener);
+                this.upsertSapRule(docNode, targetSpaceEnum, RestRequest.Method.POST, false, sapListener);
             }
         } else {
             next.onResponse(null);
@@ -1792,7 +2001,8 @@ public class TransportPostPromoteAction
                         changes.getKvdbs(),
                         changes.getDecoders(),
                         changes.getFilters(),
-                        changes.getRules())) {
+                        changes.getRules(),
+                        changes.getSigmaFilters())) {
             for (SpaceDiff.OperationItem item : items) {
                 if (item == null
                         || item.getOperation() == null
@@ -2229,11 +2439,13 @@ public class TransportPostPromoteAction
         final Map<String, Map<String, Object>> decodersToApply;
         final Map<String, Map<String, Object>> filtersToApply;
         final Map<String, Map<String, Object>> rulesToApply;
+        final Map<String, Map<String, Object>> sigmaFiltersToApply;
         final Set<String> integrationsToDelete;
         final Set<String> kvdbsToDelete;
         final Set<String> decodersToDelete;
         final Set<String> filtersToDelete;
         final Set<String> rulesToDelete;
+        final Set<String> sigmaFiltersToDelete;
         final String targetSpace;
 
         final Map<String, Map<String, Map<String, Object>>> oldVersions = new HashMap<>();
@@ -2266,11 +2478,13 @@ public class TransportPostPromoteAction
                 Map<String, Map<String, Object>> decodersToApply,
                 Map<String, Map<String, Object>> filtersToApply,
                 Map<String, Map<String, Object>> rulesToApply,
+                Map<String, Map<String, Object>> sigmaFiltersToApply,
                 Set<String> integrationsToDelete,
                 Set<String> kvdbsToDelete,
                 Set<String> decodersToDelete,
                 Set<String> filtersToDelete,
                 Set<String> rulesToDelete,
+                Set<String> sigmaFiltersToDelete,
                 String targetSpace) {
             this.enginePayload = enginePayload;
             this.policyToApply = policyToApply;
@@ -2279,11 +2493,13 @@ public class TransportPostPromoteAction
             this.decodersToApply = decodersToApply;
             this.filtersToApply = filtersToApply;
             this.rulesToApply = rulesToApply;
+            this.sigmaFiltersToApply = sigmaFiltersToApply;
             this.integrationsToDelete = integrationsToDelete;
             this.kvdbsToDelete = kvdbsToDelete;
             this.decodersToDelete = decodersToDelete;
             this.filtersToDelete = filtersToDelete;
             this.rulesToDelete = rulesToDelete;
+            this.sigmaFiltersToDelete = sigmaFiltersToDelete;
             this.targetSpace = targetSpace;
         }
 
@@ -2295,6 +2511,7 @@ public class TransportPostPromoteAction
                 case Constants.KEY_DECODERS -> decodersToApply;
                 case Constants.KEY_FILTERS -> filtersToApply;
                 case Constants.KEY_RULES -> rulesToApply;
+                case Constants.KEY_SIGMA_FILTERS -> sigmaFiltersToApply;
                 default -> Collections.emptyMap();
             };
         }
@@ -2306,6 +2523,7 @@ public class TransportPostPromoteAction
                 case Constants.KEY_DECODERS -> decodersToDelete;
                 case Constants.KEY_FILTERS -> filtersToDelete;
                 case Constants.KEY_RULES -> rulesToDelete;
+                case Constants.KEY_SIGMA_FILTERS -> sigmaFiltersToDelete;
                 default -> Collections.emptySet();
             };
         }

@@ -66,6 +66,38 @@ public class MockSecurityAnalyticsService implements SecurityAnalyticsService {
     }
 
     @Override
+    public void upsertRule(
+            JsonNode doc,
+            Space space,
+            Method method,
+            boolean skipDetectorRebuild,
+            ActionListener<? extends ActionResponse> listener) {
+        log.debug("MockSecurityAnalyticsService.upsertRule called");
+        listener.onResponse(null);
+    }
+
+    @Override
+    public void validateRule(
+            JsonNode doc, Space space, ActionListener<? extends ActionResponse> listener) {
+        log.debug("MockSecurityAnalyticsService.validateRule called");
+        listener.onResponse(null);
+    }
+
+    @Override
+    public void getRule(
+            String documentId, Space space, ActionListener<? extends ActionResponse> listener) {
+        log.debug("MockSecurityAnalyticsService.getRule called");
+        listener.onResponse(null);
+    }
+
+    @Override
+    public void refreshDetectors(
+            List<String> ruleIds, ActionListener<? extends ActionResponse> listener) {
+        log.debug("MockSecurityAnalyticsService.refreshDetectors called");
+        listener.onResponse(null);
+    }
+
+    @Override
     public void deleteRule(
             String id, Space space, ActionListener<? extends ActionResponse> listener) {
         log.debug("MockSecurityAnalyticsService.deleteRule called for id: {}", id);

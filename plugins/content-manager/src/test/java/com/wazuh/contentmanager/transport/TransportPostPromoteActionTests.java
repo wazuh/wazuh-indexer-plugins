@@ -64,6 +64,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService;
 import com.wazuh.contentmanager.cti.catalog.service.DetectorLookupService.DetectorRules;
 import com.wazuh.contentmanager.cti.catalog.service.SecurityAnalyticsService;
+import com.wazuh.contentmanager.cti.catalog.service.SigmaFilterService;
 import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
@@ -72,6 +73,7 @@ import org.mockito.ArgumentCaptor;
 
 import static com.wazuh.contentmanager.utils.TransientFailuresTests.allShardsFailed;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -1096,7 +1098,11 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                     changesWith("draft", "policy", "[{\"operation\":\"update\"}]"),
                     changesWith("draft", "integrations", "[null]"),
                     changesWith("draft", "policy", "[null]"),
-                    changesWith("test", "rules", "[null]")
+                    changesWith("test", "rules", "[null]"),
+                    // The optional Sigma filter list is validated like the others when present.
+                    changesWith("draft", "rules", "[]")
+                            .replace("}}", ",\"sigma_filters\":[{\"id\":\"x\"}]}}"),
+                    changesWith("draft", "rules", "[]").replace("}}", ",\"sigma_filters\":[null]}}")
                 }) {
             MessageStatusResponse response = promoteBody(body);
             assertEquals(body, RestStatus.BAD_REQUEST, response.getStatus());
@@ -1194,11 +1200,166 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                     "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/write]",
                     RestStatus.FORBIDDEN);
 
+    /** Security Analytics refusing to store a rule whose query no detector can store. */
+    private static final OpenSearchStatusException RULE_TOO_LONG =
+            new OpenSearchStatusException(
+                    "The rule compiles to a query of about 35096 characters once a detector stores it, more"
+                            + " than the 32000 of search.query.max_query_string_length, so it would never match.",
+                    RestStatus.BAD_REQUEST);
+
     /** A refusal of the Wazuh rule delete action, as the Security plugin raises it. */
     private static final OpenSearchSecurityException RULE_DELETE_REFUSAL =
             new OpenSearchSecurityException(
                     "no permissions for [cluster:admin/wazuh/securityanalytics/rule/custom/delete]",
                     RestStatus.FORBIDDEN);
+
+    /**
+     * The Sigma filter service of the next promotion run, or {@code null} for one with no filters.
+     */
+    private SigmaFilterService sigmaFilters;
+
+    /**
+     * What Security Analytics answers a detector refresh with in the next run, {@code null} for
+     * success.
+     */
+    private Exception refreshFailure;
+
+    /**
+     * A test to custom promotion adding the Sigma filter {@code f1}, which targets the Custom rule
+     * {@code rc}.
+     */
+    private static final String TEST_TO_CUSTOM_ADD_F1 =
+            "{\"space\":\"test\",\"changes\":{\"policy\":[],\"integrations\":[],\"kvdbs\":[],"
+                    + "\"decoders\":[],\"filters\":[],\"rules\":[],"
+                    + "\"sigma_filters\":[{\"operation\":\"add\",\"id\":\"f1\"}]}}";
+
+    /**
+     * A Sigma filter service that finds no stored filter and the Custom rule {@code rc}, so a
+     * promotion of a filter on {@code rc} re-sends that rule.
+     */
+    @SuppressWarnings("unchecked")
+    private static SigmaFilterService sigmaFiltersOnRc() {
+        SigmaFilterService service = noSigmaFilters();
+        doAnswer(
+                        invocation -> {
+                            ((ActionListener<Map<String, JsonNode>>) invocation.getArgument(2))
+                                    .onResponse(
+                                            invocation.getArgument(1) == Space.CUSTOM
+                                                    ? Map.of("rc", MAPPER.createObjectNode().put(Constants.KEY_ID, "rc"))
+                                                    : Map.of());
+                            return null;
+                        })
+                .when(service)
+                .findRulesInSpace(any(), any(), any());
+        return service;
+    }
+
+    /** A filter-only promotion re-sends the rule it targets, then rebuilds that rule's detectors. */
+    public void testSigmaFilterPromotionResendsItsRuleAndRefreshesTheDetectors() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, null, null);
+
+        Assert.assertEquals(RestStatus.OK, run.response.getStatus());
+        Assert.assertEquals(
+                List.of(
+                        "upsert rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "refresh detectors of [rc] as " + CALLER),
+                run.sapCalls);
+    }
+
+    /**
+     * A filter-only promotion whose rule Security Analytics refuses rolls back and answers with the
+     * refusal, as a promotion of the rule itself does, instead of answering 200 with the rule in
+     * Security Analytics unchanged.
+     */
+    public void testRefusedSigmaFilterRuleRollsBackAndAnswersTheRefusal() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, RULE_WRITE_REFUSAL, null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        "rule rc",
+                        RULE_WRITE_REFUSAL.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                "the filter written to the custom space must be removed again, and no hash updated",
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
+        Assert.assertEquals(
+                "the rollback sends the rule again as the plugin, with the restored filters, and rebuilds"
+                        + " its detectors",
+                List.of(
+                        "upsert rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "refresh detectors of [rc] as " + CALLER,
+                        "upsert rule rc " + Space.CUSTOM + " as null",
+                        "refresh detectors of [rc] as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A rule that, with the Custom Sigma filters applied, Security Analytics cannot store rolls the
+     * promotion back and answers 400, naming the rule: otherwise the detectors would leave the rule
+     * out while the promotion answered 200.
+     */
+    public void testSigmaFilterRuleTooLongForADetectorRollsBackWithBadRequest() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, RULE_TOO_LONG, null);
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule rc", RULE_TOO_LONG.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                "the filter written to the custom space must be removed again, and no hash updated",
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A detector rebuild Security Analytics refuses after a filter-only promotion rolls it back too.
+     */
+    public void testRefusedDetectorRefreshRollsBackASigmaFilterPromotion() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+        this.refreshFailure =
+                new OpenSearchSecurityException(
+                        "no permissions for [cluster:admin/wazuh/securityanalytics/detectors/refresh]",
+                        RestStatus.FORBIDDEN);
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, null, null);
+
+        Assert.assertEquals(RestStatus.FORBIDDEN, run.response.getStatus());
+        Assert.assertTrue(
+                run.response.getMessage(),
+                run.response.getMessage().contains("the rebuild of the detectors that use them"));
+        Assert.assertEquals(
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
+        Assert.assertEquals(
+                "the rollback sends the rule again as the plugin, with the restored filters, and rebuilds"
+                        + " its detectors",
+                List.of(
+                        "upsert rule rc " + Space.CUSTOM + " as " + CALLER,
+                        "refresh detectors of [rc] as " + CALLER,
+                        "upsert rule rc " + Space.CUSTOM + " as null",
+                        "refresh detectors of [rc] as null"),
+                run.sapCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
 
     /** What a promotion run against mocked services answered and called. */
     private static final class PromotionRun {
@@ -1274,7 +1435,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "draft",
                         Set.of("r1", "i1"),
                         "test",
-                        Set.of("r2", "r3", "rt", "i1"),
+                        Set.of("r2", "r3", "rt", "i1", "f1"),
                         "custom",
                         Set.of("rc", "i1"));
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
@@ -1296,9 +1457,14 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                                     String space = (String) args[1];
                                     String id = (String) args[2];
                                     boolean exists = held.getOrDefault(space, Set.of()).contains(id);
-                                    ((ActionListener<Object>) last)
-                                            .onResponse(
-                                                    exists ? TransportPostPromoteActionTests.resource(id, space) : null);
+                                    Map<String, Object> found =
+                                            exists ? TransportPostPromoteActionTests.resource(id, space) : null;
+                                    if (found != null && id.startsWith("f")) {
+                                        // A Sigma filter, on the Custom rule rc.
+                                        ((Map<String, Object>) found.get(Constants.KEY_DOCUMENT))
+                                                .put(Constants.KEY_FILTER, Map.of(Constants.KEY_RULES, List.of("rc")));
+                                    }
+                                    ((ActionListener<Object>) last).onResponse(found);
                                     return null;
                                 case "buildEnginePayload":
                                     // The whole-space payload (space name only) is what a rollback loads back.
@@ -1339,27 +1505,30 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         });
 
         SecurityAnalyticsService sap = mock(SecurityAnalyticsService.class);
-        doAnswer(
-                        invocation -> {
-                            String id = ((JsonNode) invocation.getArgument(0)).path(Constants.KEY_ID).asText();
-                            run.sapCalls.add(
-                                    "upsert rule "
-                                            + id
-                                            + " "
-                                            + invocation.getArgument(1)
-                                            + " as "
-                                            + threadContext.getTransient(CALLER_TRANSIENT));
-                            ActionListener<Object> listener = invocation.getArgument(3);
-                            Exception failure = upsertFailure.apply(id);
-                            if (failure != null) {
-                                listener.onFailure(failure);
-                            } else {
-                                listener.onResponse(null);
-                            }
-                            return null;
-                        })
-                .when(sap)
-                .upsertRule(any(), any(), any(), any());
+        // The rule upsert, with or without the Sigma filters' skipDetectorRebuild flag: the listener is
+        // the last argument of both overloads.
+        org.mockito.stubbing.Answer<Object> upsertRule =
+                invocation -> {
+                    String id = ((JsonNode) invocation.getArgument(0)).path(Constants.KEY_ID).asText();
+                    run.sapCalls.add(
+                            "upsert rule "
+                                    + id
+                                    + " "
+                                    + invocation.getArgument(1)
+                                    + " as "
+                                    + threadContext.getTransient(CALLER_TRANSIENT));
+                    ActionListener<Object> listener =
+                            invocation.getArgument(invocation.getArguments().length - 1);
+                    Exception failure = upsertFailure.apply(id);
+                    if (failure != null) {
+                        listener.onFailure(failure);
+                    } else {
+                        listener.onResponse(null);
+                    }
+                    return null;
+                };
+        doAnswer(upsertRule).when(sap).upsertRule(any(), any(), any(), any());
+        doAnswer(upsertRule).when(sap).upsertRule(any(), any(), any(), anyBoolean(), any());
         doAnswer(
                         invocation -> {
                             String id = invocation.getArgument(0);
@@ -1412,6 +1581,23 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         })
                 .when(sap)
                 .addRuleToDetectors(anyString(), any(), any());
+        doAnswer(
+                        invocation -> {
+                            run.sapCalls.add(
+                                    "refresh detectors of "
+                                            + new TreeSet<>((List<String>) invocation.getArgument(0))
+                                            + " as "
+                                            + threadContext.getTransient(CALLER_TRANSIENT));
+                            ActionListener<Object> listener = invocation.getArgument(1);
+                            if (this.refreshFailure != null) {
+                                listener.onFailure(this.refreshFailure);
+                            } else {
+                                listener.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(sap)
+                .refreshDetectors(any(), any());
 
         DetectorLookupService detectorLookup = mock(DetectorLookupService.class);
         doAnswer(
@@ -1528,6 +1714,7 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         sap,
                         client,
                         detectorLookup);
+        action.setSigmaFilterService(this.sigmaFilters != null ? this.sigmaFilters : noSigmaFilters());
         threadContext.putTransient(CALLER_TRANSIENT, CALLER);
         AtomicReference<MessageStatusResponse> response = new AtomicReference<>();
         action.doExecute(
@@ -1544,6 +1731,21 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
      * sent as the plugin, so no role needs the internal reload action, and the caller's context is
      * back afterwards.
      */
+    /** A Sigma filter service that finds no filter, so every rule is sent as it is. */
+    @SuppressWarnings("unchecked")
+    private static SigmaFilterService noSigmaFilters() {
+        SigmaFilterService service = mock(SigmaFilterService.class);
+        doAnswer(
+                        invocation -> {
+                            ((ActionListener<Map<String, List<JsonNode>>>) invocation.getArgument(2))
+                                    .onResponse(Map.of());
+                            return null;
+                        })
+                .when(service)
+                .filtersByRule(any(), any(), any());
+        return service;
+    }
+
     public void testAcceptedSyncCompletesAndReloadsAsThePlugin() {
         PromotionRun run = this.promote(DRAFT_TO_TEST_ADD_R1, null, null);
 
@@ -1586,6 +1788,25 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
         Assert.assertEquals("never sent", run.reloadSentWith.get());
         Assert.assertEquals("the Engine was never loaded", List.of(), run.engineCalls);
         Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A promoted rule Security Analytics cannot store, answered with a {@code 400}, rolls the
+     * promotion back too: the detectors would keep the old rule.
+     */
+    public void testRuleSecurityAnalyticsCannotStoreRollsBackWithBadRequest() {
+        PromotionRun run = this.promote(DRAFT_TO_TEST_ADD_R1, RULE_TOO_LONG, null);
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT, Constants.E_PROMOTION_SAP_REFUSED, "rule r1", RULE_TOO_LONG.getMessage()),
+                run.response.getMessage());
+        Assert.assertEquals(
+                List.of(
+                        "write wazuh-threatintel-rules [r1] test", "delete wazuh-threatintel-rules [r1] test"),
+                run.contentCalls);
+        Assert.assertEquals("never sent", run.reloadSentWith.get());
     }
 
     /**

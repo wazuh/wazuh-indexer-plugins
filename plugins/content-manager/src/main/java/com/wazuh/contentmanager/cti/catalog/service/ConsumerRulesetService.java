@@ -22,8 +22,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchException;
 import org.opensearch.action.admin.indices.resolve.ResolveIndexAction;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.action.ActionResponse;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.env.Environment;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.transport.client.Client;
@@ -45,6 +49,7 @@ import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Policy;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
+import com.wazuh.contentmanager.cti.catalog.utils.SigmaFilterComposer;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 
@@ -78,6 +83,7 @@ public class ConsumerRulesetService extends AbstractConsumerService {
     private final SpaceService spaceService;
     private final UserOverridesService userOverridesService;
     private DetectorLookupService detectorLookupService;
+    private SigmaFilterService sigmaFilterService;
 
     private StandardSpaceReconciler reconciler;
 
@@ -109,6 +115,7 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         this.spaceService = spaceService;
         this.userOverridesService = userOverridesService;
         this.detectorLookupService = new DetectorLookupService(client);
+        this.sigmaFilterService = new SigmaFilterService(client);
         this.reconciler = new StandardSpaceReconciler(client, securityAnalyticsService);
 
         this.mapper = new ObjectMapper();
@@ -122,6 +129,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
     /** Injects a {@link DetectorLookupService} instance, used by tests to provide a mock. */
     void setDetectorLookupService(DetectorLookupService detectorLookupService) {
         this.detectorLookupService = detectorLookupService;
+    }
+
+    /** Injects a {@link SigmaFilterService} instance, used by tests to provide a mock. */
+    void setSigmaFilterService(SigmaFilterService sigmaFilterService) {
+        this.sigmaFilterService = sigmaFilterService;
     }
 
     /** Injects a {@link StandardSpaceReconciler} instance, used by tests to provide a mock. */
@@ -601,15 +613,18 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                 return failed.isEmpty();
             }
 
+            // The detectors read the Standard rules with the Custom Sigma filters applied. The rule
+            // documents themselves are never rewritten: the composed copy only goes to Security
+            // Analytics.
+            Map<String, List<JsonNode>> filtersByRule =
+                    this.awaitResult(l -> this.sigmaFilterService.filtersByRule(Space.CUSTOM, l));
+
             CountDownLatch latch = new CountDownLatch(docs.size());
             AtomicInteger sent = new AtomicInteger();
 
             docs.forEach(
                     (id, doc) -> {
-                        this.securityAnalyticsService.upsertRule(
-                                doc,
-                                Space.STANDARD,
-                                RestRequest.Method.POST,
+                        ActionListener<ActionResponse> plain =
                                 ActionListener.wrap(
                                         response -> {
                                             sent.incrementAndGet();
@@ -619,6 +634,32 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                                             failed.add(id);
                                             log.debug(Constants.D_LOG_SAP_ITEM_FAILED, "Rule", id, e.getMessage());
                                             latch.countDown();
+                                        });
+                        JsonNode composed = SigmaFilterComposer.applyOrKeep(doc, filtersByRule);
+                        if (composed.equals(doc)) {
+                            this.upsertStandardRule(doc, plain);
+                            return;
+                        }
+                        this.upsertStandardRule(
+                                composed,
+                                ActionListener.wrap(
+                                        plain::onResponse,
+                                        e -> {
+                                            if (!isBadRequest(e)) {
+                                                plain.onFailure(e);
+                                                return;
+                                            }
+                                            // A filter never blocks the rule it targets: when CTI changed the
+                                            // rule so that it no longer fits a detector with its filters, it
+                                            // goes without them until they fit again.
+                                            log.warn(
+                                                    Constants.W_LOG_SIGMA_FILTERS_DO_NOT_FIT,
+                                                    id,
+                                                    filtersByRule.get(id).stream()
+                                                            .map(f -> f.path(Constants.KEY_ID).asText())
+                                                            .toList(),
+                                                    e.getMessage());
+                                            this.upsertStandardRule(doc, plain);
                                         }));
                     });
 
@@ -643,6 +684,19 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             log.error(Constants.E_LOG_SAP_SYNC_UNEXPECTED, "rules", e.getMessage());
             return false;
         }
+    }
+
+    /** Sends a Standard rule to Security Analytics. */
+    private void upsertStandardRule(JsonNode rule, ActionListener<ActionResponse> listener) {
+        this.securityAnalyticsService.upsertRule(
+                rule, Space.STANDARD, RestRequest.Method.POST, listener);
+    }
+
+    /** Whether Security Analytics refused a rule with a {@code 400}: it cannot store it. */
+    private static boolean isBadRequest(Exception e) {
+        OpenSearchException rejection =
+                (OpenSearchException) ExceptionsHelper.unwrap(e, OpenSearchException.class);
+        return rejection != null && rejection.status() == RestStatus.BAD_REQUEST;
     }
 
     /**
