@@ -27,7 +27,9 @@ services:
       "
 
   # Development certificates only. The Wazuh indexer reads its own from a directory,
-  # with the file names it expects, owned by its service user (uid 101).
+  # with the file names it expects. It refuses to start unless they are owned by root and
+  # not writable by anyone else: root, group of its service user (101), mode 0640. The
+  # ownership is set on every start, so certificates of an earlier version get it too.
   wazuh-certs-generator:
     image: wazuh/wazuh-certs-generator:${WAZUH_CERTS_GENERATOR_VERSION}
     hostname: wazuh-certs-generator
@@ -36,16 +38,19 @@ services:
         condition: service_completed_successfully
     entrypoint: >
       sh -c '
-        if [ -f /certificates/wazuh.indexer/indexer.pem ]; then echo "The certificates already exist"; exit 0; fi;
-        /entrypoint.sh &&
-        mkdir -p /certificates/wazuh.indexer &&
-        cp /certificates/root-ca.pem /certificates/admin.pem /certificates/admin-key.pem /certificates/wazuh.indexer/ &&
-        cp /certificates/wazuh.indexer.pem /certificates/wazuh.indexer/indexer.pem &&
-        cp /certificates/wazuh.indexer-key.pem /certificates/wazuh.indexer/indexer-key.pem &&
-        chown 1000:999 /certificates /certificates/*.pem /certificates/*.key &&
-        chmod 750 /certificates && chmod 440 /certificates/*.pem /certificates/*.key &&
-        chown -R 101:101 /certificates/wazuh.indexer &&
-        chmod 500 /certificates/wazuh.indexer && chmod 400 /certificates/wazuh.indexer/*
+        if [ -f /certificates/wazuh.indexer/indexer.pem ]; then
+          echo "The certificates already exist";
+        else
+          /entrypoint.sh &&
+          mkdir -p /certificates/wazuh.indexer &&
+          cp /certificates/root-ca.pem /certificates/admin.pem /certificates/admin-key.pem /certificates/wazuh.indexer/ &&
+          cp /certificates/wazuh.indexer.pem /certificates/wazuh.indexer/indexer.pem &&
+          cp /certificates/wazuh.indexer-key.pem /certificates/wazuh.indexer/indexer-key.pem &&
+          chown 1000:999 /certificates /certificates/*.pem /certificates/*.key &&
+          chmod 750 /certificates && chmod 440 /certificates/*.pem /certificates/*.key || exit 1;
+        fi;
+        chown -R 0:101 /certificates/wazuh.indexer &&
+        chmod 750 /certificates/wazuh.indexer && chmod 640 /certificates/wazuh.indexer/*
       '
     volumes:
       - ./certs/:/certificates/
@@ -119,6 +124,10 @@ services:
       - WAZUH_INDEXER_PASSWORD=${WAZUH_INDEXER_ADMIN_PASSWORD}
       - WAZUH_GENERATOR_FINDINGS_DELAY=${WAZUH_GENERATOR_FINDINGS_DELAY}
       - WAZUH_CUSTOM_STREAM=${WAZUH_CUSTOM_STREAM}
+      # What the custom data stream receives: events, or findings (Amazon Security Lake).
+      - WAZUH_CUSTOM_KIND=${WAZUH_CUSTOM_KIND:-events}
+      # Share of them the custom data stream receives.
+      - WAZUH_CUSTOM_RATIO=${WAZUH_CUSTOM_RATIO:-0.2}
     command: ["-a", "wazuh.indexer", "--ca", "/certs/root-ca.pem"]
     volumes:
       - ./certs/root-ca.pem:/certs/root-ca.pem:ro
