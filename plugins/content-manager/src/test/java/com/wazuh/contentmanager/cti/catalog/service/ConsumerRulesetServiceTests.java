@@ -56,6 +56,7 @@ import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
@@ -63,6 +64,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -126,7 +128,7 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                         invocation -> {
                             invocation
                                     .<ActionListener<UserOverrides>>getArgument(1)
-                                    .onResponse(new UserOverrides(null, null, null));
+                                    .onResponse(new UserOverrides(null, null, null, new ArrayList<>()));
                             return null;
                         })
                 .when(this.userOverridesService)
@@ -559,6 +561,32 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
         ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
         verify(this.consumersIndex).setConsumer(captor.capture());
         Assert.assertEquals(List.of("integrations"), captor.getValue().getPendingSyncPhases());
+    }
+
+    /**
+     * The user's overrides are applied before the rules are sent to Security Analytics, so a rule the
+     * user disabled never reaches a detector as CTI wrote it. Every path that rebuilds the content
+     * (incremental update, resync, plan change, snapshot load) ends in this pass.
+     */
+    public void testUserOverridesAreAppliedBeforeTheRulesAreSent() throws Exception {
+        this.mockExistingConsumerDoc(Collections.emptyList());
+        this.mockIndexResolution(name -> false);
+        this.mockResourcesBySpace(Constants.INDEX_INTEGRATIONS, Collections.emptyMap());
+        this.mockResourcesBySpace(
+                Constants.INDEX_RULES, Map.of("rule-1", Map.of("document", Map.of("name", "one"))));
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<?>>getArgument(3).onResponse(null);
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .upsertRule(any(), eq(Space.STANDARD), any(), any());
+
+        this.synchronizer.onSyncComplete(true);
+
+        InOrder order = inOrder(this.userOverridesService, this.securityAnalyticsService);
+        order.verify(this.userOverridesService).apply(eq(Space.STANDARD.toString()), any());
+        order.verify(this.securityAnalyticsService).upsertRule(any(), eq(Space.STANDARD), any(), any());
     }
 
     /** Symmetric to the integrations case: a rules-only failure sets only "rules" as pending. */

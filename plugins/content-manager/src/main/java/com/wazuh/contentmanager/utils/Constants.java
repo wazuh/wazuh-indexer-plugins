@@ -66,6 +66,19 @@ public class Constants {
             "Cannot delete integration because it has %s attached.";
     public static final String E_400_PROTECTED_INTEGRATION =
             "Integration [%s] is protected and cannot be modified.";
+    public static final String E_400_STANDARD_RULE_ENABLED_ONLY =
+            "Rule [%s] is a Standard rule: only 'enabled' can be changed. Remove %s from the request.";
+    public static final String E_400_RULE_DISABLE_EMPTIES_INTEGRATION =
+            "Rule [%s] cannot be disabled because it is the last enabled rule of integration [%s]. "
+                    + "Disable the integration instead, or keep another of its rules enabled.";
+    public static final String E_500_RULE_DISABLE_CHECK_FAILED =
+            "Rule [%s] was not disabled: could not verify that its integration keeps an enabled rule "
+                    + "(cause: %s).";
+    public static final String E_500_RULE_STATE_NOT_RECORDED =
+            "Rule [%s] was not changed: its state could not be recorded in the user overrides registry "
+                    + "(cause: %s).";
+    public static final String E_400_STANDARD_RULE_ENABLED_NOT_BOOLEAN =
+            "Field 'enabled' of Standard rule [%s] must be true or false.";
     public static final String E_400_INVALID_PROMOTION_OPERATION_FOR_POLICY =
             "Only 'update' operation is supported for policy.";
     public static final String E_400_POLICY_ID_MISMATCH =
@@ -627,6 +640,18 @@ public class Constants {
     public static final String W_LOG_USER_OVERRIDES_INTEGRATION_MISSING =
             "Integration [{}] is recorded in the user overrides registry but is not in space [{}]; "
                     + "skipping it. The decision is kept in case the integration comes back.";
+    public static final String I_LOG_USER_OVERRIDES_RULES_APPLIED =
+            "Applied user overrides to {} rule(s) in space [{}]";
+    public static final String W_LOG_USER_OVERRIDES_RULE_MISSING =
+            "Rule [{}] is disabled in the user overrides registry but is not in space [{}]; "
+                    + "skipping it. The decision is kept in case the rule comes back.";
+    public static final String E_LOG_RULE_DISABLE_CHECK_FAILED =
+            "Could not read the integrations of rule [{}] to check that one keeps an enabled rule ({}): {}";
+    public static final String E_LOG_RULE_STATE_NOT_RECORDED =
+            "Failed to record rule [{}] in the user overrides registry; the request is refused: {}";
+    public static final String W_LOG_RULE_STATE_UNDO_FAILED =
+            "Failed to put back the user overrides registry entry of rule [{}] after its change was refused."
+                    + " The next content rebuild of the standard space applies the recorded state: {}";
     public static final String W_LOG_USER_OVERRIDES_POLICY_MISSING =
             "No policy found for space [{}] while applying user overrides. The registry is durable, so the"
                     + " next synchronization will apply them.";
@@ -1078,6 +1103,7 @@ public class Constants {
     public static final String KEY_POLICY_SETTINGS = "policy";
     public static final String KEY_STORED_FILTERS = "filters";
     public static final String KEY_INTEGRATION_OVERRIDES = "integrations";
+    public static final String KEY_RULE_OVERRIDES = "rules";
     public static final String KEY_DETECTOR_ENABLED = "detector_enabled";
     public static final String KEY_MODE = "mode";
     public static final String KEY_DETECTOR = "detector";
@@ -1199,6 +1225,7 @@ public class Constants {
     public static final String Q_DOCUMENT_ID = "document.id";
     public static final String Q_DOCUMENT_ENABLED = "document.enabled";
     public static final String Q_DOCUMENT_TITLE = "document.metadata.title";
+    public static final String Q_DOCUMENT_RULES = "document.rules";
     public static final String Q_HASH = "hash.sha256";
     public static final String Q_HITS = "hits";
 
