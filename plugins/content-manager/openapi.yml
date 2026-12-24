@@ -1520,8 +1520,10 @@ paths:
         The same rollback runs when SAP refuses a promoted rule or integration: the user lacks one
         of the SAP actions the promotion runs (granted by `plugin:content_manager/promote/post`),
         or SAP answers `403` itself, for example because a detector the change updates reads event
-        indices the user cannot read. Every rule and integration is still sent, and the endpoint
-        answers `403` with a message naming each refused resource. The space hash is not updated,
+        indices the user cannot read. When the promotion changes Sigma filters, it also runs when
+        SAP reports detectors it could not rebuild, which would keep their old queries. Every rule
+        and integration is still sent, and the endpoint answers `403` (`500` for detectors not
+        rebuilt) with a message naming each refused resource and why. The space hash is not updated,
         and the Engine is left with, or loaded again with, the restored space. Any other SAP
         failure is logged and the promotion completes.
 

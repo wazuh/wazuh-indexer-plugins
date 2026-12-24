@@ -69,6 +69,7 @@ import com.wazuh.contentmanager.cti.catalog.service.SpaceService;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WRefreshDetectorsResponse;
 import org.mockito.ArgumentCaptor;
 
 import static com.wazuh.contentmanager.utils.TransientFailuresTests.allShardsFailed;
@@ -1224,6 +1225,9 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
      */
     private Exception refreshFailure;
 
+    /** Detectors the mocked detector refresh reports it could not rebuild, by id, with the reason. */
+    private Map<String, String> refreshFailedDetectors = Map.of();
+
     /**
      * A test to custom promotion adding the Sigma filter {@code f1}, which targets the Custom rule
      * {@code rc}.
@@ -1359,6 +1363,41 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                         "refresh detectors of [rc] as null"),
                 run.sapCalls);
         Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /**
+     * A detector Security Analytics reports it could not rebuild keeps the queries compiled before
+     * the promotion, so the promotion is rolled back and answers 500, naming the detector and why.
+     */
+    public void testADetectorTheRefreshCouldNotRebuildRollsBackASigmaFilterPromotion() {
+        this.sigmaFilters = sigmaFiltersOnRc();
+        this.refreshFailedDetectors = Map.of("d-1", "workflow not found");
+
+        PromotionRun run = this.promote(TEST_TO_CUSTOM_ADD_F1, null, null);
+
+        Assert.assertEquals(RestStatus.INTERNAL_SERVER_ERROR, run.response.getStatus());
+        Assert.assertEquals(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_PROMOTION_SAP_REFUSED,
+                        "the rebuild of the detectors that use them",
+                        String.format(
+                                Locale.ROOT, Constants.E_500_DETECTORS_NOT_REBUILT, 1, "d-1 (workflow not found)")),
+                run.response.getMessage());
+        Assert.assertEquals(
+                "the filter written to the custom space must be removed again, and no hash updated",
+                List.of(
+                        "write wazuh-threatintel-sigma_filters [f1] custom",
+                        "delete wazuh-threatintel-sigma_filters [f1] custom"),
+                run.contentCalls);
+        Assert.assertEquals(CALLER, run.callerAfter);
+    }
+
+    /** A refresh that rebuilt every detector lets the promotion through. */
+    public void testDetectorsNotRebuiltIsNullWhenEveryDetectorWasRebuilt() {
+        Assert.assertNull(
+                TransportPostPromoteAction.detectorsNotRebuilt(new WRefreshDetectorsResponse(3)));
+        Assert.assertNull(TransportPostPromoteAction.detectorsNotRebuilt(null));
     }
 
     /** What a promotion run against mocked services answered and called. */
@@ -1592,7 +1631,10 @@ public class TransportPostPromoteActionTests extends OpenSearchTestCase {
                             if (this.refreshFailure != null) {
                                 listener.onFailure(this.refreshFailure);
                             } else {
-                                listener.onResponse(null);
+                                listener.onResponse(
+                                        new WRefreshDetectorsResponse(
+                                                this.refreshFailedDetectors.isEmpty() ? 1 : 0,
+                                                this.refreshFailedDetectors));
                             }
                             return null;
                         })

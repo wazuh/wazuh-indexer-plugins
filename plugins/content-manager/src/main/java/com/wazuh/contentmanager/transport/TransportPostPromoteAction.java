@@ -69,6 +69,7 @@ import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.rest.model.SpaceDiff;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.securityanalytics.action.WRefreshDetectorsResponse;
 
 /**
  * Transport action for POST /promote. Executes the full promotion process: validation, engine
@@ -1323,9 +1324,9 @@ public class TransportPostPromoteAction
 
     /**
      * Re-sends the rules without rebuilding their detectors, then rebuilds each detector once. A rule
-     * or a detector rebuild Security Analytics refuses is recorded in {@link
-     * PromotionContext#sapRefusals}, so the promotion is rolled back and answered with the refusal,
-     * as for the rules the promotion itself sends.
+     * or a detector rebuild Security Analytics refuses, and a detector it reports it could not
+     * rebuild, is recorded in {@link PromotionContext#sapRefusals}, so the promotion is rolled back
+     * and answered with the refusal, as for the rules the promotion itself sends.
      */
     private void resendRulesThenRefresh(
             PromotionContext context,
@@ -1343,7 +1344,15 @@ public class TransportPostPromoteAction
                                         this.securityAnalyticsService.refreshDetectors(
                                                 new ArrayList<>(ids),
                                                 ActionListener.wrap(
-                                                        r -> listener.onResponse(null),
+                                                        r -> {
+                                                            Exception failed = TransportPostPromoteAction.detectorsNotRebuilt(r);
+                                                            if (failed == null) {
+                                                                listener.onResponse(null);
+                                                                return;
+                                                            }
+                                                            context.sapRefusals.put(DETECTOR_REFRESH_REFUSAL, failed);
+                                                            listener.onFailure(failed);
+                                                        },
                                                         e -> {
                                                             if (TransportPostPromoteAction.isRefusal(e)) {
                                                                 context.sapRefusals.put(DETECTOR_REFRESH_REFUSAL, e);
@@ -1420,6 +1429,28 @@ public class TransportPostPromoteAction
         OpenSearchException rejection =
                 (OpenSearchException) ExceptionsHelper.unwrap(e, OpenSearchException.class);
         return rejection != null && rejection.status() == RestStatus.BAD_REQUEST;
+    }
+
+    /**
+     * The failure of a detector refresh that answered with detectors it could not rebuild. They keep
+     * the queries compiled before the promotion, so the promotion cannot be reported as done.
+     *
+     * @param response the refresh response
+     * @return the failure naming each detector and its reason, or null if every detector was rebuilt
+     */
+    static Exception detectorsNotRebuilt(Object response) {
+        if (!(response instanceof WRefreshDetectorsResponse refresh) || refresh.getFailed().isEmpty()) {
+            return null;
+        }
+        return new OpenSearchStatusException(
+                String.format(
+                        Locale.ROOT,
+                        Constants.E_500_DETECTORS_NOT_REBUILT,
+                        refresh.getFailed().size(),
+                        refresh.getFailed().entrySet().stream()
+                                .map(f -> f.getKey() + " (" + f.getValue() + ")")
+                                .collect(Collectors.joining(", "))),
+                RestStatus.INTERNAL_SERVER_ERROR);
     }
 
     /** The key a refused detector rebuild is recorded under in the promotion context. */

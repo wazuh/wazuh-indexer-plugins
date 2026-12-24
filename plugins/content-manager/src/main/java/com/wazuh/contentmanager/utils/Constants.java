@@ -215,6 +215,8 @@ public class Constants {
             "Error in Security Analytics."; // Used for both BAD_REQUEST and INTERNAL_SERVER_ERROR
     public static final String E_500_MISSING_DRAFT_POLICY = "Draft policy not found.";
     public static final String E_500_POLICY_NOT_FOUND_FOR_SPACE = "Policy of space [%s] not found.";
+    public static final String E_500_DETECTORS_NOT_REBUILT =
+            "%d detectors could not be rebuilt and keep their previous queries: %s";
     public static final String E_500_POLICY_LINKS_RETRIES_EXHAUSTED =
             "Could not update the [%s] list of the [%s] policy after %d conflicting attempts.";
     public static final String E_500_VERSION_NOT_FOUND = "Unable to determine current Wazuh version.";
