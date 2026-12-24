@@ -4,6 +4,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#1777](https://github.com/wazuh/wazuh-indexer-plugins/issues/1777) | Add Sigma filters: narrow the events Standard and Custom rules match without changing them, through `/_plugins/_content_manager/sigma_filters`, the promotion, log test (`sigma_filters`) and the `wazuh-threatintel-sigma-filters` index |
 | [#1861](https://github.com/wazuh/wazuh-indexer-plugins/issues/1861) | Add the `wazuh.case` fields to the FIM, SCA, vulnerabilities and IT Hygiene inventory state indices, added to existing indices on upgrade |
 
 ### Changed

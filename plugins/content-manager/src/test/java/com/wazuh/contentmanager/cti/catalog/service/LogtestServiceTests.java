@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.core.action.ActionListener;
@@ -40,12 +41,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.rest.model.RestResponse;
 import com.wazuh.contentmanager.utils.CapturingAppender;
+import com.wazuh.contentmanager.utils.Constants;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -53,6 +56,7 @@ import org.mockito.MockitoAnnotations;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 /**
@@ -80,6 +84,111 @@ public class LogtestServiceTests extends OpenSearchTestCase {
         super.setUp();
         this.closeable = MockitoAnnotations.openMocks(this);
         this.service = new LogtestService(this.engine, this.securityAnalytics, this.client);
+        // The evaluated rules get the Sigma filters of a space; none unless a test says otherwise.
+        this.service.setSigmaFilterService(sigmaFilters(Collections.emptyMap()));
+    }
+
+    /** A Sigma filter source that answers at once with the given filters, by target rule id. */
+    @SuppressWarnings("unchecked")
+    private static SigmaFilterService sigmaFilters(Map<String, List<JsonNode>> byRule) {
+        SigmaFilterService filters = mock(SigmaFilterService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<Map<String, List<JsonNode>>>>getArgument(2)
+                                    .onResponse(byRule);
+                            return null;
+                        })
+                .when(filters)
+                .filtersByRule(any(Space.class), any(), any(ActionListener.class));
+        return filters;
+    }
+
+    /**
+     * The detection log test evaluates the rules with the Sigma filters of the requested space
+     * applied, as the detectors run them.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDetection_appliesTheSigmaFiltersOfTheRequestedSpace() throws Exception {
+        // spotless:off
+        SearchHit integrationHit = createHit(1, "int-1",
+            String.format(Locale.ROOT, """
+            {"document": {"rules": ["%s"], "category": "test", "metadata": {"title": "Test Integration"}}}
+            """, RULE_ID));
+        SearchHit ruleHit = createHit(2, "rule-1",
+            String.format(Locale.ROOT, """
+            {"document": {"id": "%s", "detection": {"selection": {"event.kind": "event"}, "condition": "selection"}, "logsource": {"product": "test"}}}
+            """, RULE_ID));
+        JsonNode filter = MAPPER.readTree(String.format(Locale.ROOT, """
+            {"id": "a1776000-0000-4000-8000-000000000001", "logsource": {"product": "test"},
+             "filter": {"rules": ["%s"], "selection": {"user.name": "scanner"}, "condition": "not selection"}}
+            """, RULE_ID));
+        // spotless:on
+        mockClientSearchAsync(createSearchResponse(integrationHit), createSearchResponse(ruleHit));
+        SigmaFilterService filters = sigmaFilters(Map.of(RULE_ID, List.of(filter)));
+        this.service.setSigmaFilterService(filters);
+        ArgumentCaptor<List<String>> bodies = ArgumentCaptor.forClass(List.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<String>>getArgument(5).onResponse("{\"matches\":[]}");
+                            return null;
+                        })
+                .when(this.securityAnalytics)
+                .evaluateRulesAsync(
+                        anyString(),
+                        bodies.capture(),
+                        anyString(),
+                        anyString(),
+                        anyList(),
+                        any(ActionListener.class));
+
+        ActionListener<RestResponse> listener = mock(ActionListener.class);
+        this.service.executeDetectionAsync(
+                INTEGRATION_ID, Space.STANDARD, Space.TEST, MAPPER.readTree("{}"), listener);
+
+        verify(filters).filtersByRule(eq(Space.TEST), eq(List.of(RULE_ID)), any(ActionListener.class));
+        Assert.assertEquals(
+                "(selection) and (not _filt_a177600000_selection)",
+                MAPPER.readTree(bodies.getValue().get(0)).at("/detection/condition").asText());
+    }
+
+    /** With no filter space ("sigma_filters": "none"), no Sigma filter is read or applied. */
+    @SuppressWarnings("unchecked")
+    public void testDetection_withoutAFilterSpaceAppliesNoSigmaFilter() throws Exception {
+        // spotless:off
+        SearchHit integrationHit = createHit(1, "int-1",
+            String.format(Locale.ROOT, """
+            {"document": {"rules": ["%s"], "category": "test", "metadata": {"title": "Test Integration"}}}
+            """, RULE_ID));
+        SearchHit ruleHit = createHit(2, "rule-1",
+            String.format(Locale.ROOT, """
+            {"document": {"id": "%s", "detection": {"selection": {"event.kind": "event"}, "condition": "selection"}, "logsource": {"product": "test"}}}
+            """, RULE_ID));
+        // spotless:on
+        mockClientSearchAsync(createSearchResponse(integrationHit), createSearchResponse(ruleHit));
+        SigmaFilterService filters = sigmaFilters(Collections.emptyMap());
+        this.service.setSigmaFilterService(filters);
+        ArgumentCaptor<List<String>> bodies = ArgumentCaptor.forClass(List.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<String>>getArgument(5).onResponse("{\"matches\":[]}");
+                            return null;
+                        })
+                .when(this.securityAnalytics)
+                .evaluateRulesAsync(
+                        anyString(),
+                        bodies.capture(),
+                        anyString(),
+                        anyString(),
+                        anyList(),
+                        any(ActionListener.class));
+
+        this.service.executeDetectionAsync(
+                INTEGRATION_ID, Space.STANDARD, null, MAPPER.readTree("{}"), mock(ActionListener.class));
+
+        verify(filters, never()).filtersByRule(any(Space.class), any(), any(ActionListener.class));
+        Assert.assertEquals(
+                "selection", MAPPER.readTree(bodies.getValue().get(0)).at("/detection/condition").asText());
     }
 
     @After
@@ -646,9 +755,12 @@ public class LogtestServiceTests extends OpenSearchTestCase {
                 .evaluateRulesAsync(anyString(), anyList(), anyString(), anyString(), anyList(), any());
     }
 
-    /** Detection: rule fetch failure returns empty matches. */
+    /**
+     * Detection: a rule fetch failure answers a detection error with the reason, not an empty match
+     * list, which would look like the rules let the event through.
+     */
     @SuppressWarnings("unchecked")
-    public void testDetection_RuleFetchFailureReturnsEmptyMatches() throws Exception {
+    public void testDetection_RuleFetchFailureAnswersADetectionError() throws Exception {
         // spotless:off
         SearchHit integrationHit = createHit(1, "int-1",
             String.format(Locale.ROOT, """
@@ -676,7 +788,69 @@ public class LogtestServiceTests extends OpenSearchTestCase {
         JsonNode inputEvent = MAPPER.readTree("{\"key\":\"value\"}");
         RestResponse response = executeDetectionAndCapture(INTEGRATION_ID, Space.TEST, inputEvent);
         Assert.assertEquals(RestStatus.OK.getStatus(), response.getStatus());
-        Assert.assertTrue(response.getMessage().contains("\"rules_evaluated\":0"));
+        JsonNode detection = MAPPER.readTree(response.getMessage());
+        Assert.assertEquals(response.getMessage(), "error", detection.at("/status").asText());
+        Assert.assertEquals(
+                String.format(Locale.ROOT, Constants.E_LOGTEST_RULES_UNREADABLE, "rule fetch failed"),
+                detection.at("/reason").asText());
+        verify(this.securityAnalytics, never())
+                .evaluateRulesAsync(anyString(), anyList(), anyString(), anyString(), anyList(), any());
+    }
+
+    /** A Sigma filter source that fails, as when the user cannot read the Sigma filters index. */
+    @SuppressWarnings("unchecked")
+    private static SigmaFilterService unreadableSigmaFilters(Exception failure) {
+        SigmaFilterService filters = mock(SigmaFilterService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<Map<String, List<JsonNode>>>>getArgument(2)
+                                    .onFailure(failure);
+                            return null;
+                        })
+                .when(filters)
+                .filtersByRule(any(Space.class), any(), any(ActionListener.class));
+        return filters;
+    }
+
+    /**
+     * A log test that cannot read the Sigma filters answers a detection error naming why, and
+     * evaluates nothing: the rules without their filters would match events the detectors skip.
+     */
+    public void testSigmaFilterReadFailureAnswersADetectionError() throws Exception {
+        // spotless:off
+        SearchHit integrationHit = createHit(1, "int-1",
+            String.format(Locale.ROOT, """
+            {"document": {"rules": ["%s"], "category": "test", "metadata": {"title": "Test Integration"}}}
+            """, RULE_ID));
+        SearchHit ruleHit = createHit(2, "rule-1",
+            String.format(Locale.ROOT, """
+            {"document": {"id": "%s", "detection": {"selection": {"event.kind": "event"}, "condition": "selection"}, "logsource": {"product": "test"}}}
+            """, RULE_ID));
+        when(this.engine.logtest(any(JsonNode.class)))
+            .thenReturn(createEngineSuccess(
+                """
+                {"output": {"event": {"kind": "event"}}, "asset_traces": []}
+                """
+            ));
+        // spotless:on
+        String denied = "no permissions for [indices:data/read/search]";
+        this.service.setSigmaFilterService(
+                unreadableSigmaFilters(new OpenSearchSecurityException(denied, RestStatus.FORBIDDEN)));
+
+        mockClientSearchAsync(createSearchResponse(integrationHit), createSearchResponse(ruleHit));
+        RestResponse combined = executeAndCapture(INTEGRATION_ID, Space.TEST, createEnginePayload());
+        mockClientSearchAsync(createSearchResponse(integrationHit), createSearchResponse(ruleHit));
+        RestResponse detectionOnly =
+                executeDetectionAndCapture(INTEGRATION_ID, Space.TEST, MAPPER.readTree("{}"));
+
+        String reason = String.format(Locale.ROOT, Constants.E_LOGTEST_RULES_UNREADABLE, denied);
+        JsonNode combinedDetection = MAPPER.readTree(combined.getMessage()).at("/detection");
+        Assert.assertEquals(combined.getMessage(), "error", combinedDetection.at("/status").asText());
+        Assert.assertEquals(reason, combinedDetection.at("/reason").asText());
+        JsonNode detection = MAPPER.readTree(detectionOnly.getMessage());
+        Assert.assertEquals(detectionOnly.getMessage(), "error", detection.at("/status").asText());
+        Assert.assertEquals(reason, detection.at("/reason").asText());
         verify(this.securityAnalytics, never())
                 .evaluateRulesAsync(anyString(), anyList(), anyString(), anyString(), anyList(), any());
     }

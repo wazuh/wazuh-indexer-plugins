@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequestBuilder;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.admin.indices.resolve.ResolveIndexAction;
@@ -28,6 +29,7 @@ import org.opensearch.action.get.GetResponse;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.env.Environment;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.test.OpenSearchTestCase;
@@ -96,6 +98,8 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                         this.spaceService,
                         this.securityAnalyticsService,
                         this.userOverridesService);
+        // The rules phase reads the Custom Sigma filters; none unless a test says otherwise.
+        this.synchronizer.setSigmaFilterService(sigmaFilters(Collections.emptyMap()));
 
         // initializeSpaces() runs unconditionally at the top of onSyncComplete(); stub it so tests
         // that don't care about it don't block on awaitResult()'s 60s timeout.
@@ -297,6 +301,168 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                 .when(overridesService)
                 .apply(any(), any());
         return overridesService;
+    }
+
+    /** A Sigma filter source that answers at once with the given filters, by target rule id. */
+    private static SigmaFilterService sigmaFilters(Map<String, List<JsonNode>> byRule) {
+        SigmaFilterService filters = mock(SigmaFilterService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation
+                                    .<ActionListener<Map<String, List<JsonNode>>>>getArgument(1)
+                                    .onResponse(byRule);
+                            return null;
+                        })
+                .when(filters)
+                .filtersByRule(any(), any());
+        return filters;
+    }
+
+    /**
+     * The Standard rules reach Security Analytics with the Custom Sigma filters that target them
+     * applied. A filter that no longer fits its rule is skipped, and the others still apply.
+     */
+    @SuppressWarnings("unchecked")
+    public void testOnSyncComplete_standardRulesAreSentWithTheirCustomSigmaFilters()
+            throws Exception {
+        this.mockExistingConsumerDoc(Collections.emptyList());
+        this.mockIndexResolution(name -> false);
+        this.mockResourcesBySpace(Constants.INDEX_INTEGRATIONS, Collections.emptyMap());
+        Map<String, Map<String, Object>> rules = new LinkedHashMap<>();
+        rules.put(
+                "rule-1",
+                Map.of(
+                        "document",
+                        Map.of(
+                                "id",
+                                "rule-1",
+                                "metadata",
+                                Map.of("title", "git"),
+                                "logsource",
+                                Map.of("product", "apache-http"),
+                                "detection",
+                                Map.of(
+                                        "selection",
+                                        Map.of("url.original|contains", ".git/"),
+                                        "condition",
+                                        "selection"))));
+        this.mockResourcesBySpace(Constants.INDEX_RULES, rules);
+        ObjectMapper json = new ObjectMapper();
+        JsonNode fits =
+                json.readTree(
+                        "{\"id\":\"a1776000-0000-4000-8000-000000000001\",\"logsource\":{\"product\":\"apache-http\"},"
+                                + "\"filter\":{\"rules\":[\"rule-1\"],\"selection\":{\"user.name\":\"scanner\"},"
+                                + "\"condition\":\"not selection\"}}");
+        JsonNode drifted =
+                json.readTree(
+                        "{\"id\":\"b2776000-0000-4000-8000-000000000002\",\"logsource\":{\"product\":\"windows\"},"
+                                + "\"filter\":{\"rules\":[\"rule-1\"],\"selection\":{\"user.name\":\"x\"},"
+                                + "\"condition\":\"not selection\"}}");
+        SigmaFilterService filters = sigmaFilters(Map.of("rule-1", List.of(drifted, fits)));
+        this.synchronizer.setSigmaFilterService(filters);
+        List<JsonNode> sent = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(
+                        invocation -> {
+                            sent.add(invocation.getArgument(0));
+                            invocation.<ActionListener<?>>getArgument(3).onResponse(null);
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .upsertRule(any(), eq(Space.STANDARD), any(), any());
+
+        this.synchronizer.onSyncComplete(true);
+
+        verify(filters).filtersByRule(eq(Space.CUSTOM), any());
+        Assert.assertEquals(1, sent.size());
+        Assert.assertEquals(
+                "(selection) and (not _filt_a177600000_selection)",
+                sent.get(0).at("/detection/condition").asText());
+        Assert.assertFalse(sent.get(0).at("/detection").has("_filt_b277600000_selection"));
+    }
+
+    /**
+     * Sets up one Standard rule and one Custom Sigma filter that fits it, and a Security Analytics
+     * that answers the rule with the filter applied with {@code composedFailure}, and the rule
+     * without it with success. Returns the rules sent, in order.
+     */
+    private List<JsonNode> oneFilteredRule(Exception composedFailure) throws Exception {
+        this.mockExistingConsumerDoc(Collections.emptyList());
+        this.mockIndexResolution(name -> false);
+        this.mockResourcesBySpace(Constants.INDEX_INTEGRATIONS, Collections.emptyMap());
+        Map<String, Map<String, Object>> rules = new LinkedHashMap<>();
+        rules.put(
+                "rule-1",
+                Map.of(
+                        "document",
+                        Map.of(
+                                "id",
+                                "rule-1",
+                                "metadata",
+                                Map.of("title", "git"),
+                                "logsource",
+                                Map.of("product", "apache-http"),
+                                "detection",
+                                Map.of(
+                                        "selection",
+                                        Map.of("url.original|contains", ".git/"),
+                                        "condition",
+                                        "selection"))));
+        this.mockResourcesBySpace(Constants.INDEX_RULES, rules);
+        JsonNode fits =
+                new ObjectMapper()
+                        .readTree(
+                                "{\"id\":\"a1776000-0000-4000-8000-000000000001\",\"logsource\":{\"product\":\"apache-http\"},"
+                                        + "\"filter\":{\"rules\":[\"rule-1\"],\"selection\":{\"user.name\":\"scanner\"},"
+                                        + "\"condition\":\"not selection\"}}");
+        this.synchronizer.setSigmaFilterService(sigmaFilters(Map.of("rule-1", List.of(fits))));
+        List<JsonNode> sent = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(
+                        invocation -> {
+                            JsonNode rule = invocation.getArgument(0);
+                            sent.add(rule);
+                            ActionListener<?> l = invocation.getArgument(3);
+                            if (rule.at("/detection/condition").asText().contains("_filt_")) {
+                                l.onFailure(composedFailure);
+                            } else {
+                                l.onResponse(null);
+                            }
+                            return null;
+                        })
+                .when(this.securityAnalyticsService)
+                .upsertRule(any(), eq(Space.STANDARD), any(), any());
+        return sent;
+    }
+
+    /**
+     * A rule that, with its Custom Sigma filters applied, Security Analytics cannot store (a {@code
+     * 400}, such as a query too long for a detector after CTI changed the rule) is sent again without
+     * them: a filter never blocks the rule it targets.
+     */
+    public void testOnSyncComplete_aRuleTooLongWithItsFiltersIsSentWithoutThem() throws Exception {
+        List<JsonNode> sent =
+                this.oneFilteredRule(
+                        new OpenSearchStatusException(
+                                "The rule compiles to a query of about 35096 characters once a detector stores it",
+                                RestStatus.BAD_REQUEST));
+
+        this.synchronizer.onSyncComplete(true);
+
+        Assert.assertEquals(2, sent.size());
+        Assert.assertEquals(
+                "(selection) and (not _filt_a177600000_selection)",
+                sent.get(0).at("/detection/condition").asText());
+        Assert.assertEquals("selection", sent.get(1).at("/detection/condition").asText());
+    }
+
+    /** Any other failure of the rule with its filters is not retried without them. */
+    public void testOnSyncComplete_aRuleWithFiltersIsNotResentOnOtherFailures() throws Exception {
+        List<JsonNode> sent =
+                this.oneFilteredRule(
+                        new OpenSearchStatusException("node unavailable", RestStatus.SERVICE_UNAVAILABLE));
+
+        this.synchronizer.onSyncComplete(true);
+
+        Assert.assertEquals(1, sent.size());
     }
 
     /** Both collaborators are injected at construction, so a test that stubs them builds its own. */
