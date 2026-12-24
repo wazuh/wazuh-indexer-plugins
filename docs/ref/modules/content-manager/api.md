@@ -632,7 +632,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 - **`normalization.status`** (String) — present on error: `"error"`.
 - **`normalization.error`** (Object) — present on error: `message` and `code`.
 - **`detection.status`** (String) — `"success"`, `"error"`, or `"skipped"`.
-- **`detection.reason`** (String) — present when status is `"skipped"`.
+- **`detection.reason`** (String) — present when status is `"skipped"`, and when it is `"error"` because the rules to evaluate or the [Sigma filters](../ruleset-management/sigma-filters.md) that target them could not be read, for example because the user cannot read `wazuh-threatintel-rules` or `wazuh-threatintel-sigma-filters` (see [What a role built from these groups also needs](../../security/permissions.md#what-a-role-built-from-these-groups-also-needs)). No rule is evaluated then: without their filters the rules would match events the detectors skip.
 - **`detection.rules_evaluated`** (Integer) — number of Sigma rules evaluated.
 - **`detection.rules_matched`** (Integer) — number of rules that matched.
 - **`detection.matches`** (Array) — list of matched rules with details.
@@ -859,6 +859,7 @@ curl -sk -u admin:$WAZUH_INDEXER_ADMIN_PASSWORD -X POST \
 #### Response fields
 
 - **`message.status`** (String) — `"success"` or `"error"`.
+- **`message.reason`** (String) — present when status is `"error"` because the rules to evaluate or the Sigma filters that target them could not be read, as for `detection.reason` in the combined log test.
 - **`message.rules_evaluated`** (Integer) — number of Sigma rules evaluated.
 - **`message.rules_matched`** (Integer) — number of rules that matched.
 - **`message.matches`** (Array) — list of matched rules with details.

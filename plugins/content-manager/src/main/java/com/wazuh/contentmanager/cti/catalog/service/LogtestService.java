@@ -193,7 +193,7 @@ public class LogtestService {
                                                                 e.getMessage());
                                                         listener.onResponse(
                                                                 this.buildCombinedResponse(
-                                                                        engineResult, this.createEmptySapResult()));
+                                                                        engineResult, this.createUnreadableRulesResult(e)));
                                                     }));
                                 },
                                 e -> {
@@ -316,7 +316,7 @@ public class LogtestService {
                                                                 integrationId,
                                                                 e.getMessage());
                                                         listener.onResponse(
-                                                                this.buildDetectionResponse(this.createEmptySapResult()));
+                                                                this.buildDetectionResponse(this.createUnreadableRulesResult(e)));
                                                     }));
                                 },
                                 e -> {
@@ -728,6 +728,19 @@ public class LogtestService {
         response.put("rules_evaluated", 0);
         response.put("rules_matched", 0);
         response.put("matches", List.of());
+        return response;
+    }
+
+    /**
+     * Creates the SAP result of a log test that could not read the rules to evaluate or the Sigma
+     * filters that target them, for example because the user cannot read their index. Answering no
+     * match instead would look like the rules let the event through.
+     */
+    private Map<String, Object> createUnreadableRulesResult(Exception e) {
+        Map<String, Object> response = this.createErrorSapResult();
+        response.put(
+                Constants.KEY_REASON,
+                String.format(Locale.ROOT, Constants.E_LOGTEST_RULES_UNREADABLE, e.getMessage()));
         return response;
     }
 

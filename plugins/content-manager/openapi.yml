@@ -3944,6 +3944,12 @@ components:
                     type: string
                     enum: [success, error]
                     example: "success"
+                  reason:
+                    type: string
+                    description: >
+                      Present when status is "error" because the rules to evaluate or the Sigma
+                      filters that target them could not be read, for example because the user
+                      cannot read their index. No rule is evaluated then.
                   rules_evaluated:
                     type: integer
                     example: 12
@@ -4062,7 +4068,11 @@ components:
                         example: "success"
                       reason:
                         type: string
-                        description: Present when status is "skipped".
+                        description: >
+                          Present when status is "skipped", and when it is "error" because the
+                          rules to evaluate or the Sigma filters that target them could not be
+                          read, for example because the user cannot read their index. No rule is
+                          evaluated then.
                         example: "Engine processing failed"
                       rules_evaluated:
                         type: integer

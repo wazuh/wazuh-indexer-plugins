@@ -128,6 +128,8 @@ public class Constants {
             "Delete those detectors, include the removal of those rules in the promotion";
     public static final String E_PROMOTION_SAP_REFUSED =
             "The promotion was rolled back: Security Analytics refused %s. Reason: %s";
+    public static final String E_LOGTEST_RULES_UNREADABLE =
+            "Could not read the rules to evaluate or the Sigma filters that target them: %s";
 
     public static final String E_400_PROMOTION_STALE_CHANGES =
             "The promotion does not match the content of the spaces: %s. "
@@ -1166,6 +1168,7 @@ public class Constants {
     public static final String KEY_ACCESS_ALLOWED = "accessAllowed";
     public static final String KEY_MISSING_PRIVILEGES = "missingPrivileges";
     public static final String KEY_STATUS = "status";
+    public static final String KEY_REASON = "reason";
     public static final String KEY_INPUT = "input";
     public static final String KEY_YAML = "yaml";
 
