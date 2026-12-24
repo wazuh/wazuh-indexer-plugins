@@ -86,6 +86,8 @@ A filter's selections are added to the compiled query of each rule it targets, a
 
 CTI can change a Standard rule after a filter was written for it, for example its log source. A filter that no longer fits its rule is skipped, with a warning in the Wazuh Indexer log; the rule's other filters still apply, and the content update completes. If the new version of the rule, with its filters applied, is longer than a detector can store (see [Query size](#query-size)), the rule is sent without its filters, with a warning naming them; they apply again at the next content update that makes them fit. A filter never keeps a rule out of its detector.
 
+Until then, the filters are still listed in the space and [log test](#log-test) still applies them, while the detector runs the rule without them: log test can report no match for an event the detector matches. The API does not report this state yet; the warning in the Wazuh Indexer log (`Security Analytics cannot store rule [...] with the Sigma filters [...] applied, so it is sent without them`) is the only sign of it. Promoting the filters again once they are short enough sends the rule with them: the promotion re-sends every rule its filters target.
+
 ## Log test
 
 `POST /_plugins/_content_manager/logtest` and `POST /_plugins/_content_manager/logtest/detection` take an optional `sigma_filters` field that selects whose filters apply to the evaluated rules: `test`, `custom` or `none`. When it is omitted, a `test` run applies the Test filters and a `standard` or `custom` run the Custom ones, as the detectors do. See [Logtest usage](../content-manager/rule-testing.md).
