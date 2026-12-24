@@ -168,6 +168,7 @@ public final class SigmaFilterComposer {
                 throw new ComposeException(
                         String.format(Locale.ROOT, Constants.E_400_SIGMA_FILTER_SELECTION_NAME, key));
             }
+            requireRepresentable(key, body.get(key));
             selections.add(key);
         }
         if (selections.isEmpty()) {
@@ -307,6 +308,23 @@ public final class SigmaFilterComposer {
             }
         }
         return true;
+    }
+
+    /**
+     * Refuses a number Security Analytics cannot represent. Its Sigma parser keeps whole numbers that
+     * fit an {@code int} and drops any other number without an error: a selection item with {@code
+     * 3000000000} or {@code 1.5} is left out, so a filter excluded every event its other items
+     * matched.
+     */
+    private static void requireRepresentable(String selection, JsonNode value)
+            throws ComposeException {
+        if (value.isNumber() && !(value.isIntegralNumber() && value.canConvertToInt())) {
+            throw new ComposeException(
+                    String.format(Locale.ROOT, Constants.E_400_SIGMA_FILTER_NUMBER, value, selection));
+        }
+        for (JsonNode child : value) {
+            requireRepresentable(selection, child);
+        }
     }
 
     /**

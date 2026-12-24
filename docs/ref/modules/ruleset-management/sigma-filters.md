@@ -71,6 +71,7 @@ A filter is checked against every rule it targets when it is created or updated.
 - the condition is not a valid condition (for example `selection and`, an unbalanced parenthesis or an aggregation), or refers to a selection the filter does not define;
 - the condition is longer than 1000 characters, or nests parentheses more than 32 levels deep;
 - the filter sets a `timeframe`;
+- a value is a number that is not a whole number from -2147483648 to 2147483647, such as `3000000000` or `1.5`: Security Analytics cannot match it;
 - a field is not part of the Wazuh Common Schema (WCS);
 - a target rule aggregates events (a `|` in its condition, or a `timeframe`);
 - with the filter applied, a target rule compiles to a query that does not parse, or that a detector could not store (see [Query size](#query-size)).

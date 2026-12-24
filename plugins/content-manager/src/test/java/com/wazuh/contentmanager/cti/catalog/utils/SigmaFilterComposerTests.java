@@ -191,6 +191,48 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * Security Analytics' Sigma parser drops a number that does not fit an int, so such a value is
+     * refused instead of leaving the selection matching more than written.
+     */
+    public void testANumberSecurityAnalyticsCannotRepresentIsRejected() throws Exception {
+        JsonNode rule = rule(GIT);
+        String scanner = "'user_agent.original|startswith':'internal-scanner',";
+        for (String value :
+                List.of(
+                        "3000000000",
+                        "-2147483649",
+                        "1.5",
+                        "[404, 3000000000]",
+                        "[{'http.response.body.bytes':1.5}]")) {
+            JsonNode f =
+                    filter(
+                            F1,
+                            LS,
+                            "'selection':{"
+                                    + scanner
+                                    + "'http.response.body.bytes':"
+                                    + value
+                                    + "},'condition':'not selection'");
+            ComposeException e =
+                    expectThrows(ComposeException.class, value, () -> SigmaFilterComposer.validateFilter(f));
+            assertTrue(e.getMessage(), e.getMessage().contains("selection [selection]"));
+        }
+        for (String value :
+                List.of("404", "2147483647", "-2147483648", "'3000000000'", "true", "null")) {
+            JsonNode f =
+                    filter(
+                            F1,
+                            LS,
+                            "'selection':{"
+                                    + scanner
+                                    + "'http.response.body.bytes':"
+                                    + value
+                                    + "},'condition':'not selection'");
+            SigmaFilterComposer.compose(rule, List.of(f));
+        }
+    }
+
     public void testGlobMatchesAsTheSelectorPatternSays() {
         assertTrue(SigmaFilterComposer.globMatches("*", ""));
         assertTrue(SigmaFilterComposer.globMatches("sel*", "selection"));
