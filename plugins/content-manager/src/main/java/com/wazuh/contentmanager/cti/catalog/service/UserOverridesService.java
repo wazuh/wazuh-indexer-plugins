@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
@@ -48,6 +49,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Resource;
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
 import com.wazuh.contentmanager.utils.PluginContext;
 
 /**
@@ -98,7 +100,10 @@ public class UserOverridesService {
                 ActionListener.wrap(
                         response -> listener.onResponse(parse(response, spaceName)),
                         e -> {
-                            log.error(Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED, e.getMessage());
+                            log.log(
+                                    NodeShutdown.levelFor(Level.ERROR),
+                                    Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED,
+                                    e.getMessage());
                             listener.onFailure(e);
                         }));
     }
@@ -144,7 +149,10 @@ public class UserOverridesService {
                                             e -> this.onWriteFailure(spaceName, mutator, attempt, e, listener)));
                         },
                         e -> {
-                            log.error(Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED, e.getMessage());
+                            log.log(
+                                    NodeShutdown.levelFor(Level.ERROR),
+                                    Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED,
+                                    e.getMessage());
                             listener.onFailure(e);
                         }));
     }

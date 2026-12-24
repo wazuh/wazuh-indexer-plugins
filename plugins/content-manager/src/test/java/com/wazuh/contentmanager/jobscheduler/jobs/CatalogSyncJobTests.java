@@ -16,6 +16,7 @@
  */
 package com.wazuh.contentmanager.jobscheduler.jobs;
 
+import org.apache.logging.log4j.Level;
 import org.opensearch.action.get.GetRequestBuilder;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.support.PlainActionFuture;
@@ -54,6 +55,7 @@ import com.wazuh.contentmanager.cti.catalog.service.SyncPass;
 import com.wazuh.contentmanager.cti.catalog.service.UserOverridesService;
 import com.wazuh.contentmanager.engine.service.EngineService;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.NodeShutdown;
 import com.wazuh.contentmanager.utils.NodeShutdownTests;
@@ -637,7 +639,7 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
         this.stubClusterLock(false);
         CatalogSyncJob job = spy(this.catalogSyncJob);
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE, false);
 
         verify(job, never()).performSynchronization();
         Assert.assertFalse(job.isRetryPending());
@@ -649,7 +651,7 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
         this.failClusterLock();
         CatalogSyncJob job = spy(this.catalogSyncJob);
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE, false);
 
         verify(job, never()).performSynchronization();
         Assert.assertFalse(job.isRetryPending());
@@ -701,7 +703,7 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
         CatalogSyncJob job = spy(this.catalogSyncJob);
         doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE, false);
 
         verify(job, times(1)).trigger(any(ActionListener.class));
         verify(job, times(1)).performSynchronization();
@@ -715,7 +717,7 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
         CatalogSyncJob job = spy(this.catalogSyncJob);
         doReturn(CatalogSyncJob.SyncOutcome.FAILURE).when(job).performSynchronization();
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE, false);
 
         verify(job, times(1)).trigger(any(ActionListener.class));
         verify(job, times(1)).performSynchronization();
@@ -729,7 +731,7 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
     public void testHandleOutcome_success_leavesRetryFlagClear() {
         CatalogSyncJob job = spy(this.catalogSyncJob);
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.SUCCESS);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.SUCCESS, false);
 
         verify(job, never()).trigger(any(ActionListener.class));
         Assert.assertFalse(job.isRetryPending());
@@ -748,14 +750,14 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
                 .when(job)
                 .performSynchronization();
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE, false);
 
         Assert.assertFalse(
                 "Flag must be cleared even though the retry's own outcome was SETUP_NOT_READY, not"
                         + " SUCCESS/FAILURE",
                 job.isRetryPending());
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE, false);
 
         verify(job, times(2)).trigger(any(ActionListener.class));
         verify(job, times(2)).performSynchronization();
@@ -1121,7 +1123,7 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
     public void testHandleOutcome_nodeStoppingDoesNotRetry() {
         CatalogSyncJob job = spy(this.catalogSyncJob);
 
-        job.handleOutcome(CatalogSyncJob.SyncOutcome.NODE_STOPPING);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.NODE_STOPPING, false);
 
         verify(job, never()).trigger(any(ActionListener.class));
         Assert.assertFalse(job.isRetryPending());
@@ -1173,5 +1175,439 @@ public class CatalogSyncJobTests extends OpenSearchTestCase {
         doReturn(true).when(consumer).synchronize(pass);
 
         Assert.assertEquals(CatalogSyncJob.SyncOutcome.FAILURE, job.performSynchronization());
+    }
+
+    /** Builds a job over one consumer that asks for a retry. */
+    private CatalogSyncJob jobWithConsumerAskingForRetry(boolean deferred) {
+        AbstractConsumerService consumer = mock(AbstractConsumerService.class);
+        when(consumer.synchronize(any(SyncPass.class))).thenReturn(true);
+        when(consumer.isRetryDeferred()).thenReturn(deferred);
+        CatalogSyncJob job =
+                spy(
+                        new CatalogSyncJob(
+                                this.client,
+                                this.threadPool,
+                                this.resourceLockService,
+                                List.of(consumer),
+                                mock(ShadowSwapService.class)));
+        doReturn(true).when(job).waitForSetup();
+        doReturn(SyncPass.withPlan(null)).when(job).resolveSyncPass();
+        return job;
+    }
+
+    /** A consumer whose retry can wait gives a deferred pass with no warning, unlike the others. */
+    public void testPass_deferredRetryIsNotAWarning() {
+        try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+            Assert.assertEquals(
+                    CatalogSyncJob.SyncOutcome.DEFERRED,
+                    this.jobWithConsumerAskingForRetry(true).performSynchronization());
+            Assert.assertEquals(0, logs.count(Level.WARN));
+
+            Assert.assertEquals(
+                    CatalogSyncJob.SyncOutcome.FAILURE,
+                    this.jobWithConsumerAskingForRetry(false).performSynchronization());
+            Assert.assertEquals(1, logs.count(Level.WARN));
+        }
+    }
+
+    /** A consumer cut by this node stopping gives no warning and no retry (wazuh-indexer#2249). */
+    public void testPass_consumerCutByTheNodeStopIsNotAWarning() {
+        AbstractLifecycleComponent clusterService = NodeShutdownTests.idleComponent();
+        NodeShutdown.watch(clusterService);
+        clusterService.start();
+        AbstractConsumerService consumer = mock(AbstractConsumerService.class);
+        when(consumer.synchronize(any(SyncPass.class)))
+                .thenAnswer(
+                        invocation -> {
+                            clusterService.stop();
+                            return true;
+                        });
+        CatalogSyncJob job =
+                spy(
+                        new CatalogSyncJob(
+                                this.client,
+                                this.threadPool,
+                                this.resourceLockService,
+                                List.of(consumer),
+                                mock(ShadowSwapService.class)));
+        doReturn(true).when(job).waitForSetup();
+        doReturn(SyncPass.withPlan(null)).when(job).resolveSyncPass();
+        try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+            Assert.assertEquals(CatalogSyncJob.SyncOutcome.NODE_STOPPING, job.performSynchronization());
+            Assert.assertEquals(0, logs.count(Level.WARN));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+    }
+
+    /**
+     * A deferred pass is retried after the delay, not at once, and only up to the limit. Then one
+     * warning says so, and the next failure gets all its retries again (wazuh-indexer#2232).
+     */
+    public void testHandleOutcome_deferredRetriesAreDelayedAndBounded() {
+        this.useSameThreadExecutor();
+        AtomicReference<TimeValue> delay = new AtomicReference<>();
+        AtomicReference<Runnable> retry = this.captureScheduled(delay);
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.DEFERRED).when(job).performSynchronization();
+
+        try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+            job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+            verify(job, never()).performSynchronization();
+            Assert.assertEquals(CatalogSyncJob.DEFERRED_RETRY_DELAY_MILLIS, delay.get().millis());
+
+            for (int i = 1; i <= CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+                Assert.assertEquals(0, logs.count(Level.WARN));
+                retry.getAndSet(null).run();
+                verify(job, times(i)).performSynchronization();
+            }
+
+            Assert.assertNull("No retry may be left once they are spent", retry.get());
+            Assert.assertEquals(1, logs.count(Level.WARN));
+            Assert.assertEquals(0, logs.count(Level.ERROR));
+        }
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        Assert.assertNotNull("A new failure must get its retries", retry.get());
+    }
+
+    /** A retry that goes through ends the episode; so does any other pass that does. */
+    public void testHandleOutcome_successEndsTheDeferredRetries() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        retry.getAndSet(null).run();
+        verify(job, times(1)).performSynchronization();
+        Assert.assertNull(retry.get());
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.SUCCESS, false);
+        retry.getAndSet(null).run();
+        verify(job, times(1)).performSynchronization();
+    }
+
+    /** Only one deferred retry waits at a time, however many passes ask for it. */
+    public void testHandleOutcome_onlyOneDeferredRetryIsScheduled() {
+        this.captureScheduled(new AtomicReference<>());
+
+        this.catalogSyncJob.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        this.catalogSyncJob.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+
+        verify(this.threadPool, times(1))
+                .schedule(any(Runnable.class), any(TimeValue.class), anyString());
+    }
+
+    /**
+     * A deferred retry waits for a pass that is already running, without spending attempts, and one
+     * that cannot even request the lock spends them, so it ends.
+     */
+    public void testDeferredRetry_thatCannotStartIsScheduledAgain() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        this.stubClusterLock(false);
+        for (int i = 0; i < 2 * CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+            retry.getAndSet(null).run();
+            Assert.assertNotNull(retry.get());
+        }
+
+        this.failClusterLock();
+        for (int i = 0; i < CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+            retry.getAndSet(null).run();
+        }
+        Assert.assertNull(retry.get());
+        verify(job, never()).performSynchronization();
+    }
+
+    /** The waiting retry of an episode that ended still serves a failure that comes after it. */
+    public void testHandleOutcome_failureAfterASuccessKeepsTheWaitingRetry() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.SUCCESS, false);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        retry.getAndSet(null).run();
+
+        verify(job, times(1)).performSynchronization();
+    }
+
+    /**
+     * A failure of another consumer does not take the deferred retry away: the immediate retry goes
+     * first and, when it fails as well, the deferred one is still scheduled.
+     */
+    public void testHandleOutcome_failureKeepsTheDeferredRetry() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED, false);
+        verify(job, times(1)).performSynchronization();
+        Assert.assertFalse(job.isRetryPending());
+
+        // Every deferred retry brings one immediate retry, except the last one: there is a limit.
+        for (int i = 0; i < CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+            retry.getAndSet(null).run();
+        }
+        Assert.assertNull(retry.get());
+        verify(job, times(2 * CatalogSyncJob.MAX_DEFERRED_RETRIES)).performSynchronization();
+    }
+
+    /** An immediate retry that cannot start leaves the deferred one in its place. */
+    public void testHandleOutcome_immediateRetryNotStartedKeepsTheDeferredRetry() {
+        this.stubClusterLock(false);
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+
+        this.catalogSyncJob.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED, false);
+
+        Assert.assertNotNull(retry.get());
+    }
+
+    /** A pass with both kinds of retry reports both. */
+    public void testPass_failureAndDeferred() {
+        AbstractConsumerService failed = mock(AbstractConsumerService.class);
+        when(failed.synchronize(any(SyncPass.class))).thenReturn(true);
+        AbstractConsumerService cut = mock(AbstractConsumerService.class);
+        when(cut.synchronize(any(SyncPass.class))).thenReturn(true);
+        when(cut.isRetryDeferred()).thenReturn(true);
+        CatalogSyncJob job =
+                spy(
+                        new CatalogSyncJob(
+                                this.client,
+                                this.threadPool,
+                                this.resourceLockService,
+                                List.of(failed, cut),
+                                mock(ShadowSwapService.class)));
+        doReturn(true).when(job).waitForSetup();
+        doReturn(SyncPass.withPlan(null)).when(job).resolveSyncPass();
+
+        Assert.assertEquals(
+                CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED, job.performSynchronization());
+    }
+
+    /**
+     * Every retry is online, so an offline pass that was cut gets none, not even the immediate one of
+     * a mixed failure: the user is told to request the update again.
+     */
+    public void testHandleOutcome_offlinePassCutIsNotRetried() {
+        this.useSameThreadExecutor();
+        for (CatalogSyncJob.SyncOutcome cut :
+                List.of(
+                        CatalogSyncJob.SyncOutcome.DEFERRED, CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED)) {
+            AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+            CatalogSyncJob job = spy(this.catalogSyncJob);
+            doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
+            try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+                job.handleOutcome(cut, true);
+
+                Assert.assertEquals(1, logs.count(Level.WARN));
+            }
+            Assert.assertNull(retry.get());
+            verify(job, never()).performSynchronization();
+            Assert.assertFalse(job.isRetryPending());
+        }
+    }
+
+    /** An offline pass that is cut does not cancel the retry that an online one is still owed. */
+    public void testHandleOutcome_offlinePassCutKeepsAnOwedRetry() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, true);
+        retry.getAndSet(null).run();
+
+        verify(job, times(1)).performSynchronization();
+    }
+
+    /** An offline pass that works only reloads some consumers, so an owed online retry still runs. */
+    public void testHandleOutcome_offlineSuccessKeepsAnOwedRetry() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.SUCCESS).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.SUCCESS, true);
+        retry.getAndSet(null).run();
+
+        verify(job, times(1)).performSynchronization();
+    }
+
+    /**
+     * One consumer can need both retries: another failure of its own does not lose the deferred one.
+     */
+    public void testPass_oneConsumerNeedsBothRetries() {
+        AbstractConsumerService consumer = mock(AbstractConsumerService.class);
+        when(consumer.synchronize(any(SyncPass.class))).thenReturn(true);
+        when(consumer.deferredRetryCause()).thenReturn("shard away");
+
+        Assert.assertEquals(
+                CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED,
+                this.jobWith(consumer).performSynchronization());
+    }
+
+    /**
+     * Each cut pass logs its cause at debug only, so the warning that ends the retries says which
+     * consumer was cut and by what: the failure may be a permanent one that looks like a node away.
+     */
+    public void testHandleOutcome_lastWarningSaysWhatFailed() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job =
+                this.jobWith(cutConsumer("no such index [gone]"), cutConsumer("shard away"));
+
+        try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+            job.handleOutcome(job.performSynchronization(), false);
+            for (int i = 0; i < CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+                retry.getAndSet(null).run();
+            }
+
+            Assert.assertNull(retry.get());
+            List<String> warnings = logs.messages(Level.WARN);
+            Assert.assertEquals(warnings.toString(), 1, warnings.size());
+            Assert.assertTrue(
+                    warnings.get(0),
+                    warnings.get(0).contains(AbstractConsumerService.class.getSimpleName())
+                            && warnings.get(0).contains("no such index [gone]")
+                            && warnings.get(0).contains("shard away"));
+        }
+    }
+
+    /** A retry that cannot start adds its own failure and does not replace what cut the pass. */
+    public void testHandleOutcome_lastWarningKeepsTheCauseWhenARetryCannotStart() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = this.jobWith(cutConsumer("shard away"));
+
+        try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+            job.handleOutcome(job.performSynchronization(), false);
+            this.failClusterLock();
+            for (int i = 0; i < CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+                retry.getAndSet(null).run();
+            }
+
+            List<String> warnings = logs.messages(Level.WARN);
+            Assert.assertEquals(warnings.toString(), 1, warnings.size());
+            Assert.assertTrue(
+                    warnings.get(0),
+                    warnings.get(0).contains("shard away")
+                            && warnings.get(0).contains("the last retry could not start"));
+        }
+    }
+
+    /** An offline update has no retry, so its warning is the only line that says what cut it. */
+    public void testHandleOutcome_offlineWarningSaysWhatFailed() {
+        CatalogSyncJob job =
+                this.jobWith(cutConsumer("no such index [gone]"), cutConsumer("shard away"));
+
+        try (CapturingAppender logs = CapturingAppender.attach(CatalogSyncJob.class)) {
+            job.handleOutcome(job.performOfflineSynchronization(), true);
+
+            List<String> warnings = logs.messages(Level.WARN);
+            Assert.assertEquals(warnings.toString(), 1, warnings.size());
+            Assert.assertTrue(
+                    warnings.get(0),
+                    warnings.get(0).contains("no such index [gone]")
+                            && warnings.get(0).contains("shard away"));
+        }
+    }
+
+    /** A consumer that a node or shard that is not available cuts in every pass. */
+    private static AbstractConsumerService cutConsumer(String cause) {
+        AbstractConsumerService consumer = mock(AbstractConsumerService.class);
+        when(consumer.synchronize(any(SyncPass.class))).thenReturn(true);
+        when(consumer.isRetryDeferred()).thenReturn(true);
+        when(consumer.deferredRetryCause()).thenReturn(cause);
+        return consumer;
+    }
+
+    /** A job over some consumers, with the Setup plugin ready and no plan. */
+    private CatalogSyncJob jobWith(AbstractConsumerService... consumers) {
+        CatalogSyncJob job =
+                spy(
+                        new CatalogSyncJob(
+                                this.client,
+                                this.threadPool,
+                                this.resourceLockService,
+                                List.of(consumers),
+                                mock(ShadowSwapService.class)));
+        doReturn(true).when(job).waitForSetup();
+        doReturn(SyncPass.withPlan(null)).when(job).resolveSyncPass();
+        return job;
+    }
+
+    /**
+     * The deferred retry owed after a mixed failure survives an immediate retry that ends without
+     * reaching any consumer, and does nothing after one that succeeds.
+     */
+    public void testHandleOutcome_mixedFailureOwesTheDeferredRetry() {
+        this.useSameThreadExecutor();
+        for (CatalogSyncJob.SyncOutcome immediate :
+                List.of(CatalogSyncJob.SyncOutcome.SETUP_NOT_READY, CatalogSyncJob.SyncOutcome.SUCCESS)) {
+            AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+            CatalogSyncJob job =
+                    spy(
+                            new CatalogSyncJob(
+                                    this.client,
+                                    this.threadPool,
+                                    this.resourceLockService,
+                                    List.of(),
+                                    mock(ShadowSwapService.class)));
+            doReturn(immediate).when(job).performSynchronization();
+            job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED, false);
+            verify(job, times(1)).performSynchronization();
+
+            retry.getAndSet(null).run();
+
+            int passes = immediate == CatalogSyncJob.SyncOutcome.SUCCESS ? 1 : 2;
+            verify(job, times(passes)).performSynchronization();
+        }
+    }
+
+    /** The deferred retry is still owed when the immediate one ends in a failure of another kind. */
+    public void testHandleOutcome_failedImmediateRetryKeepsTheDeferredRetry() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.FAILURE).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.FAILURE_AND_DEFERRED, false);
+        verify(job, times(1)).performSynchronization();
+
+        // The deferred pass fails too, gets its immediate retry, and the episode ends there.
+        retry.getAndSet(null).run();
+        verify(job, times(3)).performSynchronization();
+        Assert.assertNull(retry.get());
+        Assert.assertFalse(job.isRetryPending());
+    }
+
+    /** A deferred retry that finds the Setup marker unreadable is still owed, within the limit. */
+    public void testDeferredRetry_setupNotReadyIsRetriedWithinTheLimit() {
+        this.useSameThreadExecutor();
+        AtomicReference<Runnable> retry = this.captureScheduled(new AtomicReference<>());
+        CatalogSyncJob job = spy(this.catalogSyncJob);
+        doReturn(CatalogSyncJob.SyncOutcome.SETUP_NOT_READY).when(job).performSynchronization();
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.SETUP_NOT_READY, false);
+        Assert.assertNull("Nothing is owed without a deferred failure", retry.get());
+
+        job.handleOutcome(CatalogSyncJob.SyncOutcome.DEFERRED, false);
+        for (int i = 0; i < CatalogSyncJob.MAX_DEFERRED_RETRIES; i++) {
+            retry.getAndSet(null).run();
+        }
+        Assert.assertNull(retry.get());
+        verify(job, times(CatalogSyncJob.MAX_DEFERRED_RETRIES)).performSynchronization();
     }
 }

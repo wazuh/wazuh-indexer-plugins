@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.admin.indices.resolve.ResolveIndexAction;
@@ -47,6 +48,7 @@ import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
 
 /**
  * Handles synchronization logic for the unified content consumer. Processes rules, decoders, kvdbs,
@@ -269,7 +271,10 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             try {
                 this.<Void>awaitResult(l -> this.userOverridesService.apply(Space.STANDARD.toString(), l));
             } catch (IOException e) {
-                log.error(Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED, e.getMessage());
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED,
+                        e.getMessage());
             }
         }
 
@@ -293,7 +298,12 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                     stillPending.add(PHASE_INTEGRATIONS);
                 }
             } catch (Exception e) {
-                log.error(Constants.E_LOG_SAP_SYNC_FAILED, PHASE_INTEGRATIONS, e.getMessage(), e);
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        Constants.E_LOG_SAP_SYNC_FAILED,
+                        PHASE_INTEGRATIONS,
+                        e.getMessage(),
+                        e);
                 stillPending.add(PHASE_INTEGRATIONS);
             }
         }
@@ -305,7 +315,12 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                     stillPending.add(PHASE_RULES);
                 }
             } catch (Exception e) {
-                log.error(Constants.E_LOG_SAP_SYNC_FAILED, PHASE_RULES, e.getMessage(), e);
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        Constants.E_LOG_SAP_SYNC_FAILED,
+                        PHASE_RULES,
+                        e.getMessage(),
+                        e);
                 stillPending.add(PHASE_RULES);
             }
         }
@@ -324,7 +339,12 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                         stillPending.add(PHASE_DETECTORS);
                     }
                 } catch (Exception e) {
-                    log.error(Constants.E_LOG_SAP_SYNC_FAILED, PHASE_DETECTORS, e.getMessage(), e);
+                    log.log(
+                            NodeShutdown.levelFor(Level.ERROR),
+                            Constants.E_LOG_SAP_SYNC_FAILED,
+                            PHASE_DETECTORS,
+                            e.getMessage(),
+                            e);
                     stillPending.add(PHASE_DETECTORS);
                 }
             }
@@ -341,7 +361,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                 this.<Set<String>>awaitResult(
                         l -> this.spaceService.calculateAndUpdate(List.of(Space.STANDARD.toString()), l));
             } catch (IOException e) {
-                log.error(Constants.E_LOG_CALCULATE_HASHES_FAILED, e.getMessage(), e);
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        Constants.E_LOG_CALCULATE_HASHES_FAILED,
+                        e.getMessage(),
+                        e);
             }
             // Broadcast a reload trigger to every node so each one loads the updated STANDARD space
             // into its own local Engine. A routine incremental update changes only index documents
@@ -354,7 +378,19 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                     new ReloadEngineContentRequest(),
                     ActionListener.wrap(
                             r -> log.debug(Constants.D_LOG_ENGINE_RELOAD_BROADCAST_SENT),
-                            e -> log.warn(Constants.W_LOG_ENGINE_RELOAD_BROADCAST_FAILED, e.getMessage())));
+                            e ->
+                                    log.log(
+                                            NodeShutdown.levelFor(Level.WARN),
+                                            Constants.W_LOG_ENGINE_RELOAD_BROADCAST_FAILED,
+                                            e.getMessage())));
+        }
+
+        if (NodeShutdown.isStopping()) {
+            // The stop cut this pass, so what it reports as done or failed is not reliable. The
+            // phases were recorded as pending before the content changed: leaving them as they are
+            // makes the next start redo them.
+            log.debug(Constants.D_LOG_SAP_SYNC_NODE_STOPPING, this.getConsumerType(), stillPending);
+            return;
         }
 
         // Last, so that a pass cut before the space hash and the engine reload keeps its phases
@@ -424,7 +460,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         Map<String, JsonNode> docs = new LinkedHashMap<>();
 
         if (this.indexIsMissing(Constants.INDEX_INTEGRATIONS)) {
-            log.error(Constants.E_LOG_SAP_INDEX_MISSING, "Integrations", "integrations");
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_INDEX_MISSING,
+                    "Integrations",
+                    "integrations");
             return new IntegrationDocsResult(docs, false);
         }
 
@@ -447,7 +487,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                         }
                     });
         } catch (Exception e) {
-            log.error(Constants.E_LOG_SAP_SYNC_UNEXPECTED, "integrations", e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_SYNC_UNEXPECTED,
+                    "integrations",
+                    e.getMessage());
             return new IntegrationDocsResult(docs, false);
         }
         return new IntegrationDocsResult(docs, true);
@@ -493,7 +537,8 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                     });
 
             if (!latch.await(PluginSettings.getInstance().getSaSyncTimeoutSeconds(), TimeUnit.SECONDS)) {
-                log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "integrations");
+                log.log(
+                        NodeShutdown.levelFor(Level.WARN), Constants.W_LOG_SAP_SYNC_TIMEOUT, "integrations");
                 success = false;
             }
             if (sent.get() > 0) {
@@ -501,16 +546,29 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                         Constants.I_LOG_SAP_SUMMARY, sent.get(), docs.size(), "integrations", Space.STANDARD);
             }
             if (!failed.isEmpty()) {
-                log.error(
-                        Constants.E_LOG_SAP_PARTIAL, failed.size(), "integrations", Space.STANDARD, failed);
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        Constants.E_LOG_SAP_PARTIAL,
+                        failed.size(),
+                        "integrations",
+                        Space.STANDARD,
+                        failed);
                 success = false;
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.error(Constants.E_LOG_SAP_SYNC_INTERRUPTED, "integrations", e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_SYNC_INTERRUPTED,
+                    "integrations",
+                    e.getMessage());
             success = false;
         } catch (Exception e) {
-            log.error(Constants.E_LOG_SAP_SYNC_UNEXPECTED, "integrations", e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_SYNC_UNEXPECTED,
+                    "integrations",
+                    e.getMessage());
             success = false;
         }
         return success;
@@ -560,7 +618,8 @@ public class ConsumerRulesetService extends AbstractConsumerService {
      */
     private boolean syncRules(Map<String, JsonNode> integrationDocs) {
         if (this.indexIsMissing(Constants.INDEX_RULES)) {
-            log.error(Constants.E_LOG_SAP_INDEX_MISSING, "Rules", "rules");
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR), Constants.E_LOG_SAP_INDEX_MISSING, "Rules", "rules");
             return false;
         }
 
@@ -596,7 +655,13 @@ public class ConsumerRulesetService extends AbstractConsumerService {
 
             if (docs.isEmpty()) {
                 if (!failed.isEmpty()) {
-                    log.error(Constants.E_LOG_SAP_PARTIAL, failed.size(), "rules", Space.STANDARD, failed);
+                    log.log(
+                            NodeShutdown.levelFor(Level.ERROR),
+                            Constants.E_LOG_SAP_PARTIAL,
+                            failed.size(),
+                            "rules",
+                            Space.STANDARD,
+                            failed);
                 }
                 return failed.isEmpty();
             }
@@ -624,23 +689,37 @@ public class ConsumerRulesetService extends AbstractConsumerService {
 
             boolean success = true;
             if (!latch.await(PluginSettings.getInstance().getSaSyncTimeoutSeconds(), TimeUnit.SECONDS)) {
-                log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "rules");
+                log.log(NodeShutdown.levelFor(Level.WARN), Constants.W_LOG_SAP_SYNC_TIMEOUT, "rules");
                 success = false;
             }
             if (sent.get() > 0) {
                 log.info(Constants.I_LOG_SAP_SUMMARY, sent.get(), docs.size(), "rules", Space.STANDARD);
             }
             if (!failed.isEmpty()) {
-                log.error(Constants.E_LOG_SAP_PARTIAL, failed.size(), "rules", Space.STANDARD, failed);
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        Constants.E_LOG_SAP_PARTIAL,
+                        failed.size(),
+                        "rules",
+                        Space.STANDARD,
+                        failed);
                 success = false;
             }
             return success;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.error(Constants.E_LOG_SAP_SYNC_INTERRUPTED, "rules", e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_SYNC_INTERRUPTED,
+                    "rules",
+                    e.getMessage());
             return false;
         } catch (Exception e) {
-            log.error(Constants.E_LOG_SAP_SYNC_UNEXPECTED, "rules", e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_SYNC_UNEXPECTED,
+                    "rules",
+                    e.getMessage());
             return false;
         }
     }
@@ -678,7 +757,10 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         } catch (IOException e) {
             // Without the overrides every detector falls back to CTI's default, which is the state the
             // next sync will correct. Aborting here would leave the space without detectors instead.
-            log.error(Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED, e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_USER_OVERRIDES_REGISTRY_READ_FAILED,
+                    e.getMessage());
         }
 
         List<JsonNode> docs = new ArrayList<>();
@@ -697,7 +779,8 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         // Analytics rejects detectors whose source indices do not exist.
         List<String> missingIndices = this.missingSourceIndices(docs);
         if (!missingIndices.isEmpty()) {
-            log.error(
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
                     "Skipping detectors sync. Required source indices not found: {}",
                     String.join(", ", missingIndices));
             return false;
@@ -735,12 +818,12 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         try {
             if (!firstLatch.await(
                     PluginSettings.getInstance().getSaDetectorTimeoutSeconds(), TimeUnit.SECONDS)) {
-                log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "detectors");
+                log.log(NodeShutdown.levelFor(Level.WARN), Constants.W_LOG_SAP_SYNC_TIMEOUT, "detectors");
                 this.awaitInFlightDetectors(firstLatch);
                 return false;
             }
         } catch (InterruptedException e) {
-            log.error(Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
+            log.log(NodeShutdown.levelFor(Level.ERROR), Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
             Thread.currentThread().interrupt();
             return false;
         }
@@ -775,12 +858,12 @@ public class ConsumerRulesetService extends AbstractConsumerService {
 
             try {
                 if (!parallelLatch.await(60, TimeUnit.SECONDS)) {
-                    log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "detectors");
+                    log.log(NodeShutdown.levelFor(Level.WARN), Constants.W_LOG_SAP_SYNC_TIMEOUT, "detectors");
                     timedOut = true;
                     this.awaitInFlightDetectors(parallelLatch);
                 }
             } catch (InterruptedException e) {
-                log.error(Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
+                log.log(NodeShutdown.levelFor(Level.ERROR), Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
                 Thread.currentThread().interrupt();
                 timedOut = true;
             }
@@ -792,7 +875,13 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             log.info(Constants.I_LOG_SAP_SUMMARY, sent.get(), docs.size(), "detectors", Space.STANDARD);
         }
         if (!failed.isEmpty()) {
-            log.error(Constants.E_LOG_SAP_PARTIAL, failed.size(), "detectors", Space.STANDARD, failed);
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_PARTIAL,
+                    failed.size(),
+                    "detectors",
+                    Space.STANDARD,
+                    failed);
         }
         return !timedOut && failed.isEmpty();
     }
@@ -840,7 +929,10 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             log.warn(Constants.W_LOG_SAP_DETECTORS_MISSING, missing.size(), missing);
             return true;
         } catch (Exception e) {
-            log.warn(Constants.W_LOG_SAP_DETECTORS_CHECK_FAILED, e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.WARN),
+                    Constants.W_LOG_SAP_DETECTORS_CHECK_FAILED,
+                    e.getMessage());
             return false;
         }
     }
@@ -858,13 +950,14 @@ public class ConsumerRulesetService extends AbstractConsumerService {
     private void awaitInFlightDetectors(CountDownLatch latch) {
         try {
             if (!latch.await(DETECTOR_IN_FLIGHT_CAP_SECONDS, TimeUnit.SECONDS)) {
-                log.error(
+                log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
                         Constants.E_LOG_SAP_DETECTORS_STILL_IN_FLIGHT,
                         latch.getCount(),
                         DETECTOR_IN_FLIGHT_CAP_SECONDS);
             }
         } catch (InterruptedException e) {
-            log.error(Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
+            log.log(NodeShutdown.levelFor(Level.ERROR), Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
             Thread.currentThread().interrupt();
         }
     }
@@ -885,10 +978,19 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             // Like the three sync phases, which each catch their own: the space hash, the engine
             // reload and the pending phases are written after this, and a pass that dies here would
             // skip them and report itself as failed although the content sync went through.
-            log.error(Constants.E_LOG_SAP_RECONCILE_UNEXPECTED, e.getMessage(), e);
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_SAP_RECONCILE_UNEXPECTED,
+                    e.getMessage(),
+                    e);
             return;
         }
 
+        if (result.isUnavailable()) {
+            this.requestDeferredRetry(
+                    "could not read what Security Analytics and the content hold: "
+                            + result.unavailableCause());
+        }
         if (result.deletedAnything()) {
             log.info(
                     Constants.I_LOG_SAP_RECONCILE_DELETED,
@@ -911,7 +1013,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             log.debug(Constants.D_LOG_SAP_RECONCILE_STILL_PENDING, pending.size());
             return;
         }
-        log.error(Constants.E_LOG_SAP_RECONCILE_PENDING, pending.size(), pending);
+        log.log(
+                NodeShutdown.levelFor(Level.ERROR),
+                Constants.E_LOG_SAP_RECONCILE_PENDING,
+                pending.size(),
+                pending);
         this.reportedReconcileFailures = Set.copyOf(pending);
         this.requestImmediateRetry();
     }
@@ -936,7 +1042,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         try {
             this.<Void>awaitResult(l -> this.spaceService.initializeDefaultSpaces(l));
         } catch (IOException e) {
-            log.error(Constants.E_LOG_INITIALIZE_SPACE_FAILED, "spaces", e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_INITIALIZE_SPACE_FAILED,
+                    "spaces",
+                    e.getMessage());
         }
     }
 

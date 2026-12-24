@@ -20,6 +20,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.logging.log4j.Level;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
@@ -28,11 +29,13 @@ import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.engine.VersionConflictEngineException;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
@@ -47,7 +50,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import com.wazuh.contentmanager.cti.catalog.model.UserOverrides;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.NodeShutdownTests;
 import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -1108,5 +1114,42 @@ public class UserOverridesServiceTests extends OpenSearchTestCase {
         assertFalse("apply resolved before the integration write landed", future.isDone());
         pending.get(0).onResponse(mock(BulkResponse.class));
         assertTrue(future.isDone());
+    }
+
+    /** Reads and updates a registry whose read fails, and returns the ERROR lines logged. */
+    private long errorsWhenTheReadFails(Exception failure) {
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<GetResponse>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(this.client)
+                .get(any(GetRequest.class), any());
+        List<Exception> received = new ArrayList<>();
+        try (CapturingAppender appender = CapturingAppender.attach(UserOverridesService.class)) {
+            this.service.read(
+                    "standard", ActionListener.wrap(r -> fail("the read must fail"), received::add));
+            this.service.update(
+                    "standard",
+                    UserOverridesServiceTests::pinEnabled,
+                    ActionListener.wrap(r -> fail("the update must fail"), received::add));
+            assertEquals(List.of(failure, failure), received);
+            return appender.count(Level.ERROR) + appender.count(Level.WARN);
+        }
+    }
+
+    /**
+     * Only this node stopping makes a failed registry read expected. With a peer away the pass goes
+     * on without the user's overrides, so that is still an error (wazuh-indexer#2249).
+     */
+    public void testFailedReadIsAnErrorUnlessTheNodeStops() {
+        Exception closed = new RuntimeException(new NodeClosedException((DiscoveryNode) null));
+        assertEquals(2, this.errorsWhenTheReadFails(closed));
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(0, this.errorsWhenTheReadFails(closed));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
     }
 }

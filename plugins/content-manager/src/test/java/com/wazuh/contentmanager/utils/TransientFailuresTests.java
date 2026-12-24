@@ -22,7 +22,10 @@ import org.opensearch.action.NoShardAvailableActionException;
 import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.ShardSearchFailure;
+import org.opensearch.cluster.block.ClusterBlock;
 import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.cluster.coordination.NoClusterManagerBlockService;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.gateway.GatewayService;
@@ -38,7 +41,10 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 
 import static com.wazuh.contentmanager.utils.TransientFailures.isTransientReadFailure;
 
@@ -175,6 +181,40 @@ public class TransientFailuresTests extends OpenSearchTestCase {
                                 new NodeNotConnectedException(null, "Node not connected"),
                                 new IllegalArgumentException("bad query"))));
         assertFalse(isTransientReadFailure(allShardsFailed(new IllegalStateException("boom"))));
+
+        // The status of the search is the 503 of one shard: it says nothing about the other.
+        Exception unavailable = new NoShardAvailableActionException(null, "no copy");
+        Exception badQuery = new IllegalArgumentException("bad query");
+        assertFalse(isTransientReadFailure(allShardsFailed(badQuery, unavailable)));
+        assertFalse(isTransientReadFailure(allShardsFailed(unavailable, badQuery)));
+        assertTrue(
+                isTransientReadFailure(
+                        allShardsFailed(
+                                unavailable, new NodeNotConnectedException(null, "Node not connected"))));
+    }
+
+    /**
+     * A search takes its first shard failure as its cause. A closing peer or a {@code 503} block
+     * there must not hide the real failure of another shard.
+     */
+    public void testFirstShardFailureDoesNotHideARealOne() {
+        NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        Exception badQuery = new IllegalArgumentException("bad query");
+        Exception closed = new NodeClosedException((DiscoveryNode) null);
+        Exception blocked = new ClusterBlockException(Set.of(GatewayService.STATE_NOT_RECOVERED_BLOCK));
+        for (Exception first : List.of(closed, blocked)) {
+            assertEquals(
+                    Level.ERROR, TransientFailures.levelFor(allShardsFailed(first, badQuery), Level.ERROR));
+            assertEquals(Level.DEBUG, TransientFailures.levelFor(allShardsFailed(first), Level.ERROR));
+        }
+
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(
+                    Level.DEBUG, TransientFailures.levelFor(allShardsFailed(closed, badQuery), Level.ERROR));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
     }
 
     /**
@@ -197,5 +237,46 @@ public class TransientFailuresTests extends OpenSearchTestCase {
                         Level.ERROR));
         assertEquals(
                 Level.ERROR, TransientFailures.levelFor(new RuntimeException("boom"), Level.ERROR));
+    }
+
+    /**
+     * A get or a write goes to one node, so a departing peer fails it with the connection error
+     * itself, wrapped as a future reports it (wazuh-indexer#2232).
+     */
+    public void testBareDisconnectionIsTransient() {
+        assertTrue(isTransientReadFailure(new NodeNotConnectedException(null, "Node not connected")));
+        assertTrue(
+                isTransientReadFailure(
+                        new ExecutionException(
+                                new NodeDisconnectedException(null, "indices:data/read/get[s]"))));
+    }
+
+    /**
+     * Only the blocks the cluster lifts on its own are transient. A read-only index, set by a user or
+     * by the flood-stage disk watermark, stays an error, also next to one of the others.
+     */
+    public void testOnlyClusterAvailabilityBlocksAreTransient() {
+        assertTrue(
+                isTransientReadFailure(
+                        new ClusterBlockException(
+                                Set.of(NoClusterManagerBlockService.NO_CLUSTER_MANAGER_BLOCK_WRITES))));
+
+        for (ClusterBlock block :
+                List.of(
+                        IndexMetadata.INDEX_READ_ONLY_BLOCK,
+                        IndexMetadata.INDEX_WRITE_BLOCK,
+                        IndexMetadata.INDEX_READ_ONLY_ALLOW_DELETE_BLOCK)) {
+            ClusterBlockException blocked =
+                    new ClusterBlockException(Map.of(Constants.INDEX_IOCS, Set.of(block)));
+            assertFalse(block.toString(), isTransientReadFailure(blocked));
+            assertFalse(block.toString(), isTransientReadFailure(new IOException("wrapped", blocked)));
+            assertEquals(Level.ERROR, TransientFailures.levelFor(blocked, Level.ERROR));
+        }
+        assertFalse(
+                isTransientReadFailure(
+                        new ClusterBlockException(
+                                Set.of(
+                                        GatewayService.STATE_NOT_RECOVERED_BLOCK,
+                                        IndexMetadata.INDEX_READ_ONLY_BLOCK))));
     }
 }

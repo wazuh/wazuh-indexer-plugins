@@ -19,6 +19,7 @@ package com.wazuh.contentmanager.cti.catalog.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
@@ -45,6 +46,7 @@ import com.wazuh.contentmanager.cti.catalog.index.ContentIndex;
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
 import com.wazuh.securityanalytics.action.*;
 import com.wazuh.securityanalytics.model.Integration;
 
@@ -421,7 +423,10 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
             }
             return enabledIds;
         } catch (Exception e) {
-            log.error(Constants.E_LOG_FETCH_ENABLED_RULES_FAILED, e.getMessage());
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    Constants.E_LOG_FETCH_ENABLED_RULES_FAILED,
+                    e.getMessage());
             return candidateIds;
         }
     }

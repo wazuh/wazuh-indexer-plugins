@@ -28,9 +28,11 @@ import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -51,6 +53,7 @@ import com.wazuh.contentmanager.settings.PluginSettings;
 import com.wazuh.contentmanager.utils.Constants;
 import com.wazuh.contentmanager.utils.NodeShutdown;
 import com.wazuh.contentmanager.utils.SetupReadiness;
+import com.wazuh.contentmanager.utils.TransientFailures;
 
 /**
  * Job responsible for executing the synchronization logic for Rules and Decoders consumers. This
@@ -84,6 +87,18 @@ public class CatalogSyncJob implements JobExecutor {
     static final long REGISTRATION_RETRY_DELAY_MILLIS = 30_000L;
 
     /**
+     * Delay before retrying a pass that a node or shard that is not available cut. A restarting node
+     * needs some seconds to come back, so an immediate retry would fail the same way.
+     */
+    static final long DEFERRED_RETRY_DELAY_MILLIS = 60_000L;
+
+    /**
+     * Deferred retries before giving up until the next scheduled run. Enough to outlast a rolling
+     * restart, and bounded so a shard that never comes back ends up in the log.
+     */
+    static final int MAX_DEFERRED_RETRIES = 5;
+
+    /**
      * Semaphore to control concurrency on this node - only one pass can run at a time. Held from
      * before the cluster lock is requested until after it is released.
      */
@@ -91,11 +106,23 @@ public class CatalogSyncJob implements JobExecutor {
 
     /**
      * Tracks whether an immediate retry has already been fired for the current failure episode. Set
-     * by {@link #handleOutcome(SyncOutcome)} on a fresh {@link SyncOutcome#FAILURE}; cleared on
-     * {@link SyncOutcome#SUCCESS} or once the retry's own outcome has been evaluated. Guarantees at
-     * most one immediate retry per failure episode.
+     * by {@link #handleOutcome(SyncOutcome, boolean)} on a fresh {@link SyncOutcome#FAILURE}; cleared
+     * on {@link SyncOutcome#SUCCESS} or once the retry's own outcome has been evaluated. Guarantees
+     * at most one immediate retry per failure episode.
      */
     private final AtomicBoolean retryPending = new AtomicBoolean(false);
+
+    /** Deferred retries already spent on the current failure episode. */
+    private final AtomicInteger deferredRetries = new AtomicInteger();
+
+    /** Whether a deferred retry is waiting for its delay, so that only one is scheduled at a time. */
+    private final AtomicBoolean deferredRetryScheduled = new AtomicBoolean(false);
+
+    /** What cut each consumer in the last pass that was cut, for the warnings about it. */
+    private volatile String lastCut;
+
+    /** Why the last deferred retry could not start, or {@code null} if a pass has started since. */
+    private volatile String retryStartFailure;
 
     /**
      * Set by {@link #triggerOnRegistration()} until a pass starts on this node; every pass clears it
@@ -460,8 +487,8 @@ public class CatalogSyncJob implements JobExecutor {
 
     /**
      * Runs one synchronization pass, renewing the cluster lock while it runs, and, once the lock and
-     * then the semaphore have been released, hands the outcome to {@link #handleOutcome(SyncOutcome)}
-     * so a failed pass can immediately trigger a single retry.
+     * then the semaphore have been released, hands the outcome to {@link #handleOutcome(SyncOutcome,
+     * boolean)} so a failed pass can immediately trigger a single retry.
      *
      * @param offline Whether the pass is an offline one.
      */
@@ -492,7 +519,7 @@ public class CatalogSyncJob implements JobExecutor {
                 () -> {
                     this.semaphore.release();
                     try {
-                        this.handleOutcome(finalOutcome);
+                        this.handleOutcome(finalOutcome, offline);
                     } catch (Exception e) {
                         log.error("Error handling CatalogSyncJob outcome: {}", e.getMessage(), e);
                     }
@@ -557,12 +584,48 @@ public class CatalogSyncJob implements JobExecutor {
      * persistently failing sync falls back to waiting for the next scheduled run. A retry that does
      * not start clears the flag itself, since no outcome will come back to clear it.
      *
+     * <p>A pass cut only by a node or shard that is not available is retried after a delay instead,
+     * see {@link #scheduleDeferredRetry()}. When the same pass also has a failure of the other kind,
+     * it gets both retries, and the deferred one does nothing if the immediate one is enough.
+     *
+     * <p>Every retry is an online pass, so an offline one that was cut gets none: a retry would not
+     * load its snapshot files, and could download content that nobody asked for. The user is told to
+     * request it again instead.
+     *
      * @param outcome The result of the synchronization pass that just completed.
+     * @param offline Whether it was an offline pass.
      */
-    void handleOutcome(SyncOutcome outcome) {
+    void handleOutcome(SyncOutcome outcome, boolean offline) {
+        boolean deferred =
+                outcome == SyncOutcome.DEFERRED || outcome == SyncOutcome.FAILURE_AND_DEFERRED;
+        if (deferred && offline) {
+            log.warn(
+                    "The offline update was cut by a node or shard that is not available. Request it again"
+                            + " once the cluster is healthy, so that every snapshot file is loaded. Failures: {}",
+                    this.lastCut);
+            this.retryPending.set(false);
+            return;
+        }
         switch (outcome) {
-            case SUCCESS -> this.retryPending.set(false);
-            case FAILURE -> {
+            case SUCCESS -> {
+                if (offline) {
+                    // It only reloaded the consumers with a snapshot file, so a retry that an online pass
+                    // is waiting for is still owed.
+                    this.clearRetriesUnlessWaiting();
+                } else {
+                    this.clearRetries();
+                }
+            }
+            case DEFERRED -> {
+                this.retryPending.set(false);
+                this.scheduleDeferredRetry();
+            }
+            case FAILURE, FAILURE_AND_DEFERRED -> {
+                // Scheduled first, so it is owed whatever happens to the immediate retry. Once they are
+                // spent there is no immediate one either: it would start the count again.
+                if (deferred && !this.scheduleDeferredRetry()) {
+                    return;
+                }
                 if (this.retryPending.compareAndSet(false, true)) {
                     log.warn("Synchronization failed; triggering one immediate retry.");
                     // Left set, the flag would make the next unrelated failure of this node, maybe hours
@@ -581,19 +644,138 @@ public class CatalogSyncJob implements JobExecutor {
                                         log.error("Immediate retry could not start: {}", e.getMessage(), e);
                                         this.retryPending.set(false);
                                     }));
+                } else if (deferred) {
+                    log.error("Immediate retry also failed.");
+                    this.retryPending.set(false);
                 } else {
                     log.error("Immediate retry also failed; waiting for the next scheduled run.");
-                    this.retryPending.set(false);
+                    this.clearRetriesUnlessWaiting();
                 }
             }
             // waitForSetup() already retried internally; not a synchronization failure. Still clears
             // retryPending: if this was the immediate retry's own outcome, leaving the flag set would
             // cause the next unrelated FAILURE to be misread as that retry's outcome and skip its own
-            // immediate retry.
-            case SETUP_NOT_READY -> this.retryPending.set(false);
+            // immediate retry. A deferred retry that ends here did not reach the consumer that was cut,
+            // most likely because the same missing node holds the marker, so it is still owed.
+            case SETUP_NOT_READY -> {
+                this.retryPending.set(false);
+                if (this.deferredRetries.get() > 0) {
+                    this.scheduleDeferredRetry();
+                }
+            }
             // The pass was cut by the node stopping: a retry would run on the closing node.
-            case NODE_STOPPING -> this.retryPending.set(false);
+            case NODE_STOPPING -> this.clearRetries();
         }
+    }
+
+    /**
+     * Ends the current failure episode after a pass that says nothing about the consumer a deferred
+     * retry is owed to: an immediate retry that failed, or an offline pass. If that retry is still
+     * waiting, it is kept.
+     */
+    private synchronized void clearRetriesUnlessWaiting() {
+        if (this.deferredRetryScheduled.get()) {
+            this.retryPending.set(false);
+        } else {
+            this.clearRetries();
+        }
+    }
+
+    /** Ends the current failure episode: the next failure gets all its retries again. */
+    private synchronized void clearRetries() {
+        this.retryPending.set(false);
+        this.deferredRetries.set(0);
+    }
+
+    /**
+     * Schedules another pass in {@value #DEFERRED_RETRY_DELAY_MILLIS} ms, up to {@value
+     * #MAX_DEFERRED_RETRIES} times per failure episode. Once they are spent, the failure is no longer
+     * a node restarting, so it is logged as a warning, with what failed, and left to the next
+     * scheduled run. A retry that is already waiting covers this failure as well.
+     *
+     * @return {@code false} if the retries are spent.
+     */
+    private synchronized boolean scheduleDeferredRetry() {
+        if (this.deferredRetryScheduled.get()) {
+            // The episode it was scheduled for may have ended, which leaves the count at zero and
+            // makes the retry do nothing. This failure still needs it.
+            this.deferredRetries.compareAndSet(0, 1);
+            return true;
+        }
+        int attempt = this.deferredRetries.incrementAndGet();
+        if (attempt > MAX_DEFERRED_RETRIES) {
+            log.warn(
+                    "A node or shard is still not available after {} retries; waiting for the next"
+                            + " scheduled run. Last failures: {}",
+                    MAX_DEFERRED_RETRIES,
+                    this.retryStartFailure == null
+                            ? this.lastCut
+                            : this.lastCut + "; the last retry could not start: " + this.retryStartFailure);
+            this.clearRetries();
+            return false;
+        }
+        log.info(
+                "Synchronization cut by a node or shard that is not available; retrying in {} s"
+                        + " (attempt {}/{}).",
+                DEFERRED_RETRY_DELAY_MILLIS / 1000,
+                attempt,
+                MAX_DEFERRED_RETRIES);
+        this.scheduleDeferredPass();
+        return true;
+    }
+
+    /** Schedules the pass of a deferred retry, unless one is already waiting. */
+    private void scheduleDeferredPass() {
+        if (!this.deferredRetryScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            this.threadPool.schedule(
+                    this::startDeferredPass,
+                    TimeValue.timeValueMillis(DEFERRED_RETRY_DELAY_MILLIS),
+                    ThreadPool.Names.GENERIC);
+        } catch (Exception e) {
+            this.deferredRetryScheduled.set(false);
+            this.clearRetries();
+            log.log(
+                    NodeShutdown.levelFor(e, Level.ERROR),
+                    "Deferred retry could not be scheduled: {}",
+                    e.getMessage(),
+                    e);
+        }
+    }
+
+    /**
+     * Starts the pass of a deferred retry. If another pass is running, it may already be past the
+     * consumer that was cut, so the retry waits for it without spending an attempt. If the cluster
+     * lock cannot be requested, most likely because of the same missing node, it does spend one.
+     */
+    private void startDeferredPass() {
+        synchronized (this) {
+            this.deferredRetryScheduled.set(false);
+            if (this.deferredRetries.get() == 0) {
+                // Another pass ended the episode meanwhile.
+                return;
+            }
+        }
+        this.trigger(
+                ActionListener.wrap(
+                        started -> {
+                            if (!started) {
+                                this.scheduleDeferredPass();
+                            }
+                        },
+                        e -> {
+                            this.retryStartFailure = e.toString();
+                            log.log(
+                                    TransientFailures.levelFor(e, Level.ERROR),
+                                    "Deferred retry could not start: {}",
+                                    e.getMessage(),
+                                    e);
+                            if (!NodeShutdown.isStopping()) {
+                                this.scheduleDeferredRetry();
+                            }
+                        }));
     }
 
     /**
@@ -611,6 +793,10 @@ public class CatalogSyncJob implements JobExecutor {
     enum SyncOutcome {
         SUCCESS,
         FAILURE,
+        /** Cut only by a node or shard that is not available for now. */
+        DEFERRED,
+        /** Both: a consumer failed and another one was cut by a node that is not available. */
+        FAILURE_AND_DEFERRED,
         SETUP_NOT_READY,
         NODE_STOPPING
     }
@@ -622,8 +808,10 @@ public class CatalogSyncJob implements JobExecutor {
      * periodic job will retry on its next scheduled run.
      *
      * @return {@link SyncOutcome#SETUP_NOT_READY} if the Setup plugin did not become ready in time,
-     *     {@link SyncOutcome#FAILURE} if any synchronizer threw, {@link SyncOutcome#SUCCESS}
-     *     otherwise.
+     *     {@link SyncOutcome#FAILURE} if any synchronizer threw or needs an immediate retry, {@link
+     *     SyncOutcome#DEFERRED} if the only retries needed can wait, {@link
+     *     SyncOutcome#FAILURE_AND_DEFERRED} if there are retries of both kinds, {@link
+     *     SyncOutcome#SUCCESS} otherwise.
      */
     private ThreadContext.StoredContext stashContext() {
         return this.threadPool.getThreadContext().stashContext();
@@ -651,6 +839,7 @@ public class CatalogSyncJob implements JobExecutor {
      * @return the outcome of the pass.
      */
     private SyncOutcome runPass(Supplier<SyncPass> passFactory) {
+        this.retryStartFailure = null;
         try (ThreadContext.StoredContext ignored = this.stashContext()) {
             // Content download requires two things to be true: the Setup plugin reported ready, and
             // the target indices it provisions exist. This is the first; the second is checked per
@@ -679,6 +868,8 @@ public class CatalogSyncJob implements JobExecutor {
                 return NodeShutdown.isStopping() ? SyncOutcome.NODE_STOPPING : SyncOutcome.FAILURE;
             }
             boolean anyFailure = false;
+            boolean anyDeferred = false;
+            List<String> cuts = new ArrayList<>();
             for (AbstractConsumerService synchronizer : this.synchronizers) {
                 if (NodeShutdown.isStopping()) {
                     log.debug(
@@ -694,9 +885,21 @@ public class CatalogSyncJob implements JobExecutor {
                     // pending and asked for a retry itself — and should be retried immediately rather
                     // than waiting for the next scheduled run.
                     boolean needsRetry = synchronizer.synchronize(pass);
-                    if (needsRetry) {
+                    String cut = synchronizer.deferredRetryCause();
+                    if (needsRetry && cut != null) {
+                        anyDeferred = true;
+                        cuts.add(synchronizer.getClass().getSimpleName() + ": " + cut);
+                        this.lastCut = String.join(" | ", cuts);
+                    }
+                    if (needsRetry && synchronizer.isRetryDeferred()) {
+                        anyDeferred = true;
+                        log.debug(
+                                "{} was cut by a node or shard that is not available.",
+                                synchronizer.getClass().getSimpleName());
+                    } else if (needsRetry) {
                         anyFailure = true;
-                        log.warn(
+                        log.log(
+                                NodeShutdown.levelFor(Level.WARN),
                                 "{} did not fully synchronize this pass (unreachable feed, indices not yet"
                                         + " provisioned, or a phase left pending); retrying.",
                                 synchronizer.getClass().getSimpleName());
@@ -717,7 +920,10 @@ public class CatalogSyncJob implements JobExecutor {
                 // A consumer that failed here was most likely cut by the stop.
                 return SyncOutcome.NODE_STOPPING;
             }
-            return anyFailure ? SyncOutcome.FAILURE : SyncOutcome.SUCCESS;
+            if (anyFailure) {
+                return anyDeferred ? SyncOutcome.FAILURE_AND_DEFERRED : SyncOutcome.FAILURE;
+            }
+            return anyDeferred ? SyncOutcome.DEFERRED : SyncOutcome.SUCCESS;
         }
     }
 

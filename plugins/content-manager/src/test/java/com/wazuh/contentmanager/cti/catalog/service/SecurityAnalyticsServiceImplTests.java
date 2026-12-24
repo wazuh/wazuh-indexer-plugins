@@ -19,6 +19,7 @@ package com.wazuh.contentmanager.cti.catalog.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
@@ -27,9 +28,11 @@ import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.action.ActionResponse;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.rest.RestRequest.Method;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.IdsQueryBuilder;
@@ -56,7 +59,10 @@ import java.util.function.Consumer;
 
 import com.wazuh.contentmanager.cti.catalog.model.Space;
 import com.wazuh.contentmanager.settings.PluginSettings;
+import com.wazuh.contentmanager.utils.CapturingAppender;
 import com.wazuh.contentmanager.utils.Constants;
+import com.wazuh.contentmanager.utils.NodeShutdown;
+import com.wazuh.contentmanager.utils.NodeShutdownTests;
 import com.wazuh.securityanalytics.action.WAddRuleToDetectorsAction;
 import com.wazuh.securityanalytics.action.WAddRuleToDetectorsRequest;
 import com.wazuh.securityanalytics.action.WDeleteDetectorAction;
@@ -67,6 +73,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
+import static com.wazuh.contentmanager.utils.TransientFailuresTests.allShardsFailed;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -842,5 +849,32 @@ public class SecurityAnalyticsServiceImplTests extends OpenSearchTestCase {
                         + " rule-1 [detector-1, detector-2] "
                         + WriteRequest.RefreshPolicy.IMMEDIATE,
                 sent.get());
+    }
+
+    /** Builds a detector when the search of the enabled rules fails; returns the ERROR lines. */
+    private long errorsWhenTheRuleSearchFails(Exception failure) throws Exception {
+        when(this.client.prepareSearch(anyString())).thenReturn(this.searchRequestBuilder);
+        when(this.searchRequestBuilder.setSource(any())).thenReturn(this.searchRequestBuilder);
+        doThrow(failure).when(this.searchRequestBuilder).get();
+        try (CapturingAppender appender =
+                CapturingAppender.attach(SecurityAnalyticsServiceImpl.class)) {
+            this.service.buildDetectorRequest(this.integrationDoc(RULE_1), true, null);
+            return appender.count(Level.ERROR) + appender.count(Level.WARN);
+        }
+    }
+
+    /**
+     * Only this node stopping makes the failed search expected. With a peer away the detector is built
+     * with its disabled rules too, so that is still an error (wazuh-indexer#2249).
+     */
+    public void testFailedRuleSearchIsAnErrorUnlessTheNodeStops() throws Exception {
+        Exception closed = allShardsFailed(new NodeClosedException((DiscoveryNode) null));
+        assertEquals(1, this.errorsWhenTheRuleSearchFails(closed));
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(0, this.errorsWhenTheRuleSearchFails(closed));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
     }
 }

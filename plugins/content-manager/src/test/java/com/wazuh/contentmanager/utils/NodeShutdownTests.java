@@ -30,6 +30,7 @@ import org.opensearch.transport.SendRequestTransportException;
 import org.junit.After;
 
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Unit tests for {@link NodeShutdown}. */
 public class NodeShutdownTests extends OpenSearchTestCase {
@@ -118,5 +119,40 @@ public class NodeShutdownTests extends OpenSearchTestCase {
 
         assertFalse(
                 NodeShutdown.isShutdownFailure(new NodeNotConnectedException(null, "Node not connected")));
+    }
+
+    /** With no exception to classify, only the stop itself lowers the level. */
+    public void testLevelWithoutAnException() {
+        AtomicReference<Level> whileStopping = new AtomicReference<>();
+        AbstractLifecycleComponent component =
+                new AbstractLifecycleComponent() {
+                    @Override
+                    protected void doStart() {}
+
+                    @Override
+                    protected void doStop() {
+                        whileStopping.set(NodeShutdown.levelFor(Level.ERROR));
+                    }
+
+                    @Override
+                    protected void doClose() {}
+                };
+        NodeShutdown.watch(component);
+        component.start();
+        assertEquals(Level.ERROR, NodeShutdown.levelFor(Level.ERROR));
+
+        component.stop();
+        assertEquals("the requests are cut during the stop", Level.DEBUG, whileStopping.get());
+    }
+
+    /**
+     * Leaves the local node shutting down. Undo it by watching an {@link #idleComponent()}, since the
+     * flag is JVM-wide.
+     */
+    public static void stopNode() {
+        AbstractLifecycleComponent clusterService = idleComponent();
+        NodeShutdown.watch(clusterService);
+        clusterService.start();
+        clusterService.stop();
     }
 }

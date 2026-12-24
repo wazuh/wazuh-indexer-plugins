@@ -23,6 +23,8 @@ import org.apache.logging.log4j.Level;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.cluster.coordination.NoClusterManagerBlockService;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -1112,5 +1114,35 @@ public class EngineContentLoaderTests extends OpenSearchTestCase {
                             .filter(m -> m.startsWith("Engine refused the standard space"))
                             .count());
         }
+    }
+
+    /** A cluster without a cluster manager defers the run like a state that is not recovered. */
+    public void testNoClusterManagerBlockEndsTheRunQuietly() {
+        this.stubPolicyFailure(
+                new ClusterBlockException(
+                        Set.of(NoClusterManagerBlockService.NO_CLUSTER_MANAGER_BLOCK_ALL)));
+        this.assertRunDeferredThenRecovers();
+    }
+
+    /** A read sent straight to a peer that left defers the run like a search that met it. */
+    public void testBareDisconnectionEndsTheRunQuietly() {
+        this.stubPolicyFailure(new NodeNotConnectedException(null, "Node not connected"));
+        this.assertRunDeferredThenRecovers();
+    }
+
+    /**
+     * A block someone set on the index does not clear on its own: it is an error of each space, not a
+     * condition to wait for in silence.
+     */
+    public void testIndexBlockIsAPerSpaceError() {
+        this.stubPolicyFailure(
+                new ClusterBlockException(
+                        Map.of(Constants.INDEX_POLICIES, Set.of(IndexMetadata.INDEX_READ_BLOCK))));
+
+        try (CapturingAppender appender = CapturingAppender.attach(EngineContentLoader.class)) {
+            this.loader.reloadIfChanged();
+            assertEquals(3, appender.count(Level.ERROR));
+        }
+        verify(this.spaceService, times(3)).getPolicy(anyString(), any());
     }
 }
