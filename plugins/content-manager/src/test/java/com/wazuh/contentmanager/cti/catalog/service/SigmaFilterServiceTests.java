@@ -207,6 +207,46 @@ public class SigmaFilterServiceTests extends OpenSearchTestCase {
         assertTrue(byRule.get().isEmpty());
     }
 
+    @SuppressWarnings("unchecked")
+    private Exception stubForbiddenSearch() {
+        Exception forbidden =
+                new org.opensearch.OpenSearchSecurityException(
+                        "no permissions for [indices:data/read/search]", RestStatus.FORBIDDEN);
+        doAnswer(
+                        invocation -> {
+                            ((ActionListener<SearchResponse>) invocation.getArgument(1)).onFailure(forbidden);
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
+        return forbidden;
+    }
+
+    /**
+     * The rule checks, the promotion and the log test read the filters of some rules as the caller. A
+     * caller who cannot read the index gets the failure, not a space without filters: a rule change
+     * or delete would otherwise pass the check and leave a Draft filter orphaned.
+     */
+    public void testFiltersOfSomeRulesPassOnAFailedRead() throws Exception {
+        Exception forbidden = stubForbiddenSearch();
+        AtomicReference<Exception> read = new AtomicReference<>();
+        AtomicReference<Exception> delete = new AtomicReference<>();
+        AtomicReference<Exception> change = new AtomicReference<>();
+
+        this.service.filtersByRule(
+                Space.CUSTOM, List.of(RULE_ID), ActionListener.wrap(r -> fail("got " + r), read::set));
+        this.service.checkRuleDelete(
+                RULE_ID, Space.DRAFT, ActionListener.wrap(r -> fail("got " + r), delete::set));
+        this.service.checkRuleChange(
+                MAPPER.readTree(rule("draft", "apache-http", "draft")).path(Constants.KEY_DOCUMENT),
+                Space.DRAFT,
+                ActionListener.wrap(r -> fail("got " + r), change::set));
+
+        assertSame(forbidden, read.get());
+        assertSame(forbidden, delete.get());
+        assertSame(forbidden, change.get());
+    }
+
     public void testFiltersByRuleCanReadTheFiltersOfSomeRulesOnly() {
         stubSearch();
 

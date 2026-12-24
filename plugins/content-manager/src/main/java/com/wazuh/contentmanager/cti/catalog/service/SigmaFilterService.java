@@ -83,20 +83,31 @@ public class SigmaFilterService {
     }
 
     /**
-     * Reads the Sigma filters of a space, grouped by the id of each rule they target. A missing index
-     * or a failed read yields no filters, with a warning: a filter never blocks the rules it targets.
+     * Reads the Sigma filters of a space, grouped by the id of each rule they target, for the CTI
+     * sync. A missing index or a failed read yields no filters, with a warning: a filter never blocks
+     * the rules it targets.
      *
      * @param space the space whose filters to read.
      * @param listener receives the filter documents by target rule id.
      */
     public void filtersByRule(Space space, ActionListener<Map<String, List<JsonNode>>> listener) {
-        this.filtersByRule(space, null, listener);
+        this.filtersByRule(
+                space,
+                null,
+                ActionListener.wrap(
+                        listener::onResponse,
+                        e -> {
+                            log.warn(Constants.W_LOG_SIGMA_FILTERS_READ_FAILED, space, e.getMessage());
+                            listener.onResponse(Collections.emptyMap());
+                        }));
     }
 
     /**
      * Reads the Sigma filters of a space that target any of the given rules, grouped by the id of
-     * each rule they target. As {@link #filtersByRule(Space, ActionListener)}, a failed read yields
-     * no filters.
+     * each rule they target. A missing index yields no filters. A failed read, such as a caller
+     * without read access to the Sigma filters index, is passed on: the rule checks, the promotion
+     * and the log test run as the caller, and must not take an unreadable index for one without
+     * filters.
      *
      * @param space the space whose filters to read.
      * @param ruleIds the rules whose filters to read, or {@code null} for every rule.
@@ -131,10 +142,7 @@ public class SigmaFilterService {
                             }
                             listener.onResponse(byRule);
                         },
-                        e -> {
-                            log.warn(Constants.W_LOG_SIGMA_FILTERS_READ_FAILED, space, e.getMessage());
-                            listener.onResponse(Collections.emptyMap());
-                        }));
+                        listener::onFailure));
     }
 
     /**
