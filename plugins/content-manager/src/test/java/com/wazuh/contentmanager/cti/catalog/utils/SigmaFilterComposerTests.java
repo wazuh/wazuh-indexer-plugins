@@ -191,6 +191,34 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
         }
     }
 
+    public void testGlobMatchesAsTheSelectorPatternSays() {
+        assertTrue(SigmaFilterComposer.globMatches("*", ""));
+        assertTrue(SigmaFilterComposer.globMatches("sel*", "selection"));
+        assertTrue(SigmaFilterComposer.globMatches("*tion", "selection"));
+        assertTrue(SigmaFilterComposer.globMatches("s*l*n", "selection"));
+        assertTrue(SigmaFilterComposer.globMatches("selection", "selection"));
+        assertTrue(SigmaFilterComposer.globMatches("**sel**", "sel"));
+        assertFalse(SigmaFilterComposer.globMatches("sel", "selection"));
+        assertFalse(SigmaFilterComposer.globMatches("sel*x", "selection"));
+        assertFalse(SigmaFilterComposer.globMatches("*a", "selection"));
+        assertFalse(SigmaFilterComposer.globMatches("", "s"));
+    }
+
+    /**
+     * A run of stars over a long name it does not match is answered at once. Compiled to a
+     * backtracking regex, eight stars over a 60-character name took 51 s and ten pinned the thread.
+     */
+    public void testARunOfStarsOverALongSelectionNameIsAnsweredAtOnce() throws Exception {
+        JsonNode rule = rule(GIT);
+        String name = "s".repeat(60);
+        JsonNode f =
+                filter(
+                        F1, LS, "'" + name + "':{'user.name':'a'},'condition':'1 of " + "*".repeat(30) + "z'");
+        long start = System.nanoTime();
+        expectThrows(ComposeException.class, () -> SigmaFilterComposer.compose(rule, List.of(f)));
+        assertTrue(System.nanoTime() - start < 1_000_000_000L);
+    }
+
     public void testFilterSelectorsSkipUnderscoreSelectionsAsSigmaDoes() throws Exception {
         JsonNode rule = rule(GIT);
         JsonNode mixed =

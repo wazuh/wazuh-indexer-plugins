@@ -445,9 +445,7 @@ public final class SigmaFilterComposer {
                 }
                 case "selector" -> {
                     String pattern = THEM.equals(token.pattern()) ? "*" : token.pattern();
-                    Pattern regex = Pattern.compile(pattern.replace("*", ".*"));
-                    List<String> matching =
-                            selections.stream().filter(s -> regex.matcher(s).matches()).toList();
+                    List<String> matching = selections.stream().filter(s -> globMatches(pattern, s)).toList();
                     List<String> selected =
                             pattern.startsWith("_")
                                     ? matching
@@ -477,6 +475,41 @@ public final class SigmaFilterComposer {
     }
 
     /**
+     * Whether a selector pattern matches a name, {@code *} standing for any run of characters. The
+     * pattern is user text, so it is matched without a regular expression: compiled to one, a run of
+     * stars backtracked for minutes over a long name that it did not match, on the thread serving the
+     * request. This walk takes at most the product of the two lengths.
+     *
+     * @param pattern the selector pattern, such as {@code sel*}.
+     * @param name the selection name.
+     * @return true if the pattern matches the whole name.
+     */
+    static boolean globMatches(String pattern, String name) {
+        int p = 0;
+        int n = 0;
+        int star = -1;
+        int resume = 0;
+        while (n < name.length()) {
+            if (p < pattern.length() && pattern.charAt(p) == '*') {
+                star = p++;
+                resume = n;
+            } else if (p < pattern.length() && pattern.charAt(p) == name.charAt(n)) {
+                p++;
+                n++;
+            } else if (star >= 0) {
+                p = star + 1;
+                n = ++resume;
+            } else {
+                return false;
+            }
+        }
+        while (p < pattern.length() && pattern.charAt(p) == '*') {
+            p++;
+        }
+        return p == pattern.length();
+    }
+
+    /**
      * Rejects a rule selector that would also select the composed identifiers. Security Analytics
      * skips identifiers that start with an underscore unless the selector pattern starts with one, so
      * only those patterns can.
@@ -490,8 +523,7 @@ public final class SigmaFilterComposer {
             if (!pattern.startsWith("_")) {
                 continue;
             }
-            Pattern regex = Pattern.compile(pattern.replace("*", ".*"));
-            if (composedIdentifiers.stream().anyMatch(id -> regex.matcher(id).matches())) {
+            if (composedIdentifiers.stream().anyMatch(id -> globMatches(pattern, id))) {
                 throw new ComposeException(
                         String.format(
                                 Locale.ROOT, Constants.E_400_SIGMA_FILTER_RULE_SELECTOR, m.group(), ruleId));
