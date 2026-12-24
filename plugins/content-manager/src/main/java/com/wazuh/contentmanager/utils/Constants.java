@@ -155,6 +155,9 @@ public class Constants {
                     + " starting with a digit.";
     public static final String E_400_SIGMA_FILTER_CONDITION_SYNTAX =
             "Filter condition [%s] is not a valid Sigma condition.";
+    public static final String E_400_SIGMA_FILTER_CONDITION_TOO_COMPLEX =
+            "The filter condition is %d characters long, with %d levels of parentheses: at most %d"
+                    + " characters and %d levels are accepted.";
     public static final String E_400_SIGMA_FILTER_UNDEFINED_SELECTION =
             "Filter condition [%s] refers to [%s], which matches none of the filter's selections.";
     public static final String E_400_SIGMA_FILTER_LOGSOURCE_MISMATCH =

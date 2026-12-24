@@ -165,6 +165,32 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A condition is bounded before it is parsed: the parser recurses per parenthesis, so 20,000
+     * nested ones overflowed the stack of the thread serving the request and stopped the node.
+     */
+    public void testAConditionTooLongOrTooDeepIsRejectedBeforeParsing() throws Exception {
+        JsonNode rule = rule(GIT);
+        int depth = SigmaFilterComposer.MAX_CONDITION_DEPTH;
+        String deepest = "(".repeat(depth) + "selection" + ")".repeat(depth);
+        JsonNode atTheLimit =
+                filter(F1, LS, "'selection':{'user.name':'a'},'condition':'" + deepest + "'");
+        assertEquals(
+                "(selection) and (" + deepest.replace("selection", P1 + "selection") + ")",
+                condition(SigmaFilterComposer.compose(rule, List.of(atTheLimit))));
+
+        String tooDeep = "(" + deepest + ")";
+        String tooLong =
+                "selection" + " or selection".repeat(SigmaFilterComposer.MAX_CONDITION_LENGTH / 13 + 1);
+        String overflow = "(".repeat(20000) + "selection" + ")".repeat(20000);
+        for (String c : List.of(tooDeep, tooLong, overflow)) {
+            JsonNode f = filter(F1, LS, "'selection':{'user.name':'a'},'condition':'" + c + "'");
+            ComposeException e =
+                    expectThrows(ComposeException.class, () -> SigmaFilterComposer.validateFilter(f));
+            assertTrue(e.getMessage(), e.getMessage().contains("levels are accepted"));
+        }
+    }
+
     public void testFilterSelectorsSkipUnderscoreSelectionsAsSigmaDoes() throws Exception {
         JsonNode rule = rule(GIT);
         JsonNode mixed =

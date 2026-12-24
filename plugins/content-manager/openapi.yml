@@ -2697,7 +2697,8 @@ components:
               description: |
                 A condition over the filter's selections, with the grammar of a rule condition and
                 no aggregation, applied as written: e.g. `not selection`, `not (sel_a or sel_b)`
-                (exclude) or `selection`, `1 of sel*` (keep only those).
+                (exclude) or `selection`, `1 of sel*` (keep only those). At most 1000 characters
+                and 32 levels of parentheses.
               example: "not selection"
           additionalProperties:
             type: object

@@ -69,6 +69,7 @@ A filter is checked against every rule it targets when it is created or updated.
 - a target rule does not exist in the Standard space or in the filter's space, or is listed twice;
 - the filter's log source does not match a target rule;
 - the condition is not a valid condition (for example `selection and`, an unbalanced parenthesis or an aggregation), or refers to a selection the filter does not define;
+- the condition is longer than 1000 characters, or nests parentheses more than 32 levels deep;
 - the filter sets a `timeframe`;
 - a field is not part of the Wazuh Common Schema (WCS);
 - a target rule aggregates events (a `|` in its condition, or a `timeframe`);

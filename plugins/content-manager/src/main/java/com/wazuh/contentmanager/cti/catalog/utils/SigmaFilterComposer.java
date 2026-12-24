@@ -75,6 +75,12 @@ public final class SigmaFilterComposer {
 
     private static final Set<String> OPERATORS = Set.of("and", "or", NOT);
 
+    /** Longest filter condition accepted, in characters. */
+    static final int MAX_CONDITION_LENGTH = 1000;
+
+    /** Deepest nesting of parentheses accepted in a filter condition. */
+    static final int MAX_CONDITION_DEPTH = 32;
+
     /** The tokens of Security Analytics' condition grammar ({@code Condition.g4}). */
     private static final Pattern TOKEN =
             Pattern.compile(
@@ -167,6 +173,7 @@ public final class SigmaFilterComposer {
         if (selections.isEmpty()) {
             throw new ComposeException(Constants.E_400_SIGMA_FILTER_NO_SELECTION);
         }
+        requireBounded(condition.asText());
         List<Token> tokens = tokenize(condition.asText());
         requireWellFormed(condition.asText(), tokens);
         renameCondition(condition.asText(), tokens, selections, "");
@@ -300,6 +307,34 @@ public final class SigmaFilterComposer {
             }
         }
         return true;
+    }
+
+    /**
+     * Bounds the length and the nesting of a filter condition before it is parsed. The parser
+     * recurses once per parenthesis and per {@code not}, on the thread that serves the request, so an
+     * unbounded condition could exhaust its stack.
+     */
+    private static void requireBounded(String condition) throws ComposeException {
+        int depth = 0;
+        int deepest = 0;
+        for (int i = 0; i < condition.length(); i++) {
+            char c = condition.charAt(i);
+            if (c == '(') {
+                deepest = Math.max(deepest, ++depth);
+            } else if (c == ')') {
+                depth--;
+            }
+        }
+        if (condition.length() > MAX_CONDITION_LENGTH || deepest > MAX_CONDITION_DEPTH) {
+            throw new ComposeException(
+                    String.format(
+                            Locale.ROOT,
+                            Constants.E_400_SIGMA_FILTER_CONDITION_TOO_COMPLEX,
+                            condition.length(),
+                            deepest,
+                            MAX_CONDITION_LENGTH,
+                            MAX_CONDITION_DEPTH));
+        }
     }
 
     /** Splits a condition into the tokens of Security Analytics' grammar. */
