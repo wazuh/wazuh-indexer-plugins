@@ -2687,9 +2687,10 @@ components:
             rules:
               type: array
               minItems: 1
+              maxItems: 5000
               description: |
                 Ids of the rules the filter applies to: Standard rules, or rules of the filter's
-                space. `any` is not supported.
+                space, at most 5000. `any` is not supported.
               items:
                 type: string
             condition:

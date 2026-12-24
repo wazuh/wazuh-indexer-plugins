@@ -57,7 +57,7 @@ A filter has the following fields:
 - **`metadata.title`** (String, required) — title of the filter.
 - **`metadata.author`**, **`metadata.description`** (String, optional).
 - **`logsource`** (Object, required) — the log source the filter applies to. Each key the filter sets (`product`, `category`, `service`) must have the same value in the rules it targets. An empty object fits any rule.
-- **`filter.rules`** (List of strings, required) — the ids of the rules the filter applies to, each listed once. A filter of a space can target the Standard rules and the rules of its own space. `rules: any` is not supported.
+- **`filter.rules`** (List of strings, required) — the ids of the rules the filter applies to, each listed once, at most 5000. A filter of a space can target the Standard rules and the rules of its own space. `rules: any` is not supported.
 - **Selections** (at least one) — named like rule selections, under `filter`, with the same fields, modifiers and forms as in a rule: an object of fields, or a list of keywords; a `null` value matches an event without the field. Names use letters, digits and underscores, and do not start with a digit. A filter has no `timeframe`: it applies to each event its rules match.
 - **`filter.condition`** (String, required) — a condition over the filter's selections, with the same grammar as a rule's condition and no aggregation (`|`): selections and selectors (`1 of sel*`, `all of them`) joined by `and` and `or`, negated with `not` and grouped with parentheses. It is applied as written (see [How a filter applies](#how-a-filter-applies)): for example, `not selection` or `not (sel_a or sel_b)` exclude events, and `selection` or `1 of sel*` keep only the events that match. As in a rule, `not` binds tighter than `and` and `or`, so `not a and b` negates `a` alone; and `them` and a pattern that does not start with an underscore skip the selections whose name starts with one.
 - **`enabled`** (Boolean, optional) — a disabled filter is not applied. Defaults to `true`.
@@ -66,7 +66,7 @@ A filter has the following fields:
 
 A filter is checked against every rule it targets when it is created or updated. It is rejected with a 400 that names the reason when:
 
-- a target rule does not exist in the Standard space or in the filter's space, or is listed twice;
+- a target rule does not exist in the Standard space or in the filter's space, or is listed twice, or `filter.rules` lists more than 5000 rules;
 - the filter's log source does not match a target rule;
 - the condition is not a valid condition (for example `selection and`, an unbalanced parenthesis or an aggregation), or refers to a selection the filter does not define;
 - the condition is longer than 1000 characters, or nests parentheses more than 32 levels deep;

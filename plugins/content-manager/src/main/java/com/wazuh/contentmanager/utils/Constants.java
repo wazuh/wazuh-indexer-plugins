@@ -158,6 +158,8 @@ public class Constants {
     public static final String E_400_SIGMA_FILTER_CONDITION_TOO_COMPLEX =
             "The filter condition is %d characters long, with %d levels of parentheses: at most %d"
                     + " characters and %d levels are accepted.";
+    public static final String E_400_SIGMA_FILTER_TOO_MANY_RULES =
+            "'filter.rules' lists %d rules: a filter can target at most %d.";
     public static final String E_400_SIGMA_FILTER_NUMBER =
             "Value [%s] of selection [%s] cannot be matched: Security Analytics matches only whole"
                     + " numbers from -2147483648 to 2147483647.";

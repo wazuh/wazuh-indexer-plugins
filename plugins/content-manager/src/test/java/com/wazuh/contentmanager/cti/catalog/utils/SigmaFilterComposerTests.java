@@ -233,6 +233,32 @@ public class SigmaFilterComposerTests extends OpenSearchTestCase {
         }
     }
 
+    /** More target rules than one search window can look up are refused before the lookup. */
+    public void testAFilterTargetsAtMostMaxRules() throws Exception {
+        for (int count : new int[] {SigmaFilterComposer.MAX_RULES, SigmaFilterComposer.MAX_RULES + 1}) {
+            StringBuilder ids = new StringBuilder("'" + RULE_ID + "'");
+            for (int i = 1; i < count; i++) {
+                ids.append(",'r").append(i).append("'");
+            }
+            JsonNode f =
+                    json(
+                            "{'id':'"
+                                    + F1
+                                    + "','logsource':"
+                                    + LS
+                                    + ",'filter':{'rules':["
+                                    + ids
+                                    + "],'selection':{'user.name':'a'},'condition':'not selection'}}");
+            if (count == SigmaFilterComposer.MAX_RULES) {
+                assertEquals(List.of("selection"), SigmaFilterComposer.validateFilter(f));
+            } else {
+                ComposeException e =
+                        expectThrows(ComposeException.class, () -> SigmaFilterComposer.validateFilter(f));
+                assertTrue(e.getMessage(), e.getMessage().contains("at most 5000"));
+            }
+        }
+    }
+
     public void testGlobMatchesAsTheSelectorPatternSays() {
         assertTrue(SigmaFilterComposer.globMatches("*", ""));
         assertTrue(SigmaFilterComposer.globMatches("sel*", "selection"));

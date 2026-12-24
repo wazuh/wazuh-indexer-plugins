@@ -78,6 +78,12 @@ public final class SigmaFilterComposer {
     /** Longest filter condition accepted, in characters. */
     static final int MAX_CONDITION_LENGTH = 1000;
 
+    /**
+     * Most rules a filter can target. Its target rules are looked up with two hits per id, the
+     * Standard copy and the copy in the filter's space, in one search window.
+     */
+    static final int MAX_RULES = Constants.MAX_RESULT_WINDOW / 2;
+
     /** Deepest nesting of parentheses accepted in a filter condition. */
     static final int MAX_CONDITION_DEPTH = 32;
 
@@ -140,6 +146,11 @@ public final class SigmaFilterComposer {
         JsonNode rules = body.path(KEY_RULES);
         if (!rules.isArray() || rules.isEmpty()) {
             throw new ComposeException(Constants.E_400_SIGMA_FILTER_RULES);
+        }
+        if (rules.size() > MAX_RULES) {
+            throw new ComposeException(
+                    String.format(
+                            Locale.ROOT, Constants.E_400_SIGMA_FILTER_TOO_MANY_RULES, rules.size(), MAX_RULES));
         }
         Set<String> ruleIds = new HashSet<>();
         for (JsonNode rule : rules) {
