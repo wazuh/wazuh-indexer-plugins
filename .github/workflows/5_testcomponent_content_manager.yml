@@ -170,7 +170,7 @@ jobs:
           # from build-scripts/ of a wazuh-indexer checkout, not from /tmp.
           version=$(jq -r '"\(.version)-\(.stage)"' VERSION.json)
           wget -q -O /tmp/download_snapshots.sh \
-            https://raw.githubusercontent.com/wazuh/wazuh-indexer/refs/tags/v5.0.1-rc1/build-scripts/download_snapshots.sh
+            https://raw.githubusercontent.com/wazuh/wazuh-indexer/refs/heads/5.0.1/build-scripts/download_snapshots.sh
           bash /tmp/download_snapshots.sh \
             --env "https://api.pre.cloud.wazuh.com/api/v1" \
             --version "$version" \
