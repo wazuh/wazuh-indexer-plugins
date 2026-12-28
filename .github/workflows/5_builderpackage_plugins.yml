@@ -196,7 +196,7 @@ jobs:
             m2-alerting-${{ github.ref_name }}-${{ needs.branches.outputs.common_utils_sha }}-${{ needs.branches.outputs.alerting_plugin_ref }}-${{ needs.branches.outputs.alerting_sha }}-
       - name: Publish to Maven Local
         if: steps.cache-sap.outputs.cache-hit != 'true'
-        uses: wazuh/wazuh-indexer-security-analytics/.github/actions/5_local_maven_publisher@5.0.1
+        uses: wazuh/wazuh-indexer-security-analytics/.github/actions/5_local_maven_publisher@5.0.4
         with:
           version: ${{ needs.get-version.outputs.version }}
           revision: ${{ inputs.revision }}
