@@ -68,9 +68,22 @@ public class ConsumerRulesetService extends AbstractConsumerService {
 
     /**
      * How long, past the sync timeout, to keep waiting for detector upserts that are still running
-     * before ending the pass anyway. See {@link #awaitInFlightDetectors(CountDownLatch)}.
+     * before going on anyway. See {@link #awaitInFlightDetectors(CountDownLatch)}. A field so that a
+     * test does not have to sit it out.
      */
-    private static final long DETECTOR_IN_FLIGHT_CAP_SECONDS = 300;
+    private long detectorInFlightCapSeconds = 300;
+
+    /**
+     * How the rules phase ended.
+     *
+     * @param ok whether every rule is in Security Analytics.
+     * @param written whether it wrote any rule.
+     * @param late whether rules may still become searchable after the phase.
+     */
+    private record RulesResult(boolean ok, boolean written, boolean late) {
+        private static final RulesResult NOTHING_SENT = new RulesResult(true, false, false);
+        private static final RulesResult FAILED = new RulesResult(false, false, false);
+    }
 
     private final ObjectMapper mapper;
 
@@ -122,6 +135,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
     /** Injects a {@link DetectorLookupService} instance, used by tests to provide a mock. */
     void setDetectorLookupService(DetectorLookupService detectorLookupService) {
         this.detectorLookupService = detectorLookupService;
+    }
+
+    /** Shortens the wait for detectors that outlive the timeout, for tests. */
+    void setDetectorInFlightCapSeconds(long seconds) {
+        this.detectorInFlightCapSeconds = seconds;
     }
 
     /** Injects a {@link StandardSpaceReconciler} instance, used by tests to provide a mock. */
@@ -299,11 +317,17 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         }
 
         // Sync Rules
+        boolean rulesLandLate = false;
         if (shouldSyncRules) {
             try {
-                if (!this.syncRules(integrationDocs)) {
+                RulesResult rules = this.syncRules(integrationDocs);
+                if (!rules.ok()) {
                     stillPending.add(PHASE_RULES);
                 }
+                // A detector holds the rules that existed when it was built. A pass that only owed the
+                // rules has to rebuild the detectors that were built without the ones it wrote.
+                rulesLandLate = createDetectors && rules.late();
+                shouldSyncDetectors |= createDetectors && (rules.written() || rules.late());
             } catch (Exception e) {
                 log.error(Constants.E_LOG_SAP_SYNC_FAILED, PHASE_RULES, e.getMessage(), e);
                 stillPending.add(PHASE_RULES);
@@ -328,6 +352,11 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                     stillPending.add(PHASE_DETECTORS);
                 }
             }
+        }
+        if (rulesLandLate && !stillPending.contains(PHASE_DETECTORS)) {
+            // These rules land after the detectors were built, and the next pass finds them stored and
+            // writes nothing, so it has to know that it owes the detectors.
+            stillPending.add(PHASE_DETECTORS);
         }
 
         // After the upserts, so a resource that is both pushed and reconciled is replaced rather
@@ -552,16 +581,21 @@ public class ConsumerRulesetService extends AbstractConsumerService {
      * is the same invariant {@code TransportCreateRuleAction} enforces for user-created rules; CTI
      * content had nothing checking it.
      *
+     * <p>Every rule goes to Security Analytics, which writes only the ones that are missing or that
+     * compile to something else than what it stores. The comparison is made there because it depends
+     * on the rule compiler: an upgrade can change the queries of a rule whose content did not change.
+     * The index is refreshed once, after the last rule.
+     *
      * @param integrationDocs the integration document nodes already extracted by {@link
      *     #readIntegrationDocs()}, keyed by document ID, used to resolve which integration owns each
      *     rule. An empty map skips the ownership check.
-     * @return {@code true} if every rule was sent successfully (or there was nothing to sync); {@code
-     *     false} if the source index is missing or at least one item failed or was held back.
+     * @return how the phase ended. It is not ok if the source index is missing, if at least one item
+     *     failed or was held back, or if the rules could not be made searchable.
      */
-    private boolean syncRules(Map<String, JsonNode> integrationDocs) {
+    private RulesResult syncRules(Map<String, JsonNode> integrationDocs) {
         if (this.indexIsMissing(Constants.INDEX_RULES)) {
             log.error(Constants.E_LOG_SAP_INDEX_MISSING, "Rules", "rules");
-            return false;
+            return RulesResult.FAILED;
         }
 
         try {
@@ -572,7 +606,7 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                                             Constants.INDEX_RULES, Space.STANDARD, DOCUMENT_ONLY_SOURCE, l));
             if (rules.isEmpty()) {
                 log.debug(Constants.D_LOG_SAP_NOTHING_TO_SYNC, "rules");
-                return true;
+                return RulesResult.NOTHING_SENT;
             }
 
             List<String> failed = Collections.synchronizedList(new ArrayList<>());
@@ -598,21 +632,20 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                 if (!failed.isEmpty()) {
                     log.error(Constants.E_LOG_SAP_PARTIAL, failed.size(), "rules", Space.STANDARD, failed);
                 }
-                return failed.isEmpty();
+                return failed.isEmpty() ? RulesResult.NOTHING_SENT : RulesResult.FAILED;
             }
 
             CountDownLatch latch = new CountDownLatch(docs.size());
-            AtomicInteger sent = new AtomicInteger();
+            AtomicInteger written = new AtomicInteger();
+            AtomicInteger unchanged = new AtomicInteger();
 
             docs.forEach(
                     (id, doc) -> {
-                        this.securityAnalyticsService.upsertRule(
+                        this.securityAnalyticsService.upsertStandardRuleInBulk(
                                 doc,
-                                Space.STANDARD,
-                                RestRequest.Method.POST,
                                 ActionListener.wrap(
-                                        response -> {
-                                            sent.incrementAndGet();
+                                        wasWritten -> {
+                                            (wasWritten ? written : unchanged).incrementAndGet();
                                             latch.countDown();
                                         },
                                         e -> {
@@ -623,25 +656,42 @@ public class ConsumerRulesetService extends AbstractConsumerService {
                     });
 
             boolean success = true;
+            boolean late = false;
             if (!latch.await(PluginSettings.getInstance().getSaSyncTimeoutSeconds(), TimeUnit.SECONDS)) {
                 log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "rules");
                 success = false;
+                late = true;
             }
-            if (sent.get() > 0) {
-                log.info(Constants.I_LOG_SAP_SUMMARY, sent.get(), docs.size(), "rules", Space.STANDARD);
+            // Also after a timeout: the detectors are built next, from the rules that did arrive.
+            if (written.get() > 0 || late) {
+                try {
+                    this.<Void>awaitResult(this.securityAnalyticsService::refreshStandardRules);
+                } catch (IOException e) {
+                    log.warn(Constants.W_LOG_SAP_RULES_REFRESH_FAILED, e.getMessage());
+                    success = false;
+                    late = true;
+                }
+            }
+            if (written.get() > 0) {
+                log.info(
+                        Constants.I_LOG_SAP_RULES_SUMMARY,
+                        written.get(),
+                        docs.size(),
+                        Space.STANDARD,
+                        unchanged.get());
             }
             if (!failed.isEmpty()) {
                 log.error(Constants.E_LOG_SAP_PARTIAL, failed.size(), "rules", Space.STANDARD, failed);
                 success = false;
             }
-            return success;
+            return new RulesResult(success, written.get() > 0, late);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.error(Constants.E_LOG_SAP_SYNC_INTERRUPTED, "rules", e.getMessage());
-            return false;
+            return RulesResult.FAILED;
         } catch (Exception e) {
             log.error(Constants.E_LOG_SAP_SYNC_UNEXPECTED, "rules", e.getMessage());
-            return false;
+            return RulesResult.FAILED;
         }
     }
 
@@ -708,6 +758,8 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         AtomicInteger sent = new AtomicInteger();
         List<String> failed = Collections.synchronizedList(new ArrayList<>());
 
+        boolean timedOut = false;
+
         // Process the first detector sequentially to ensure the config index is created
         CountDownLatch firstLatch = new CountDownLatch(1);
         JsonNode firstDoc = docs.getFirst();
@@ -735,9 +787,10 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         try {
             if (!firstLatch.await(
                     PluginSettings.getInstance().getSaDetectorTimeoutSeconds(), TimeUnit.SECONDS)) {
+                // The others are sent anyway: a slow first detector says nothing about them, and
+                // stopping here would leave the space with a single detector.
                 log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "detectors");
-                this.awaitInFlightDetectors(firstLatch);
-                return false;
+                timedOut = !this.awaitInFlightDetectors(firstLatch);
             }
         } catch (InterruptedException e) {
             log.error(Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
@@ -746,7 +799,6 @@ public class ConsumerRulesetService extends AbstractConsumerService {
         }
 
         // Process remaining detectors in parallel
-        boolean timedOut = false;
         if (docs.size() > 1) {
             CountDownLatch parallelLatch = new CountDownLatch(docs.size() - 1);
             for (int i = 1; i < docs.size(); i++) {
@@ -774,10 +826,10 @@ public class ConsumerRulesetService extends AbstractConsumerService {
             }
 
             try {
-                if (!parallelLatch.await(60, TimeUnit.SECONDS)) {
+                if (!parallelLatch.await(
+                        PluginSettings.getInstance().getSaSyncTimeoutSeconds(), TimeUnit.SECONDS)) {
                     log.warn(Constants.W_LOG_SAP_SYNC_TIMEOUT, "detectors");
-                    timedOut = true;
-                    this.awaitInFlightDetectors(parallelLatch);
+                    timedOut |= !this.awaitInFlightDetectors(parallelLatch);
                 }
             } catch (InterruptedException e) {
                 log.error(Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
@@ -846,26 +898,32 @@ public class ConsumerRulesetService extends AbstractConsumerService {
     }
 
     /**
-     * Waits, up to {@link #DETECTOR_IN_FLIGHT_CAP_SECONDS}, for detector upserts that outlived the
-     * sync timeout. The pass reports the timeout either way and asks for an immediate retry, but it
-     * must not end while those upserts still run: ending it releases the catalog sync lock, and the
-     * retry, or another node's pass, would upsert the same detectors concurrently. On a cluster with
-     * no detectors yet, both upserts would take the create path and each create its own query index,
-     * leaving one orphaned.
+     * Waits, up to {@link #detectorInFlightCapSeconds}, for detector upserts that outlived the sync
+     * timeout. The pass must not end while those upserts still run: ending it releases the catalog
+     * sync lock, and the retry, or another node's pass, would upsert the same detectors concurrently.
+     * On a cluster with no detectors yet, both upserts would take the create path and each create its
+     * own query index, leaving one orphaned.
+     *
+     * <p>Detectors that do finish here are not owed any more. Sending all of them again because they
+     * were slow would be as slow the next time, so on slow storage the phase would never end.
      *
      * @param latch The latch counting the upserts still running.
+     * @return whether every upsert finished.
      */
-    private void awaitInFlightDetectors(CountDownLatch latch) {
+    private boolean awaitInFlightDetectors(CountDownLatch latch) {
         try {
-            if (!latch.await(DETECTOR_IN_FLIGHT_CAP_SECONDS, TimeUnit.SECONDS)) {
+            if (!latch.await(this.detectorInFlightCapSeconds, TimeUnit.SECONDS)) {
                 log.error(
                         Constants.E_LOG_SAP_DETECTORS_STILL_IN_FLIGHT,
                         latch.getCount(),
-                        DETECTOR_IN_FLIGHT_CAP_SECONDS);
+                        this.detectorInFlightCapSeconds);
+                return false;
             }
+            return true;
         } catch (InterruptedException e) {
             log.error(Constants.E_LOG_DETECTOR_WAIT_INTERRUPTED, e);
             Thread.currentThread().interrupt();
+            return false;
         }
     }
 

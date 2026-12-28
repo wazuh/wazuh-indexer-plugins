@@ -25,6 +25,7 @@ import org.opensearch.action.admin.indices.exists.indices.IndicesExistsRequestBu
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.admin.indices.resolve.ResolveIndexAction;
 import org.opensearch.action.get.GetResponse;
+import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
@@ -44,6 +45,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 import com.wazuh.contentmanager.cti.catalog.index.ConsumersIndex;
@@ -131,6 +134,9 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                         })
                 .when(this.userOverridesService)
                 .read(any(), any());
+
+        // syncRules() refreshes the rules once it wrote any; same reason.
+        ConsumerRulesetServiceTests.stubRefresh(this.securityAnalyticsService, new ArrayList<>());
 
         // onSyncComplete() re-applies the user overrides whenever isUpdated is true; stub it the
         // same way so isUpdated=true tests don't block either.
@@ -576,16 +582,16 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
         doAnswer(
                         invocation -> {
                             JsonNode doc = invocation.getArgument(0);
-                            ActionListener<?> listener = invocation.getArgument(3);
+                            ActionListener<Boolean> listener = invocation.getArgument(1);
                             if ("bad".equals(doc.get("name").asText())) {
                                 listener.onFailure(new RuntimeException("boom"));
                             } else {
-                                listener.onResponse(null);
+                                listener.onResponse(true);
                             }
                             return null;
                         })
                 .when(this.securityAnalyticsService)
-                .upsertRule(any(), eq(Space.STANDARD), any(), any());
+                .upsertStandardRuleInBulk(any(), any());
 
         this.synchronizer.onSyncComplete(true);
 
@@ -663,11 +669,11 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
                         invocation -> {
                             JsonNode doc = invocation.getArgument(0);
                             sentRules.add(doc.get("id").asText());
-                            invocation.<ActionListener<?>>getArgument(3).onResponse(null);
+                            invocation.<ActionListener<Boolean>>getArgument(1).onResponse(true);
                             return null;
                         })
                 .when(this.securityAnalyticsService)
-                .upsertRule(any(), eq(Space.STANDARD), any(), any());
+                .upsertStandardRuleInBulk(any(), any());
 
         this.synchronizer.onSyncComplete(true);
 
@@ -785,7 +791,7 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
         // Rules was never pending and isUpdated is false, so it's not touched at all.
         verify(this.spaceService, never())
                 .getResourcesBySpace(eq(Constants.INDEX_RULES), eq(Space.STANDARD), any(), any());
-        verify(sapServiceImpl, never()).upsertRule(any(), any(), any(), any());
+        verify(sapServiceImpl, never()).upsertStandardRuleInBulk(any(), any());
         verify(sapServiceImpl).upsertDetectorAsync(any(), anyBoolean(), any(), any(), any());
 
         ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
@@ -1018,6 +1024,270 @@ public class ConsumerRulesetServiceTests extends OpenSearchTestCase {
 
         Assert.assertFalse(
                 "a pass that left nothing pending must not request a retry", svc.synchronize());
+    }
+
+    /** Answers the refresh that ends the rules phase, recording it as {@code "refresh"}. */
+    private static void stubRefresh(SecurityAnalyticsService service, List<String> calls) {
+        doAnswer(
+                        invocation -> {
+                            calls.add("refresh");
+                            invocation.<ActionListener<Void>>getArgument(0).onResponse(null);
+                            return null;
+                        })
+                .when(service)
+                .refreshStandardRules(any());
+    }
+
+    /**
+     * A ruleset service with the given pending phases, {@code detectors} integrations that build a
+     * detector, and three rules. It records in {@code calls} every rule, refresh and detector in the
+     * order they are sent.
+     *
+     * @param ruleAnswer how Security Analytics answers each rule, by id.
+     * @param detectorAnswer how it answers each detector, by integration id.
+     */
+    private ConsumerRulesetService serviceWithRulesAndDetectors(
+            List<String> pendingPhases,
+            int detectors,
+            List<String> calls,
+            BiConsumer<String, ActionListener<Boolean>> ruleAnswer,
+            BiConsumer<String, ActionListener<?>> detectorAnswer)
+            throws Exception {
+        this.mockExistingConsumerDoc(pendingPhases);
+        this.mockIndexResolution(name -> false);
+        SecurityAnalyticsServiceImpl sapServiceImpl = mock(SecurityAnalyticsServiceImpl.class);
+        ConsumerRulesetService svc =
+                new ConsumerRulesetService(
+                        this.client,
+                        this.consumersIndex,
+                        this.environment,
+                        this.spaceService,
+                        sapServiceImpl,
+                        this.userOverridesService);
+        svc.setDetectorInFlightCapSeconds(1);
+
+        Map<String, Map<String, Object>> integrations = new LinkedHashMap<>();
+        for (int i = 1; i <= detectors; i++) {
+            String id = "int-" + i;
+            integrations.put(
+                    id,
+                    Map.of(
+                            "document",
+                            Map.of(
+                                    "id",
+                                    id,
+                                    "metadata",
+                                    Map.of("title", id),
+                                    "detector",
+                                    Map.of("source", List.of("wazuh-events-v5-test")))));
+        }
+        this.mockResourcesBySpace(Constants.INDEX_INTEGRATIONS, integrations);
+        Map<String, Map<String, Object>> rules = new LinkedHashMap<>();
+        for (String id : List.of("rule-1", "rule-2", "rule-3")) {
+            rules.put(id, Map.of("document", Map.of("id", id)));
+        }
+        this.mockResourcesBySpace(Constants.INDEX_RULES, rules);
+
+        when(sapServiceImpl.buildDetectorRequest(any(), eq(true), any()))
+                .thenReturn(mock(WIndexDetectorRequest.class));
+        ConsumerRulesetServiceTests.stubRefresh(sapServiceImpl, calls);
+        doAnswer(
+                        invocation -> {
+                            String id = invocation.<JsonNode>getArgument(0).get("id").asText();
+                            calls.add(id);
+                            ruleAnswer.accept(id, invocation.getArgument(1));
+                            return null;
+                        })
+                .when(sapServiceImpl)
+                .upsertStandardRuleInBulk(any(), any());
+        doAnswer(
+                        invocation -> {
+                            String id = invocation.<JsonNode>getArgument(0).get("id").asText();
+                            calls.add(id);
+                            detectorAnswer.accept(id, invocation.getArgument(4));
+                            return null;
+                        })
+                .when(sapServiceImpl)
+                .upsertDetectorAsync(any(), anyBoolean(), any(), any(), any());
+        return svc;
+    }
+
+    /** The pending phases the last pass stored. */
+    private List<String> storedPendingPhases() throws Exception {
+        ArgumentCaptor<LocalConsumer> captor = ArgumentCaptor.forClass(LocalConsumer.class);
+        verify(this.consumersIndex).setConsumer(captor.capture());
+        return captor.getValue().getPendingSyncPhases();
+    }
+
+    /** Runs a test with one-second timeouts, so that one that waits them out stays short. */
+    private void withShortTimeouts(CheckedRunnable<Exception> test) throws Exception {
+        PluginSettings.resetForTesting();
+        try {
+            PluginSettings.getInstance(
+                    Settings.builder()
+                            .put(PluginSettings.SA_SYNC_TIMEOUT_SECONDS.getKey(), 1)
+                            .put(PluginSettings.SA_DETECTOR_TIMEOUT_SECONDS.getKey(), 1)
+                            .build());
+            test.run();
+        } finally {
+            PluginSettings.resetForTesting();
+            PluginSettings.getInstance(Settings.EMPTY);
+        }
+    }
+
+    /** The rules are refreshed once, after the last one and before the detectors that read them. */
+    public void testRulesAreRefreshedOnceBeforeTheDetectors() throws Exception {
+        List<String> calls = new ArrayList<>();
+        this.serviceWithRulesAndDetectors(
+                        List.of("rules", "detectors"),
+                        1,
+                        calls,
+                        (id, listener) -> listener.onResponse(true),
+                        (id, listener) -> listener.onResponse(null))
+                .onSyncComplete(false);
+
+        Assert.assertEquals(List.of("rule-1", "rule-2", "rule-3", "refresh", "int-1"), calls);
+        Assert.assertEquals(List.of(), this.storedPendingPhases());
+    }
+
+    /** With every rule stored already there is nothing to refresh and no detector to rebuild. */
+    public void testUnchangedRulesRebuildNoDetector() throws Exception {
+        List<String> calls = new ArrayList<>();
+        this.serviceWithRulesAndDetectors(
+                        List.of("rules"),
+                        1,
+                        calls,
+                        (id, listener) -> listener.onResponse(false),
+                        (id, listener) -> listener.onResponse(null))
+                .onSyncComplete(false);
+
+        Assert.assertEquals(List.of("rule-1", "rule-2", "rule-3"), calls);
+        Assert.assertEquals(List.of(), this.storedPendingPhases());
+    }
+
+    /**
+     * A pass that owed only the rules rebuilds the detectors when it writes one: they were built by
+     * the earlier pass, without that rule.
+     */
+    public void testARuleWrittenOnARetryRebuildsTheDetectors() throws Exception {
+        List<String> calls = new ArrayList<>();
+        this.serviceWithRulesAndDetectors(
+                        List.of("rules"),
+                        2,
+                        calls,
+                        (id, listener) -> listener.onResponse("rule-3".equals(id)),
+                        (id, listener) -> listener.onResponse(null))
+                .onSyncComplete(false);
+
+        Assert.assertEquals(List.of("rule-1", "rule-2", "rule-3", "refresh", "int-1", "int-2"), calls);
+        Assert.assertEquals(List.of(), this.storedPendingPhases());
+    }
+
+    /**
+     * A rule that is still on its way when the phase times out lands after the detectors were built,
+     * and the retry finds it stored. The detectors stay pending even though all were sent.
+     */
+    public void testRulesTimeoutKeepsTheDetectorsPending() throws Exception {
+        this.withShortTimeouts(
+                () -> {
+                    List<String> calls = new ArrayList<>();
+                    this.serviceWithRulesAndDetectors(
+                                    List.of("rules", "detectors"),
+                                    1,
+                                    calls,
+                                    (id, listener) -> {
+                                        if (!"rule-3".equals(id)) {
+                                            listener.onResponse(true);
+                                        }
+                                    },
+                                    (id, listener) -> listener.onResponse(null))
+                            .onSyncComplete(false);
+
+                    Assert.assertEquals(List.of("rule-1", "rule-2", "rule-3", "refresh", "int-1"), calls);
+                    verify(this.consumersIndex, never()).setConsumer(any());
+                });
+    }
+
+    /** A first detector that never answers does not keep the others from being sent. */
+    public void testFirstDetectorTimeoutStillSendsTheOthers() throws Exception {
+        this.withShortTimeouts(
+                () -> {
+                    List<String> calls = Collections.synchronizedList(new ArrayList<>());
+                    this.serviceWithRulesAndDetectors(
+                                    List.of("detectors"),
+                                    3,
+                                    calls,
+                                    (id, listener) -> listener.onResponse(false),
+                                    (id, listener) -> {
+                                        if (!"int-1".equals(id)) {
+                                            listener.onResponse(null);
+                                        }
+                                    })
+                            .onSyncComplete(false);
+
+                    Assert.assertEquals(List.of("int-1", "int-2", "int-3"), calls);
+                    // Still pending, as before: the stored list does not change, so it is not written.
+                    verify(this.consumersIndex, never()).setConsumer(any());
+                });
+    }
+
+    /** Detectors that finish after the timeout, while the pass still waits, are not sent again. */
+    public void testDetectorsThatFinishLateAreNotPending() throws Exception {
+        this.withShortTimeouts(
+                () -> {
+                    List<String> calls = Collections.synchronizedList(new ArrayList<>());
+                    List<Thread> late = Collections.synchronizedList(new ArrayList<>());
+                    ConsumerRulesetService svc =
+                            this.serviceWithRulesAndDetectors(
+                                    List.of("detectors"),
+                                    3,
+                                    calls,
+                                    (id, listener) -> listener.onResponse(false),
+                                    (id, listener) -> {
+                                        Thread answer =
+                                                new Thread(
+                                                        () -> {
+                                                            try {
+                                                                Thread.sleep(1500);
+                                                            } catch (InterruptedException e) {
+                                                                Thread.currentThread().interrupt();
+                                                            }
+                                                            listener.onResponse(null);
+                                                        });
+                                        late.add(answer);
+                                        answer.start();
+                                    });
+                    svc.setDetectorInFlightCapSeconds(20);
+                    svc.onSyncComplete(false);
+                    for (Thread answer : late) {
+                        answer.join();
+                    }
+
+                    Assert.assertEquals(List.of("int-1", "int-2", "int-3"), calls);
+                    Assert.assertEquals(List.of(), this.storedPendingPhases());
+                });
+    }
+
+    /** The wait for the other detectors follows sync_timeout_seconds instead of a fixed minute. */
+    public void testRemainingDetectorsWaitFollowsTheSyncTimeout() throws Exception {
+        this.withShortTimeouts(
+                () -> {
+                    long start = System.nanoTime();
+                    this.serviceWithRulesAndDetectors(
+                                    List.of("detectors"),
+                                    2,
+                                    Collections.synchronizedList(new ArrayList<>()),
+                                    (id, listener) -> listener.onResponse(false),
+                                    (id, listener) -> {
+                                        if (!"int-2".equals(id)) {
+                                            listener.onResponse(null);
+                                        }
+                                    })
+                            .onSyncComplete(false);
+
+                    long seconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start);
+                    Assert.assertTrue("waited " + seconds + " s", seconds < 30);
+                });
     }
 
     /**

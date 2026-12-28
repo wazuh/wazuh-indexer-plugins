@@ -66,6 +66,18 @@ public class MockSecurityAnalyticsService implements SecurityAnalyticsService {
     }
 
     @Override
+    public void upsertStandardRuleInBulk(JsonNode doc, ActionListener<Boolean> listener) {
+        log.debug("MockSecurityAnalyticsService.upsertStandardRuleInBulk called");
+        listener.onResponse(true);
+    }
+
+    @Override
+    public void refreshStandardRules(ActionListener<Void> listener) {
+        log.debug("MockSecurityAnalyticsService.refreshStandardRules called");
+        listener.onResponse(null);
+    }
+
+    @Override
     public void deleteRule(
             String id, Space space, ActionListener<? extends ActionResponse> listener) {
         log.debug("MockSecurityAnalyticsService.deleteRule called for id: {}", id);

@@ -215,6 +215,8 @@ public class Constants {
             "Sending delete request for {} to Security Analytics (document.id={}{}).";
     public static final String I_LOG_SAP_SUMMARY =
             "Sent {} of {} {} to Security Analytics for space [{}].";
+    public static final String I_LOG_SAP_RULES_SUMMARY =
+            "Sent {} of {} rules to Security Analytics for space [{}]; {} were already up to date.";
     public static final String E_LOG_SAP_PARTIAL =
             "{} {} could not be sent to Security Analytics for space [{}]: {}";
     public static final String I_LOG_ACCESS_TOKEN_REMOVED =
@@ -488,6 +490,8 @@ public class Constants {
                     + "resolved.";
     public static final String W_LOG_SAP_SYNC_TIMEOUT =
             "Timed out sending {} to Security Analytics; some may be unavailable until the next sync.";
+    public static final String W_LOG_SAP_RULES_REFRESH_FAILED =
+            "Could not make the rules sent to Security Analytics searchable; the rules phase is retried: {}";
     public static final String E_LOG_SAP_SYNC_INTERRUPTED =
             "Interrupted while sending {} to the Security Analytics plugin: {}";
     public static final String E_LOG_SAP_SYNC_UNEXPECTED =
