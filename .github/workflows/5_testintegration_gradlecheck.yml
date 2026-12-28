@@ -276,7 +276,7 @@ jobs:
           path: reports
 
       - name: Generate badge
-        uses: cicirello/jacoco-badge-generator@v2.12.1
+        uses: cicirello/jacoco-badge-generator@v2.13.0
         with:
           jacoco-csv-file: reports/coverage-content-manager/jacocoTestReport.csv reports/coverage-setup/jacocoTestReport.csv
           badges-directory: badges/${{ github.ref_name }}
