@@ -70,9 +70,8 @@ class StandardSpaceReconciler {
      */
     private static final String LOG_TYPES_INDEX = ".opensearch-sap-log-types-config";
 
-    /** Security Analytics pre-packaged rules index, where the standard rules live. Read-only. */
-    private static final String PRE_PACKAGED_RULES_INDEX =
-            ".opensearch-sap-pre-packaged-rules-config";
+    /** Security Analytics pre-packaged rules index, where the standard rules live. */
+    static final String PRE_PACKAGED_RULES_INDEX = ".opensearch-sap-pre-packaged-rules-config";
 
     /** A log type carries the content-manager id it was built from in this field. */
     private static final String LOG_TYPE_DOCUMENT_ID = "document.id";

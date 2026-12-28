@@ -66,6 +66,26 @@ public interface SecurityAnalyticsService {
             JsonNode doc, Space space, Method method, ActionListener<? extends ActionResponse> listener);
 
     /**
+     * Asynchronously creates or updates one of many Standard rules sent together. The rule is not
+     * searchable until {@link #refreshStandardRules} runs, which the caller must do once after the
+     * last one: a refresh per rule takes minutes on slow storage. A rule that Security Analytics
+     * already stores as sent is not written again.
+     *
+     * @param doc The JSON document containing the rule data.
+     * @param listener Notified with {@code true} when the rule was written, or {@code false} when it
+     *     was stored already.
+     */
+    void upsertStandardRuleInBulk(JsonNode doc, ActionListener<Boolean> listener);
+
+    /**
+     * Asynchronously makes the Standard rules written so far searchable, for the detectors that are
+     * built from them.
+     *
+     * @param listener The listener to be notified when the operation completes.
+     */
+    void refreshStandardRules(ActionListener<Void> listener);
+
+    /**
      * Asynchronously deletes a Rule from SAP.
      *
      * @param id The identifier of the rule to delete.

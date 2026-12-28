@@ -189,6 +189,46 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
     @Override
     public void upsertRule(
             JsonNode doc, Space space, Method method, ActionListener<? extends ActionResponse> listener) {
+        this.upsertRule(doc, space, method, WriteRequest.RefreshPolicy.IMMEDIATE, listener);
+    }
+
+    @Override
+    public void upsertStandardRuleInBulk(JsonNode doc, ActionListener<Boolean> listener) {
+        this.upsertRule(
+                doc,
+                Space.STANDARD,
+                Method.POST,
+                WriteRequest.RefreshPolicy.NONE,
+                ActionListener.<WIndexRuleResponse>wrap(
+                        response -> listener.onResponse(response.getStatus() != RestStatus.OK),
+                        listener::onFailure));
+    }
+
+    @Override
+    public void refreshStandardRules(ActionListener<Void> listener) {
+        this.client
+                .admin()
+                .indices()
+                .prepareRefresh(StandardSpaceReconciler.PRE_PACKAGED_RULES_INDEX)
+                .execute(
+                        ActionListener.wrap(
+                                response -> {
+                                    if (response.getFailedShards() > 0) {
+                                        listener.onFailure(
+                                                new IllegalStateException(Arrays.toString(response.getShardFailures())));
+                                    } else {
+                                        listener.onResponse(null);
+                                    }
+                                },
+                                listener::onFailure));
+    }
+
+    private void upsertRule(
+            JsonNode doc,
+            Space space,
+            Method method,
+            WriteRequest.RefreshPolicy refreshPolicy,
+            ActionListener<? extends ActionResponse> listener) {
         // Every rejection below must notify the listener. Callers count these requests down against a
         // latch, so returning silently leaves the caller waiting out its whole timeout and reporting
         // that instead of the rule that is malformed.
@@ -229,27 +269,12 @@ public class SecurityAnalyticsServiceImpl implements SecurityAnalyticsService {
             this.executeAsync(
                     WIndexCustomRuleAction.INSTANCE,
                     new WIndexCustomRuleRequest(
-                            id,
-                            WriteRequest.RefreshPolicy.IMMEDIATE,
-                            product,
-                            method,
-                            body,
-                            true,
-                            id,
-                            sourceName),
+                            id, refreshPolicy, product, method, body, true, id, sourceName),
                     listener);
         } else {
             this.executeAsync(
                     WIndexRuleAction.INSTANCE,
-                    new WIndexRuleRequest(
-                            id,
-                            WriteRequest.RefreshPolicy.IMMEDIATE,
-                            product,
-                            method,
-                            body,
-                            true,
-                            id,
-                            sourceName),
+                    new WIndexRuleRequest(id, refreshPolicy, product, method, body, true, id, sourceName),
                     listener);
         }
     }
