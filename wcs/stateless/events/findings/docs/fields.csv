@@ -1968,11 +1968,16 @@ ECS_Version,Indexed,Field_Set,Field,Type,Level,Normalization,Example,Description
 9.1.0,true,wazuh,wazuh.case.user.name,keyword,custom,,admin,Name of the user that owns the case. Not editable by the user.
 9.1.0,true,wazuh,wazuh.cluster.name,keyword,custom,,wazuh,Name of the Wazuh Manager cluster that processed the event.
 9.1.0,true,wazuh,wazuh.cluster.node,keyword,custom,,node01,Name of the Wazuh Manager node that processed the event. Raw events do not carry it.
+9.1.0,true,wazuh,wazuh.detector.id,keyword,custom,,7afa379b-8211-5214-b670-6e46a788310a,ID of the detector that generated the finding.
+9.1.0,true,wazuh,wazuh.detector.name,keyword,custom,,apache-http,Name of the detector that generated the finding.
 9.1.0,true,wazuh,wazuh.event.id,keyword,custom,,a715177a-217c-4103-bc79-37c5766025ac,"ID of the received log, shared by its raw event, normalized event and findings."
+9.1.0,true,wazuh,wazuh.finding.detected_at,date,custom,,2026-05-20T10:05:00.000Z,When the detector generated the finding. `@timestamp` is the time of the event.
+9.1.0,true,wazuh,wazuh.finding.id,keyword,custom,,2f0f6a0e-6b1c-4f0e-9c5e-0d5a4c1c7a11,"ID of the finding, shared by the documents of every rule that matched the event."
 9.1.0,true,wazuh,wazuh.integration.category,keyword,custom,,system-activity,"Category of the integration. Selects the data stream, `wazuh-events-v5-<category>`."
 9.1.0,true,wazuh,wazuh.integration.decoders,keyword,custom,array,"[""decoder/core-wazuh-message/0"", ""decoder/syslog/0"", ""decoder/system-auth/0""]","Decoders that matched the event, from the root decoder to the most specific one."
 9.1.0,true,wazuh,wazuh.integration.name,keyword,custom,,apache-http,"Name of the integration whose decoder matched the event, set by the Wazuh Engine."
 9.1.0,true,wazuh,wazuh.integration.rules,keyword,custom,array,"[""8784f095-729a-5912-9315-119722b444ed""]",Currently not populated. A finding identifies the rule that matched in `wazuh.rule`.
+9.1.0,true,wazuh,wazuh.monitor.id,keyword,custom,,mVx2n5oBq8J0Zt4kYw1c,ID of the detector's monitor that generated the finding.
 9.1.0,true,wazuh,wazuh.protocol.location,keyword,custom,,/var/log/auth.log,"Where the Wazuh agent collected the event, such as a file path, `journald` or a module name."
 9.1.0,true,wazuh,wazuh.protocol.queue,byte,custom,,49,"Byte value of the agent queue character the event came through, such as 49 for queue `1`."
 9.1.0,true,wazuh,wazuh.rule.author,keyword,extended,array,"[""Star-Lord""]",Rule author

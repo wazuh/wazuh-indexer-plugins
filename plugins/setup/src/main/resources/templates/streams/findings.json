@@ -16766,8 +16766,43 @@
           }
         },
         {
+          "wcs_wazuh_detector_id": {
+            "path_match": "wazuh.detector.id",
+            "mapping": {
+              "ignore_above": 4096,
+              "type": "keyword"
+            }
+          }
+        },
+        {
+          "wcs_wazuh_detector_name": {
+            "path_match": "wazuh.detector.name",
+            "mapping": {
+              "ignore_above": 4096,
+              "type": "keyword"
+            }
+          }
+        },
+        {
           "wcs_wazuh_event_id": {
             "path_match": "wazuh.event.id",
+            "mapping": {
+              "ignore_above": 4096,
+              "type": "keyword"
+            }
+          }
+        },
+        {
+          "wcs_wazuh_finding_detected_at": {
+            "path_match": "wazuh.finding.detected_at",
+            "mapping": {
+              "type": "date"
+            }
+          }
+        },
+        {
+          "wcs_wazuh_finding_id": {
+            "path_match": "wazuh.finding.id",
             "mapping": {
               "ignore_above": 4096,
               "type": "keyword"
@@ -16804,6 +16839,15 @@
         {
           "wcs_wazuh_integration_rules": {
             "path_match": "wazuh.integration.rules",
+            "mapping": {
+              "ignore_above": 4096,
+              "type": "keyword"
+            }
+          }
+        },
+        {
+          "wcs_wazuh_monitor_id": {
+            "path_match": "wazuh.monitor.id",
             "mapping": {
               "ignore_above": 4096,
               "type": "keyword"
@@ -22001,10 +22045,19 @@
             "cluster": {
               "properties": {}
             },
+            "detector": {
+              "properties": {}
+            },
             "event": {
               "properties": {}
             },
+            "finding": {
+              "properties": {}
+            },
             "integration": {
+              "properties": {}
+            },
+            "monitor": {
               "properties": {}
             },
             "protocol": {
@@ -22244,9 +22297,9 @@
       },
       "_meta": {
         "compat_version": 50000,
-        "schema_version": 50000
+        "schema_version": 50100
       }
     }
   },
-  "version": 50000
+  "version": 50100
 }
