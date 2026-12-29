@@ -89,19 +89,19 @@ public class ApiClientUriTests extends OpenSearchTestCase {
         ApiClient client = ApiClientUriTests.realMethodClient();
 
         Assert.assertEquals(
-                "https://api.pre.cloud.wazuh.com/api/v1/instances/token",
+                "https://api.cloud.wazuh.com/api/v1/instances/token",
                 client.buildEndpointUri(ApiClient.TOKEN_PATH));
         Assert.assertEquals(
-                "https://api.pre.cloud.wazuh.com/api/v1/instances/me",
+                "https://api.cloud.wazuh.com/api/v1/instances/me",
                 client.buildEndpointUri(ApiClient.PRODUCTS_PATH));
         Assert.assertEquals(
-                "https://api.pre.cloud.wazuh.com/api/v1/platform/environments/me",
+                "https://api.cloud.wazuh.com/api/v1/platform/environments/me",
                 client.buildEndpointUri(ApiClient.ENVIRONMENTS_ME_PATH));
         Assert.assertEquals(
-                "https://api.pre.cloud.wazuh.com/api/v1/platform/environments/token/exchange",
+                "https://api.cloud.wazuh.com/api/v1/platform/environments/token/exchange",
                 client.buildEndpointUri(ApiClient.RESOURCE_PATH));
         Assert.assertEquals(
-                "https://api.pre.cloud.wazuh.com/api/v1/catalog/plans",
+                "https://api.cloud.wazuh.com/api/v1/catalog/plans",
                 client.buildEndpointUri(ApiClient.CATALOG_PLANS_PATH));
     }
 }

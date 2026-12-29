@@ -169,7 +169,7 @@ public class PluginSettings {
     private static PluginSettings INSTANCE;
 
     /** Base Wazuh CTI URL */
-    public static final String CTI_URL = "https://api.pre.cloud.wazuh.com/api/v1";
+    public static final String CTI_URL = "https://api.cloud.wazuh.com/api/v1";
 
     /** The CTI API URL from the configuration file */
     public static final Setting<String> CTI_API_URL =
