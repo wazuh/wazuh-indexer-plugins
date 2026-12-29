@@ -25,10 +25,13 @@ import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
+import org.apache.hc.client5.http.ssl.HttpsSupport;
 import org.apache.hc.core5.http.ssl.TLS;
 import org.apache.hc.core5.reactor.IOReactorConfig;
 import org.apache.hc.core5.ssl.SSLContexts;
 import org.apache.hc.core5.util.Timeout;
+
+import javax.net.ssl.SSLContext;
 
 import com.wazuh.contentmanager.settings.PluginSettings;
 
@@ -113,8 +116,25 @@ public final class CtiHttpClients {
      * operator behind a TLS-intercepting proxy adds its CA instead of disabling checks.
      */
     private static ClientTlsStrategyBuilder tlsStrategy() {
+        return tlsStrategy(SSLContexts.createSystemDefault());
+    }
+
+    /**
+     * The TLS strategy of every CTI client, on the given {@link SSLContext}. Package-private so the
+     * tests can trust a certificate of their own.
+     *
+     * <p>The hostname verifier is set explicitly, which makes HttpClient check the hostname itself on
+     * top of the JDK's own check. Without it, HttpClient leaves the check to the JDK, and versions
+     * 5.4 to 5.6.3 never enable it on the asynchronous client (CVE-2026-71290): the catalog and
+     * Console clients would accept a trusted certificate issued for another host.
+     *
+     * @param sslContext trust material and TLS settings of the clients.
+     * @return the builder, for {@code buildAsync()} or {@code buildClassic()}.
+     */
+    static ClientTlsStrategyBuilder tlsStrategy(SSLContext sslContext) {
         return ClientTlsStrategyBuilder.create()
-                .setSslContext(SSLContexts.createSystemDefault())
-                .setTlsVersions(TLS.V_1_2, TLS.V_1_3);
+                .setSslContext(sslContext)
+                .setTlsVersions(TLS.V_1_2, TLS.V_1_3)
+                .setHostnameVerifier(HttpsSupport.getDefaultHostnameVerifier());
     }
 }
