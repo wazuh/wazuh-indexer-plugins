@@ -97,10 +97,36 @@ An **enriched finding** is an augmented version of a raw Ruleset Management find
 - The **full triggering event source** (fetched from the source index by document ID), including its `@timestamp` and `wazuh.event.id`
 - A **reference to the event**: its `_id` in `event.doc_id` and its backing index in `event.index`
 - The **matching rule** under `wazuh.rule`: its ID, title, severity level, status, tags, compliance and MITRE ATT&CK fields
+- The **detection** itself: the detector in `wazuh.detector.id` and `wazuh.detector.name`, its monitor in `wazuh.monitor.id`, the raw finding in `wazuh.finding.id` and the time of the detection in `wazuh.finding.detected_at`
 
 Rule metadata is merged into the event's existing `wazuh` object, so `wazuh.integration.*` from the triggering event sits alongside `wazuh.rule.*` in the enriched document.
 
 Enriched findings are written to `wazuh-findings-v5-{category}*`, where `{category}` is derived from the `wazuh.integration.category` field in the triggering event. See [Findings](../setup/schema.md#findings) in the Wazuh Common Schema for the field layout of a finding.
+
+### Tracing a finding to its rule and detector
+
+`wazuh.rule.id` is the ID of the rule in the Content Manager API, for Standard and Custom rules alike: the one `POST /_plugins/_content_manager/rules` returns, the one a detector lists in `pre_packaged_rules` or `custom_rules`, and the one log test reports. It is the same in every space, and editing or promoting the rule does not change it. The same ID identifies the rule in the `queries` of a raw finding and as the `_id` of each result of the Ruleset Management rule search (`POST /_plugins/_security_analytics/rules/_search`).
+
+| To find | Use |
+|---|---|
+| The rule, in each space that has it | A search on `wazuh-threatintel-rules` with `document.id` equal to `wazuh.rule.id` |
+| The detector | `GET /_plugins/_security_analytics/detectors/{wazuh.detector.id}` |
+| Every rule that matched the event in the same run of the detector | The findings with the same `wazuh.finding.id` |
+| The delay between the event and its detection | `wazuh.finding.detected_at` minus `@timestamp` |
+
+For example, to list the latest detections of one detector, whatever the date of the events:
+
+```
+GET /wazuh-findings-v5-*/_search
+{
+  "query": { "term": { "wazuh.detector.id": "7afa379b-8211-5214-b670-6e46a788310a" } },
+  "sort": [ { "wazuh.finding.detected_at": "desc" } ]
+}
+```
+
+When several detectors run the same rule on the same event, only one finding is stored, and it names the detector that reported the match first.
+
+> Findings written by 5.0 do not have the detector, monitor and detection fields, and those of Custom rules have an internal ID in `wazuh.rule.id`. They are not rewritten on upgrade: see [Upgrade](../../upgrade.md#automatic-index-upgrades).
 
 ### How findings are generated (high level)
 
