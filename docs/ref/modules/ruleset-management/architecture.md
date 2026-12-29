@@ -52,10 +52,10 @@ Any change in the CTI catalog is reflected in detector configuration without req
 
 ## Behavior notes
 
-- **Rule metadata caching**: rule metadata (severity level, compliance mappings, MITRE ATT&CK tags) is cached in memory, keyed by rule ID, so repeated findings from the same detector don't repeatedly query the rules indices. The cache size is bounded by `enriched_findings_rule_cache_max_size` (see [Configuration](configuration.md)); least-recently-used entries are evicted and re-fetched on demand.
+- **Rule metadata caching**: rule metadata (severity level, compliance mappings, MITRE ATT&CK tags) is cached in memory, keyed by rule ID, so repeated findings from the same detector don't repeatedly query the rules indices. The cache size is bounded by `enriched_findings_rule_cache_max_size` (see [Configuration](configuration.md)); least-recently-used entries are evicted and re-fetched on demand. The cache is cleared as soon as a rule is created, changed or deleted, and an entry is read again after one minute in any case, so a finding describes the rule as it is when the finding is written.
 - **Category resolution**: if the triggering event doesn't carry a recognized log category, enrichment is skipped for that finding and a warning is logged.
-- **Document layout**: the enriched document is a copy of the triggering event's source, with rule metadata nested under `wazuh.rule` (id, title, tags, and any of level, status, compliance, MITRE present in the rule). The original event source is never mutated.
-- **Write semantics**: enriched findings are indexed as new documents, never overwriting an existing enriched finding for the same event.
+- **Document layout**: the enriched document is a copy of the triggering event's source, with rule metadata nested under `wazuh.rule` (id, title, tags, and any of level, status, compliance, MITRE present in the rule). The detector, the monitor and the raw finding are added under `wazuh.detector`, `wazuh.monitor` and `wazuh.finding`. The original event source is never mutated.
+- **Write semantics**: enriched findings are indexed as new documents, never overwriting an existing enriched finding for the same event and rule. The document ID derives from the event and the rule ID, which promoting or editing the rule does not change.
 
 ## Technical parameters
 

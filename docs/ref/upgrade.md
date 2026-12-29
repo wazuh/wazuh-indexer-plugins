@@ -124,6 +124,8 @@ Repeat steps 1 to 3 above on all Wazuh indexer nodes before proceeding to the [p
 
 > [!NOTE]
 > From 5.0 to 5.1, rules start to match whatever the case. While some nodes still run 5.0, avoid creating or updating detectors: a detector saved through an upgraded node does not run on the nodes that are not upgraded yet. Once every node runs 5.1, the indexer moves the custom detectors to the new matching on its own. The Standard detectors keep the previous matching until the Standard content is loaded again, while log test already uses the new one, so for a Standard rule the two can give different results until then.
+>
+> The same step moves the custom detectors to the rule IDs of the Content Manager, so the new findings of a Custom rule have in `wazuh.rule.id` the ID the API uses. The findings written by 5.0 keep the internal ID they had: a saved search or a dashboard that filters by the ID of a Custom rule needs the new ID to match the findings generated after the upgrade.
 
 ## Automatic index upgrades
 

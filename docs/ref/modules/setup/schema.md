@@ -186,16 +186,20 @@ A finding is the matched event with the rule added:
 - **Every field of the event**, copied unchanged and in the same place: `@timestamp`, `event.*`, `wazuh.event.id`, `wazuh.integration.*` and every decoded field.
 - **`event.doc_id`** and **`event.index`** — the `_id` of the event and the backing index that holds it, such as `.ds-wazuh-events-v5-system-activity-000001`.
 - **`wazuh.rule`** — stores information about the rule that matched:
-  - `id` — the ID of the rule document.
+  - `id` — the ID of the rule in the Content Manager API, the same in every space.
   - `title` — the rule title, with its placeholders filled from the event (see [Dynamic event field referencing](../ruleset-management/rules.md#dynamic-event-field-referencing)).
   - `level` and `status` — the rule's severity level and maturity status.
   - `tags` — the rule level, the integration the rule belongs to, and then the rule's own tags.
   - `sigma_id` — the identifier of the Sigma rule it was imported from, when it has one.
   - `compliance.*` and `mitre.*` — the compliance and MITRE ATT&CK fields of the rule.
+- **`wazuh.detector.id`** and **`wazuh.detector.name`** — the detector that generated the finding.
+- **`wazuh.monitor.id`** — the monitor that runs the rules of that detector.
+- **`wazuh.finding.id`** — the ID the monitor gave to the match. An event that matches several rules in the same run has one document per rule, and they share this ID.
+- **`wazuh.finding.detected_at`** — when the detector generated the finding.
 
 Keep in mind that:
 
-- **`@timestamp` is the event's.** No field records when the finding was created.
+- **`@timestamp` is the event's.** The time of the detection is in `wazuh.finding.detected_at`.
 - **The finding's `_id` is not the event's.** Ruleset Management derives it from the event and the rule, so a repeated match of the same event and rule, written to the same backing index, is rejected as a duplicate instead of producing a second finding.
 - **The event stays in its own data stream.** To read it, fetch `event.doc_id` from `event.index`:
 
@@ -246,6 +250,12 @@ A finding, trimmed to its main fields:
           "technique": { "id": ["T1548"], "name": ["Abuse Elevation Control Mechanism"] },
           "subtechnique": { "id": ["T1548.003"], "name": ["Sudo and Sudo Caching"] }
         }
+      },
+      "detector": { "id": "7afa379b-8211-5214-b670-6e46a788310a", "name": "system-auth" },
+      "monitor": { "id": "0RFYwqIBjkSrTUJTstLk" },
+      "finding": {
+        "id": "63069bbc-4b29-4eb4-9cf3-0a71cf95452b",
+        "detected_at": "2026-10-13T16:02:11.140792802Z"
       }
     }
   }

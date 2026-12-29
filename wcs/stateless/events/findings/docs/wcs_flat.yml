@@ -26089,6 +26089,30 @@ wazuh.cluster.node:
   short: Name of the Wazuh Manager node that processed the event. Raw events do not
     carry it.
   type: keyword
+wazuh.detector.id:
+  dashed_name: wazuh-detector-id
+  description: Identifier of the threat detector that generated the finding, the one
+    the detectors API uses. Only findings carry it.
+  example: 7afa379b-8211-5214-b670-6e46a788310a
+  flat_name: wazuh.detector.id
+  ignore_above: 4096
+  level: custom
+  name: detector.id
+  normalize: []
+  short: ID of the detector that generated the finding.
+  type: keyword
+wazuh.detector.name:
+  dashed_name: wazuh-detector-name
+  description: Name the threat detector had when it generated the finding. Only findings
+    carry it.
+  example: apache-http
+  flat_name: wazuh.detector.name
+  ignore_above: 4096
+  level: custom
+  name: detector.name
+  normalize: []
+  short: Name of the detector that generated the finding.
+  type: keyword
 wazuh.event.id:
   dashed_name: wazuh-event-id
   description: Identifier (UUID version 4) that the Wazuh Engine generates once for
@@ -26102,6 +26126,34 @@ wazuh.event.id:
   name: event.id
   normalize: []
   short: ID of the received log, shared by its raw event, normalized event and findings.
+  type: keyword
+wazuh.finding.detected_at:
+  dashed_name: wazuh-finding-detected-at
+  description: Date and time at which the detector generated the finding. It is later
+    than `@timestamp`, the time of the event, by at least the time the event waited
+    for the next run of the detector. Only findings carry it.
+  example: '2026-05-20T10:05:00.000Z'
+  flat_name: wazuh.finding.detected_at
+  level: custom
+  name: finding.detected_at
+  normalize: []
+  short: When the detector generated the finding. `@timestamp` is the time of the
+    event.
+  type: date
+wazuh.finding.id:
+  dashed_name: wazuh-finding-id
+  description: Identifier the detector's monitor gave to the finding. An event that
+    matches several rules in one run of the monitor is one finding with one document
+    per rule, so those documents share it. It is not the document `_id`. Only findings
+    carry it.
+  example: 2f0f6a0e-6b1c-4f0e-9c5e-0d5a4c1c7a11
+  flat_name: wazuh.finding.id
+  ignore_above: 4096
+  level: custom
+  name: finding.id
+  normalize: []
+  short: ID of the finding, shared by the documents of every rule that matched the
+    event.
   type: keyword
 wazuh.integration.category:
   dashed_name: wazuh-integration-category
@@ -26157,6 +26209,18 @@ wazuh.integration.rules:
   normalize:
   - array
   short: Currently not populated. A finding identifies the rule that matched in `wazuh.rule`.
+  type: keyword
+wazuh.monitor.id:
+  dashed_name: wazuh-monitor-id
+  description: Identifier of the Alerting monitor that runs the rules of the detector
+    and generated the finding. Only findings carry it.
+  example: mVx2n5oBq8J0Zt4kYw1c
+  flat_name: wazuh.monitor.id
+  ignore_above: 4096
+  level: custom
+  name: monitor.id
+  normalize: []
+  short: ID of the detector's monitor that generated the finding.
   type: keyword
 wazuh.protocol.location:
   dashed_name: wazuh-protocol-location
