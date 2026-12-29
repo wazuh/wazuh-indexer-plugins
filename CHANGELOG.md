@@ -5,6 +5,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#1861](https://github.com/wazuh/wazuh-indexer-plugins/issues/1861) | Add the `wazuh.case` fields to the FIM, SCA, vulnerabilities and IT Hygiene inventory state indices, added to existing indices on upgrade |
+| [#396](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/396) | Add `wazuh.detector.id`, `wazuh.detector.name`, `wazuh.monitor.id`, `wazuh.finding.id` and `wazuh.finding.detected_at` to the findings schema |
 
 ### Changed
 
