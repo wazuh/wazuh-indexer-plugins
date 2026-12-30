@@ -228,7 +228,7 @@ Setting the switch back to `false` restores the default policy under the same id
 
 The policy stored in the cluster is written again from the default or from the file at every initialization. An edit made through the ISM API or the dashboard is lost at the next restart: edit the policy file instead.
 
-The plugin reads the configuration directory each time it initializes the cluster, which happens when a node that has just started is elected cluster manager. Nothing from a previous read is kept: the files are the only source.
+The plugin reads the configuration directory each time it initializes the cluster, which happens when a node that has just started is elected cluster manager, or when any node is elected while the setup status is not `ready`. Nothing from a previous read is kept: the files are the only source.
 
 - **Single node:** a restart of the indexer applies the change.
 - **Several nodes:** copy the same `setup.yml` and policy files to every cluster-manager-eligible node, then restart those nodes one at a time, the elected cluster manager last. The node elected after that restart reads its own copy of the files, so a node with different files would apply different settings. A node reads its files the first time it is elected after it starts, which can be long after its restart, for example when the elected cluster manager stops. An invalid file on one eligible node then makes the setup status `failed` for the whole cluster at that election, and the Content Manager stops synchronizing.
@@ -307,7 +307,7 @@ For a policy file, the error carries the reason Index State Management gives:
 
 The indexer itself keeps running. The Content Manager waits for the setup status and does not start its work while it is `failed`. Fix the file and restart the node.
 
-With several nodes, fix the files on every cluster-manager-eligible node and restart those nodes as described in [When changes take effect](#when-changes-take-effect), the elected cluster manager last. Correcting the files without a restart, or restarting a node that is not the elected cluster manager, changes nothing: the plugin initializes the cluster once per start of a node, when that node is elected. A `failed` status can therefore outlive the restart of the node that caused it, until a node that has just started is elected.
+With several nodes, fix the files on every cluster-manager-eligible node and restart those nodes as described in [When changes take effect](#when-changes-take-effect), the elected cluster manager last. Correcting the files without a restart, or restarting a node that is not the elected cluster manager, changes nothing: the plugin initializes the cluster when a node is elected. A `failed` status can therefore outlive the restart of the node that caused it, until the next election.
 
 To read the status:
 

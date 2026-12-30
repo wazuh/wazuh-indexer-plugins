@@ -28,18 +28,25 @@ import com.wazuh.setup.index.SetupStatusIndex;
 
 /**
  * Tests when {@link InitializationTrigger} runs the setup initialization: on the first election of
- * the node, and on a later one only when an initialization was left unfinished. The executor is a
- * queue the test drains, so every interleaving is explicit.
+ * the node, on a later one only when an initialization was left unfinished, and again after a delay
+ * when a temporary condition interrupted it. The executor and the scheduler are queues the test
+ * drains, so every interleaving is explicit.
  */
 public class InitializationTriggerTests extends OpenSearchTestCase {
 
     /** Tasks submitted to the executor, run by {@link #drain()}. */
     private final Deque<Runnable> tasks = new ArrayDeque<>();
 
+    /** Retries submitted to the scheduler, run by {@link #elapseBackoff()}. */
+    private final Deque<Runnable> retries = new ArrayDeque<>();
+
     private boolean clusterManager = true;
     private Supplier<Optional<String>> marker = marker(SetupStatusIndex.SETUP_STATUS_READY);
     private int runs;
     private Runnable duringRun = () -> {};
+
+    /** Runs that a temporary condition still has to interrupt. */
+    private int interruptions;
 
     private InitializationTrigger trigger;
 
@@ -54,7 +61,9 @@ public class InitializationTriggerTests extends OpenSearchTestCase {
                         () -> {
                             this.runs++;
                             this.duringRun.run();
-                        });
+                            return this.interruptions-- <= 0;
+                        },
+                        this.retries::add);
     }
 
     private static Supplier<Optional<String>> marker(String status) {
@@ -65,6 +74,13 @@ public class InitializationTriggerTests extends OpenSearchTestCase {
         while (!this.tasks.isEmpty()) {
             this.tasks.poll().run();
         }
+    }
+
+    /** Runs the retry that is scheduled, and what it submits. */
+    private void elapseBackoff() {
+        assertEquals("One retry must be scheduled", 1, this.retries.size());
+        this.retries.poll().run();
+        this.drain();
     }
 
     /** The first election of the node runs the initialization, whatever the marker says. */
@@ -82,14 +98,124 @@ public class InitializationTriggerTests extends OpenSearchTestCase {
     public void testLaterElectionAfterACompleteInitializationDoesNothing() {
         this.trigger.onClusterManager();
         this.drain();
-        this.marker = marker(SetupStatusIndex.SETUP_STATUS_FAILED);
-        this.trigger.onClusterManager();
-        this.drain();
         this.marker = marker(SetupStatusIndex.SETUP_STATUS_READY);
         this.trigger.onClusterManager();
         this.drain();
 
         assertEquals(1, this.runs);
+        assertTrue("A complete initialization is not retried", this.retries.isEmpty());
+    }
+
+    /**
+     * A later election finds the marker failed: the initialization could not complete on the cluster
+     * manager in between. This node runs it, although it already ran its own.
+     */
+    public void testLaterElectionResumesAFailedInitialization() {
+        this.trigger.onClusterManager();
+        this.drain();
+        this.marker = marker(SetupStatusIndex.SETUP_STATUS_FAILED);
+        this.trigger.onClusterManager();
+        this.drain();
+
+        assertEquals(2, this.runs);
+    }
+
+    /**
+     * An initialization interrupted by a temporary condition runs again with no new election, as many
+     * times as it takes, and not once more after it completes.
+     */
+    public void testInterruptedInitializationIsRetriedUntilItCompletes() {
+        this.interruptions = 3;
+
+        this.trigger.onClusterManager();
+        this.drain();
+        assertEquals("It must wait before the retry", 1, this.runs);
+
+        this.elapseBackoff();
+        this.elapseBackoff();
+        this.elapseBackoff();
+
+        assertEquals(4, this.runs);
+        assertTrue(this.retries.isEmpty());
+    }
+
+    /** The retry of a node that lost the election does nothing: the node elected next runs it. */
+    public void testInterruptedInitializationIsNotRetriedAfterLosingTheElection() {
+        this.interruptions = 1;
+
+        this.trigger.onClusterManager();
+        this.drain();
+        this.clusterManager = false;
+        this.elapseBackoff();
+
+        assertEquals(1, this.runs);
+        assertTrue(this.retries.isEmpty());
+    }
+
+    /** A node that lost the election during the interrupted run schedules nothing. */
+    public void testInterruptedInitializationOfADemotedNodeSchedulesNothing() {
+        this.interruptions = 1;
+        this.duringRun = () -> this.clusterManager = false;
+
+        this.trigger.onClusterManager();
+        this.drain();
+
+        assertEquals(1, this.runs);
+        assertTrue(this.retries.isEmpty());
+    }
+
+    /**
+     * The first run was interrupted before it could write the marker, which still says ready from an
+     * earlier initialization. The next election of the node must not take it for its own.
+     */
+    public void testElectionAfterAnInterruptedInitializationIgnoresAReadyMarker() {
+        this.interruptions = 1;
+        this.marker = marker(SetupStatusIndex.SETUP_STATUS_READY);
+
+        this.trigger.onClusterManager();
+        this.drain();
+        this.clusterManager = false;
+        this.elapseBackoff();
+        this.clusterManager = true;
+        this.trigger.onClusterManager();
+        this.drain();
+
+        assertEquals(2, this.runs);
+    }
+
+    /**
+     * An election completes the initialization before the retry is due, which then does nothing, even
+     * if the marker stays running because an index is pending of an upgrade.
+     */
+    public void testRetryDoesNothingWhenAnElectionCompletedTheInitialization() {
+        this.interruptions = 1;
+        this.marker = marker(SetupStatusIndex.SETUP_STATUS_RUNNING);
+
+        this.trigger.onClusterManager();
+        this.drain();
+        this.trigger.onClusterManager();
+        this.drain();
+        assertEquals(2, this.runs);
+        this.elapseBackoff();
+
+        assertEquals(2, this.runs);
+    }
+
+    /** Elections while a retry is scheduled do not add more retries. */
+    public void testOnlyOneRetryIsScheduledAtATime() {
+        this.interruptions = 3;
+
+        this.trigger.onClusterManager();
+        this.drain();
+        this.trigger.onClusterManager();
+        this.drain();
+
+        assertEquals(2, this.runs);
+        assertEquals(1, this.retries.size());
+
+        this.elapseBackoff();
+        assertEquals(3, this.runs);
+        assertEquals("The retry that was interrupted schedules the next one", 1, this.retries.size());
     }
 
     /**

@@ -64,9 +64,10 @@ public class PluginSettings {
 
     /**
      * Number of times an initialization task that timed out is re-attempted, each attempt separated
-     * by {@link PluginSettings#BACKOFF}, before the failure is rethrown and the setup status is set
-     * to failed. Zero disables retrying. Raise it on clusters where a cluster-manager election, and
-     * therefore the first index creation, routinely outlasts the default single re-attempt.
+     * by {@link PluginSettings#BACKOFF}, before the failure is rethrown and the initialization stops.
+     * Zero disables these re-attempts. A failure that is a temporary condition of the cluster then
+     * makes the whole initialization run again after {@link PluginSettings#BACKOFF}, with no limit;
+     * any other sets the setup status to failed.
      */
     public static final Setting<Integer> MAX_RETRIES =
             Setting.intSetting(

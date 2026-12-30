@@ -144,10 +144,7 @@ public class IndexStateManagement extends Index {
             // Exit condition. Re-attempt to create the index also failed. Original exception is rethrown.
             if (this.indexCreationAttempts
                     >= PluginSettings.getMaxRetries(this.clusterService.getSettings())) {
-                log.error(
-                        "Initialization of policy [{}] finally failed. The setup stops with status [{}].",
-                        policy,
-                        SetupStatusIndex.SETUP_STATUS_FAILED);
+                log.error("Initialization of policy [{}] finally failed.", policy);
                 throw e;
             }
             log.warn("Operation to create the policy [{}] timed out. Retrying...", policy);
@@ -255,10 +252,7 @@ public class IndexStateManagement extends Index {
             // Exit condition. Re-attempt to create the index also failed. Original exception is rethrown.
             if (this.indexCreationAttempts
                     >= PluginSettings.getMaxRetries(this.clusterService.getSettings())) {
-                log.error(
-                        "Initialization of index [{}] finally failed. The setup stops with status [{}].",
-                        index,
-                        SetupStatusIndex.SETUP_STATUS_FAILED);
+                log.error("Initialization of index [{}] finally failed.", index);
                 throw e;
             }
             log.warn("Operation to create the index [{}] timed out. Retrying...", index);
