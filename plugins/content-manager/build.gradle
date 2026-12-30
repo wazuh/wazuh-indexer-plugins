@@ -25,7 +25,12 @@ buildscript {
     job_scheduler_version = System.getProperty("job_scheduler.version", opensearch_build)
     version_json = new JsonSlurper().parse(new File(projectDir, "../../VERSION.json"))
     w_version = System.getProperty("version") ?: version_json.version
+    w_stage = System.getProperty("stage") ?: version_json.stage
     revision = System.getProperty("revision", "0")
+    // CTI API of the test clusters. tools/cti_api_sync.sh points it at production in the RC tags.
+    cti_api_url = "https://api.pre.cloud.wazuh.com/api/v1"
+    // Same rule as the plugin: only the pre-release CTI API serves content per staged version.
+    w_tag = cti_api_url.contains(".pre.") ? "v${w_version}-${w_stage}" : "v${w_version}"
   }
 
   repositories {
@@ -305,7 +310,7 @@ integTestClusters.configureEach {
   jvmArgs '-da:org.opensearch.transport.Transports'
   systemProperty "INDEXER_TEST_ENV", "true"
   environment "DEPLOY_KEY", ""
-  systemProperty "wazuh.version", "v${w_version}"
+  systemProperty "wazuh.version", "${w_tag}"
   setting 'plugins.content_manager.catalog.update_on_start', 'false'
   setting 'plugins.content_manager.catalog.update_on_schedule', 'false'
   setting 'plugins.content_manager.catalog.create_detectors', 'false'
@@ -314,9 +319,9 @@ integTestClusters.configureEach {
   // Security Analytics is installed on this cluster, so rule evaluation runs for real; only the
   // Engine's Unix socket is missing.
   setting 'plugins.content_manager.security_analytics.mock', 'false'
-  setting 'plugins.content_manager.catalog.ruleset', "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5"
-  setting 'plugins.content_manager.catalog.iocs', "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-iocs-5/consumers/public-iocs-5"
-  setting 'plugins.content_manager.catalog.vulnerabilities', "https://api.cloud.wazuh.com/api/v1/catalog/contexts/t1-vulnerabilities-5/consumers/public-vulnerabilities-5"
+  setting 'plugins.content_manager.catalog.ruleset', "${cti_api_url}/catalog/contexts/t1-ruleset-5/consumers/public-ruleset-5"
+  setting 'plugins.content_manager.catalog.iocs', "${cti_api_url}/catalog/contexts/t1-iocs-5/consumers/public-iocs-5"
+  setting 'plugins.content_manager.catalog.vulnerabilities', "${cti_api_url}/catalog/contexts/t1-vulnerabilities-5/consumers/public-vulnerabilities-5"
 
   // Cluster shrink exception thrown if numberOfNodes is set to 1, so only apply if > 1
   if (_numNodes > 1) numberOfNodes = _numNodes

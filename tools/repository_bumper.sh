@@ -5,7 +5,8 @@
 # =========================
 # Updates VERSION.json for a new version release, checks that every plugin's
 # build.gradle still resolves its version from it, then (depending on flags)
-# reinitializes CHANGELOG.md and pins workflow references to the right branch/tag.
+# reinitializes CHANGELOG.md, pins workflow references to the right branch/tag and
+# points the Content Manager at the production CTI API (RC tags only).
 #
 # Usage: repository_bumper.sh --version VERSION --stage STAGE [--tag] [--set-as-main]
 
@@ -16,7 +17,8 @@ function usage() {
     echo "  --version VERSION   The new version to set in VERSION.json (e.g., 4.5.0)"
     echo "  --stage STAGE       The new stage to set in VERSION.json (alpha0, beta1, rc1, stable...)"
     echo "  --tag               Pin workflow references using tag format (v{version}-{stage})"
-    echo "                      instead of branch format ({version})"
+    echo "                      instead of branch format ({version}). With an rc stage, also"
+    echo "                      point the Content Manager at the production CTI API"
     echo "  --set-as-main       Enable main branch mode: bump version values only, keep"
     echo "                      workflow references pointing to main"
     exit 1
@@ -265,6 +267,14 @@ function main() {
         bash "$(dirname "${BASH_SOURCE[0]}")/workflow_refs_sync.sh" "${refs_args[@]}"
     else
         log "Main branch mode enabled: workflow references left pointing to main."
+    fi
+
+    # The branches default to the pre-release CTI API, which the nightly builds against; the
+    # RC stages, and the final release cut from the last one, are built against production.
+    if [[ -n "$arg_tag" && "${arg_stage,,}" =~ ^rc[0-9]*$ ]]; then
+        bash "$(dirname "${BASH_SOURCE[0]}")/cti_api_sync.sh"
+    else
+        log "Not an RC tag: the default CTI API is left unchanged."
     fi
 
     log "Update complete."
