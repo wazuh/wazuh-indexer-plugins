@@ -16,6 +16,9 @@
  */
 package com.wazuh.setup.index;
 
+import org.opensearch.OpenSearchTimeoutException;
+import org.opensearch.action.admin.cluster.health.ClusterHealthRequestBuilder;
+import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
@@ -23,12 +26,16 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.ClusterAdminClient;
 import org.opensearch.transport.client.IndicesAdminClient;
 import org.junit.After;
 import org.junit.Before;
@@ -39,6 +46,7 @@ import java.util.Optional;
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.SchemaStatus;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
@@ -47,15 +55,18 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for {@link SetupStatusIndex}. Validates the setup status marker lifecycle: marker
- * invalidation at the beginning of initialization, completion signaling at the end, and resilience
- * to indexing failures.
+ * invalidation at the beginning of initialization, completion signaling at the end, and the wait
+ * for the shard that holds it.
  */
 public class SetupStatusIndexTests extends OpenSearchTestCase {
 
@@ -66,6 +77,8 @@ public class SetupStatusIndexTests extends OpenSearchTestCase {
     @Mock private ActionFuture<IndexResponse> indexFuture;
     @Mock private ClusterService clusterService;
     @Mock private IndicesAdminClient indicesAdminClient;
+    @Mock private ClusterHealthRequestBuilder healthRequest;
+    @Mock private ClusterHealthResponse health;
 
     @Before
     @Override
@@ -76,6 +89,14 @@ public class SetupStatusIndexTests extends OpenSearchTestCase {
         AdminClient adminClient = mock(AdminClient.class);
         doReturn(adminClient).when(this.client).admin();
         doReturn(this.indicesAdminClient).when(adminClient).indices();
+        ClusterAdminClient clusterAdminClient = mock(ClusterAdminClient.class);
+        doReturn(clusterAdminClient).when(adminClient).cluster();
+        doReturn(this.healthRequest)
+                .when(clusterAdminClient)
+                .prepareHealth(SetupStatusIndex.INDEX_NAME);
+        doReturn(this.healthRequest).when(this.healthRequest).setWaitForYellowStatus();
+        doReturn(this.healthRequest).when(this.healthRequest).setTimeout(any(TimeValue.class));
+        doReturn(this.health).when(this.healthRequest).get();
         doReturn(Settings.EMPTY).when(this.clusterService).getSettings();
         doReturn(this.indexFuture).when(this.indexFuture).actionGet(anyLong());
 
@@ -189,12 +210,62 @@ public class SetupStatusIndexTests extends OpenSearchTestCase {
                         .contains("\"status\":\"" + SetupStatusIndex.SETUP_STATUS_RUNNING + "\""));
     }
 
-    /** A failure while writing the marker is swallowed; node startup must not be affected. */
-    public void testMarkReady_exception_swallowed() {
+    /** Stubs whether this node is the elected cluster manager. */
+    private void stubElected(boolean elected) {
+        DiscoveryNodes nodes = mock(DiscoveryNodes.class);
+        doReturn(elected).when(nodes).isLocalNodeElectedClusterManager();
+        ClusterState state = mock(ClusterState.class);
+        doReturn(nodes).when(state).nodes();
+        doReturn(state).when(this.clusterService).state();
+    }
+
+    /**
+     * The primary shard is not active yet: nothing is written until it is, and then the marker is
+     * invalidated at once.
+     */
+    public void testInitialize_waitsForThePrimaryBeforeTheMarker() {
+        SetupStatusIndex spyIndex = spy(this.setupStatusIndex);
+        doNothing().when(spyIndex).createTemplate(anyString());
+        doNothing().when(spyIndex).createIndex(anyString());
+        this.stubPutMapping();
+        this.stubElected(true);
+        when(this.health.isTimedOut()).thenReturn(true, true, false);
+        when(this.client.index(any(IndexRequest.class))).thenReturn(this.indexFuture);
+
+        spyIndex.initialize();
+
+        InOrder order = inOrder(this.healthRequest, this.client);
+        order.verify(this.healthRequest, times(3)).get();
+        order.verify(this.client).index(any(IndexRequest.class));
+        verify(this.healthRequest, times(3)).setWaitForYellowStatus();
+        verify(this.healthRequest, times(3)).setTimeout(TimeValue.timeValueSeconds(30));
+    }
+
+    /** A node that loses the election while it waits for the shard stops, and writes nothing. */
+    public void testInitialize_stopsWaitingAfterLosingTheElection() {
+        SetupStatusIndex spyIndex = spy(this.setupStatusIndex);
+        doNothing().when(spyIndex).createTemplate(anyString());
+        doNothing().when(spyIndex).createIndex(anyString());
+        this.stubPutMapping();
+        this.stubElected(false);
+        doReturn(true).when(this.health).isTimedOut();
+
+        expectThrows(ClusterManagerChangedException.class, spyIndex::initialize);
+
+        verify(this.client, never()).index(any(IndexRequest.class));
+    }
+
+    /**
+     * A failure while writing the marker propagates, whatever the status: the initialization is not
+     * over until the other plugins can read it.
+     */
+    public void testMarkers_failurePropagates() {
         when(this.client.index(any(IndexRequest.class)))
                 .thenThrow(new RuntimeException("Index unavailable"));
 
-        this.setupStatusIndex.markReady();
+        expectThrows(RuntimeException.class, this.setupStatusIndex::markRunning);
+        expectThrows(RuntimeException.class, this.setupStatusIndex::markReady);
+        expectThrows(RuntimeException.class, this.setupStatusIndex::markFailed);
     }
 
     /** markFailed() persists the marker document with status=failed. */
@@ -221,14 +292,6 @@ public class SetupStatusIndexTests extends OpenSearchTestCase {
                 captured.getRefreshPolicy());
     }
 
-    /** A failure while writing the failed marker is swallowed too. */
-    public void testMarkFailed_exception_swallowed() {
-        when(this.client.index(any(IndexRequest.class)))
-                .thenThrow(new RuntimeException("Index unavailable"));
-
-        this.setupStatusIndex.markFailed();
-    }
-
     /** A failed mapping update is logged and initialization goes on to the marker. */
     public void testInitialize_mappingUpdateFailureDoesNotStopTheMarker() {
         SetupStatusIndex spyIndex = spy(this.setupStatusIndex);
@@ -241,6 +304,22 @@ public class SetupStatusIndexTests extends OpenSearchTestCase {
         spyIndex.initialize();
 
         verify(this.client).index(any(IndexRequest.class));
+    }
+
+    /**
+     * A mapping update that fails for a temporary reason stops the initialization, to be run again:
+     * the records of a newer version would be rejected by the old mapping.
+     */
+    public void testInitialize_temporaryMappingUpdateFailureStops() {
+        SetupStatusIndex spyIndex = spy(this.setupStatusIndex);
+        doNothing().when(spyIndex).createTemplate(anyString());
+        doNothing().when(spyIndex).createIndex(anyString());
+        when(this.indicesAdminClient.putMapping(any(PutMappingRequest.class)))
+                .thenThrow(new OpenSearchTimeoutException("Timeout waiting for task."));
+
+        expectThrows(OpenSearchTimeoutException.class, spyIndex::initialize);
+
+        verify(this.client, never()).index(any(IndexRequest.class));
     }
 
     /** putIndexRecord() stores the record under the index name and refreshes at once. */
@@ -261,6 +340,10 @@ public class SetupStatusIndexTests extends OpenSearchTestCase {
         assertTrue(payload, payload.contains("\"installed\":50200"));
         assertTrue(payload, payload.contains("\"step\":\"mappings_updated\""));
         assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, captured.getRefreshPolicy());
+        assertEquals(
+                "The request must not outlive the wait of the caller",
+                TimeValue.timeValueSeconds(30),
+                captured.timeout());
     }
 
     /** A failure while writing a record propagates: the records drive the upgrades. */

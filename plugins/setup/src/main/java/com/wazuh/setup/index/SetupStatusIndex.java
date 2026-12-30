@@ -25,6 +25,7 @@ import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentType;
 
 import java.io.IOException;
@@ -35,6 +36,7 @@ import java.util.Optional;
 import com.wazuh.setup.model.IndexRecord;
 import com.wazuh.setup.model.IndexTemplate;
 import com.wazuh.setup.settings.PluginSettings;
+import com.wazuh.setup.utils.TransientFailures;
 
 /**
  * Manages the {@code .wazuh-setup-status} index, which holds a marker document describing the state
@@ -42,12 +44,14 @@ import com.wazuh.setup.settings.PluginSettings;
  * Other plugins (e.g. Content Manager) read the marker to defer their startup work until all
  * indices managed by this plugin have been created and are at the shipped schema version.
  *
- * <p>The marker transitions once per boot: {@value #SETUP_STATUS_RUNNING} as soon as this index has
- * been created (or confirmed to already exist) by {@link #initialize()} — which {@link
- * com.wazuh.setup.SetupPlugin} runs first, ahead of every other index, so the marker is invalidated
- * as early as possible — then either {@value #SETUP_STATUS_READY} once every index has been
- * initialized and none needs an upgrade, or {@value #SETUP_STATUS_FAILED} if initialization could
- * not complete. While an index still needs an upgrade the marker stays {@value
+ * <p>The marker transitions once per initialization: {@value #SETUP_STATUS_RUNNING} as soon as this
+ * index has been created (or confirmed to already exist) and has an active shard, by {@link
+ * #initialize()} — which {@link com.wazuh.setup.SetupPlugin} runs first, ahead of every other
+ * index, so the marker is invalidated as early as possible — then either {@value
+ * #SETUP_STATUS_READY} once every index has been initialized and none needs an upgrade, or {@value
+ * #SETUP_STATUS_FAILED} if initialization could not complete because of an error that needs a
+ * person. While an index still needs an upgrade, or a temporary condition of the cluster
+ * interrupted the initialization and it waits to run again, the marker stays {@value
  * #SETUP_STATUS_RUNNING}.
  *
  * <p>The per-index records are written by {@link SchemaDriftDetector} and read back on the next
@@ -96,13 +100,51 @@ public class SetupStatusIndex extends WazuhIndex {
      * routing table and can still report "does not exist" for a brief window right after a restart,
      * even when the index is already on disk, causing the {@code running} write to be silently
      * skipped.
+     *
+     * @throws ClusterManagerChangedException if this node stops being the elected cluster manager
+     *     while it waits for the shard. Nothing else is initialized then.
      */
     @Override
     public void initialize() {
         this.createTemplate(this.template);
         this.createIndex(this.index);
         this.updateMapping();
+        this.awaitPrimary();
         this.markRunning();
+    }
+
+    /**
+     * Waits until the primary shard of this index is active, for as long as this node is the elected
+     * cluster manager. While the nodes of a cluster are restarted one at a time, the index can have
+     * no valid copy until the node that holds it is back, and reading a record then fails at once.
+     *
+     * <p>The wait has no other limit so the marker is invalidated as soon as the shard is active. The
+     * shard comes back with the marker of an earlier initialization, usually {@value
+     * #SETUP_STATUS_READY}, which the other plugins would act on until this one overwrites it.
+     *
+     * @throws ClusterManagerChangedException if this node is no longer the elected cluster manager.
+     */
+    private void awaitPrimary() {
+        while (this.client
+                .admin()
+                .cluster()
+                .prepareHealth(INDEX_NAME)
+                .setWaitForYellowStatus()
+                .setTimeout(this.timeout())
+                .get()
+                .isTimedOut()) {
+            if (!this.clusterService.state().nodes().isLocalNodeElectedClusterManager()) {
+                throw new ClusterManagerChangedException("waiting for the shard of [" + INDEX_NAME + "]");
+            }
+            log.warn(
+                    "The setup initialization is waiting for the shard of [{}] to be active. It continues when a node with a valid copy of it is in the cluster.",
+                    INDEX_NAME);
+        }
+    }
+
+    /** Returns {@link PluginSettings#TIMEOUT}. */
+    private TimeValue timeout() {
+        return TimeValue.timeValueMillis(PluginSettings.getTimeout(this.clusterService.getSettings()));
     }
 
     /**
@@ -129,6 +171,11 @@ public class SetupStatusIndex extends WazuhIndex {
                     this.template,
                     e.toString());
         } catch (Exception e) {
+            if (TransientFailures.isTransient(e)) {
+                // The initialization runs again. Going on would turn it into a permanent failure,
+                // the rejection of a record by the mapping that was not updated.
+                throw e;
+            }
             // The records of the running version cannot be stored until the mapping is updated,
             // which the next boot retries. The marker writes below only use the original fields.
             log.error("Could not update the mapping of [{}]: {}", INDEX_NAME, e.getMessage());
@@ -154,7 +201,7 @@ public class SetupStatusIndex extends WazuhIndex {
 
     /**
      * Persists the setup status marker with {@value #SETUP_STATUS_FAILED}, signaling that index
-     * initialization could not complete during this boot.
+     * initialization could not complete because of an error that needs a person.
      */
     public void markFailed() {
         this.setSetupStatus(SETUP_STATUS_FAILED);
@@ -200,9 +247,12 @@ public class SetupStatusIndex extends WazuhIndex {
     }
 
     /**
-     * Writes the schema version record of an index, replacing the previous one. Unlike the marker, a
-     * failure propagates: the records drive the upgrades of the other indices, so an initialization
-     * that cannot store them has failed.
+     * Writes the schema version record of an index, replacing the previous one. A failure propagates:
+     * the records drive the upgrades of the other indices, so an initialization that cannot store
+     * them has not completed.
+     *
+     * <p>The request gives up at the same time as its caller. Otherwise a write still waiting for the
+     * shard could land after a later run of the initialization has written the record again.
      *
      * @param record the record to persist.
      */
@@ -211,7 +261,8 @@ public class SetupStatusIndex extends WazuhIndex {
                 new IndexRequest(INDEX_NAME)
                         .id(record.index())
                         .source(record.toMap(), XContentType.JSON)
-                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                        .timeout(this.timeout());
         this.client
                 .index(request)
                 .actionGet(PluginSettings.getTimeout(this.clusterService.getSettings()));
@@ -219,8 +270,9 @@ public class SetupStatusIndex extends WazuhIndex {
     }
 
     /**
-     * Writes the setup status marker document. Failures are logged but never propagated, so they
-     * cannot interrupt node startup.
+     * Writes the setup status marker document. A failure propagates: the other plugins act on the
+     * marker, so an initialization that cannot write it has not completed. It never reaches the node
+     * startup, since the initialization runs on its own thread.
      *
      * <p>Periodic refresh is disabled on this index ({@code refresh_interval: -1}) since it only
      * changes on startup, so each write triggers an immediate refresh to keep the marker searchable.
@@ -228,18 +280,15 @@ public class SetupStatusIndex extends WazuhIndex {
      * @param status marker status value to persist.
      */
     private void setSetupStatus(String status) {
-        try {
-            IndexRequest request =
-                    new IndexRequest(INDEX_NAME)
-                            .id(SETUP_STATUS_ID)
-                            .source(
-                                    Map.of(KEY_STATUS, status, KEY_TIMESTAMP, Instant.now().toString()),
-                                    XContentType.JSON)
-                            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-            this.client.index(request).actionGet();
-            log.info("Setup status marker set to [{}].", status);
-        } catch (Exception e) {
-            log.error("Could not write setup status marker [{}]: {}", status, e.getMessage());
-        }
+        IndexRequest request =
+                new IndexRequest(INDEX_NAME)
+                        .id(SETUP_STATUS_ID)
+                        .source(
+                                Map.of(KEY_STATUS, status, KEY_TIMESTAMP, Instant.now().toString()),
+                                XContentType.JSON)
+                        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                        .timeout(this.timeout());
+        this.client.index(request).actionGet();
+        log.info("Setup status marker set to [{}].", status);
     }
 }

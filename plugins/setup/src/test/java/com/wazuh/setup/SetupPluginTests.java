@@ -17,6 +17,9 @@
 package com.wazuh.setup;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.opensearch.OpenSearchTimeoutException;
+import org.opensearch.action.NoShardAvailableActionException;
+import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Assert;
@@ -164,6 +167,76 @@ public class SetupPluginTests extends OpenSearchTestCase {
         SetupPlugin.writeMarker(() -> false, () -> writes[0]++, SetupStatusIndex.SETUP_STATUS_FAILED);
 
         Assert.assertEquals(1, writes[0]);
+    }
+
+    /**
+     * The failure of the issue #1958: the records cannot be read because no shard of the index is
+     * active. It is not marked as failed, and the initialization has to run again.
+     */
+    public void testTemporaryFailureIsNotMarkedAsFailed() {
+        int[] writes = {0};
+        Exception failure =
+                new IllegalStateException(
+                        "Schema drift detection failed for index [.wazuh-setup-status]",
+                        new NoShardAvailableActionException(null, "No shard available"));
+
+        Assert.assertFalse(SetupPlugin.concludeFailure(failure, () -> true, () -> writes[0]++));
+
+        Assert.assertEquals(0, writes[0]);
+    }
+
+    /** An error that running it again does not fix is marked as failed, and it is not retried. */
+    public void testPermanentFailureIsMarkedAsFailed() {
+        int[] writes = {0};
+        Exception failure = new SetupConfigException("invalid value");
+
+        Assert.assertTrue(SetupPlugin.concludeFailure(failure, () -> true, () -> writes[0]++));
+
+        Assert.assertEquals(1, writes[0]);
+    }
+
+    /**
+     * The marker cannot be set to failed because its shard is not active. The initialization runs
+     * again, so an earlier ready marker does not outlive the failure.
+     */
+    public void testUnwrittenFailedMarkerIsRetried() {
+        Exception failure = new SetupConfigException("invalid value");
+
+        Assert.assertFalse(
+                SetupPlugin.concludeFailure(
+                        failure,
+                        () -> true,
+                        () -> {
+                            throw new UnavailableShardsException(
+                                    SetupStatusIndex.INDEX_NAME, 0, "primary shard is not active");
+                        }));
+        Assert.assertTrue(
+                SetupPlugin.concludeFailure(
+                        failure,
+                        () -> true,
+                        () -> {
+                            throw new IllegalArgumentException("rejected");
+                        }));
+    }
+
+    /**
+     * An error of an index with overrides is wrapped to name them. A temporary one is still seen as
+     * temporary.
+     *
+     * @throws IOException if the file cannot be written.
+     */
+    public void testTemporaryFailureWithOverridesIsNotMarkedAsFailed() throws IOException {
+        doThrow(new OpenSearchTimeoutException("Timeout waiting for task."))
+                .when(this.eventsIndex)
+                .initialize();
+
+        IllegalStateException e =
+                LuceneTestCase.expectThrows(
+                        IllegalStateException.class, () -> this.initialize(SHARDS_KEY + ": 3\n"));
+
+        Assert.assertFalse(
+                SetupPlugin.concludeFailure(
+                        e, () -> true, () -> Assert.fail("The marker must not be written")));
     }
 
     /** Without a configuration file, every index is initialized with no overrides. */

@@ -8,7 +8,23 @@ Before it creates them, the plugin reads its configuration file, `setup.yml`, wh
 
 ### Retry mechanism
 
-The plugin features a retry mechanism to handle transient faults. In case of a temporal failure (timeouts or similar) during the initialization of the indices, the task is retried after a given amount of time (back-off). If the fault persists after the last retry, the initialization stops and the [setup status](#readiness-marker) is set to `failed`. The node keeps running, and the log names the index, template or policy that failed.
+The plugin features a retry mechanism to handle transient faults. In case of a temporal failure (timeouts or similar) during the initialization of the indices, the task is retried after a given amount of time (back-off). If the fault persists after the last retry, the initialization stops, and the log names the index, template or policy that failed. The node keeps running. What follows depends on the fault:
+
+- **A temporary condition of the cluster:** an index with no active shard, a request that timed out, a node that cannot be reached, or a cluster without an elected cluster manager. The whole initialization runs again after the back-off time, with no limit, while the node is the elected cluster manager. The [setup status](#readiness-marker) is not set to `failed`, and no restart is needed.
+- **Any other error**, such as an invalid configuration file or a value the cluster refuses: the setup status is set to `failed`, and nothing is retried until a node is elected cluster manager again.
+
+The usual temporary condition is a rolling restart. An index has no active shard while the only node with a valid copy of it is down, and it recovers when that node is back. The shard of `.wazuh-setup-status`, the index of the plugin itself, has no retry: the initialization starts by waiting for it, for as long as the node is the elected cluster manager, and continues as soon as it is active. It logs this warning every `plugins.setup.timeout` meanwhile:
+
+```
+[WARN ][c.w.s.i.SetupStatusIndex] [node-1] The setup initialization is waiting for the shard of [.wazuh-setup-status] to be active. It continues when a node with a valid copy of it is in the cluster.
+```
+
+An initialization interrupted later logs the cause and when it runs again:
+
+```
+[WARN ][c.w.s.SetupPlugin] [node-1] Setup initialization interrupted by a temporary condition of the cluster: <cause>
+[INFO ][c.w.s.SetupPlugin] [node-1] The setup initialization will run again in 15s.
+```
 
 The back-off time is configurable. Head to [Configuration](./configuration.md) for more information.
 
@@ -16,15 +32,15 @@ The back-off time is configurable. Head to [Configuration](./configuration.md) f
 
 The plugin persists its initialization state in the hidden `.wazuh-setup-status` index, in the document with id `setup-status`. Other plugins (currently Content Manager) read this marker to defer their own startup work until Setup has finished creating its indices and every index is at the shipped schema version, avoiding races where a dependent index template doesn't exist yet or an index is still being upgraded.
 
-The marker transitions once per initialization. The node elected cluster manager runs it when it starts, and a node elected later runs it again only when the previous one left it unfinished, that is, when the marker still says `running`:
+The marker transitions once per initialization. The node elected cluster manager runs it when it starts, and a node elected later runs it again only when the previous one did not complete it, that is, when the marker does not say `ready`:
 
 | Value     | Meaning                                                                                                                                                                          |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `running` | Index initialization is in progress (set at the start of index initialization, overwriting any marker left over from a previous boot), or at least one index the Content Manager uses still needs a schema upgrade (see [Schema versions](#schema-versions)). The stateful indices do not hold the marker: the Content Manager does not read them. |
+| `running` | Index initialization is in progress (set at the start of index initialization, overwriting any marker left over from a previous boot), a temporary condition of the cluster interrupted it and it is waiting to run again (see [Retry mechanism](#retry-mechanism)), or at least one index the Content Manager uses still needs a schema upgrade (see [Schema versions](#schema-versions)). The stateful indices do not hold the marker: the Content Manager does not read them. |
 | `ready`   | All index templates, indices and data streams have been created successfully, and every index the marker gates is at the shipped schema version.                                 |
-| `failed`  | Index initialization could not complete: the configuration file is invalid, or an unhandled exception was thrown while initializing one of the indices or while detecting the schema version of one of them. The log names the key, the file or the index. |
+| `failed`  | Index initialization could not complete because of an error that does not clear on its own: the configuration file is invalid, or an unhandled exception was thrown while initializing one of the indices or while detecting the schema version of one of them. The log names the key, the file or the index. |
 
-Writing the marker is best-effort: a failure to persist it is logged but never interrupts node startup.
+An initialization that cannot write the marker for a temporary reason runs again, so the marker of an earlier initialization does not stay in place of its result. Until the shard of `.wazuh-setup-status` is active the marker cannot be read either, and the Content Manager takes that as `running`. A failure to write it never interrupts node startup.
 
 ### Alias-backed indices
 

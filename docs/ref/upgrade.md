@@ -2,7 +2,7 @@
 
 This section guides you through the upgrade process of the Wazuh indexer.
 
-The Wazuh indexer cluster remains operational throughout the upgrade. The rolling upgrade process allows nodes to be updated one at a time, ensuring continuous service availability and minimizing disruptions. The steps detailed in the following sections apply to both single-node and multi-node Wazuh indexer clusters. For multi-node Wazuh indexer clusters, repeat the following steps on every node.
+The Wazuh indexer cluster remains operational throughout the upgrade. The rolling upgrade process allows nodes to be updated one at a time, ensuring continuous service availability and minimizing disruptions. The steps detailed in the following sections apply to both single-node and multi-node Wazuh indexer clusters. For multi-node Wazuh indexer clusters, repeat the steps of [Preparing the upgrade](#preparing-the-upgrade) and [Upgrading the Wazuh indexer nodes](#upgrading-the-wazuh-indexer-nodes) on every node, one node at a time.
 
 This procedure upgrades a 5.x cluster. A 4.x cluster cannot be upgraded to 5.x: moving to 5.x is a migration to a new cluster. See [Migration guide](../guide/migration/index.md).
 
@@ -14,7 +14,7 @@ This procedure upgrades a 5.x cluster. A 4.x cluster cannot be upgraded to 5.x: 
 
 ## Preparing the upgrade
 
-Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_INDEXER_IP_ADDRESS`, `$USERNAME`, and `$PASSWORD`.
+Perform the following steps before stopping each node, on any of the Wazuh indexer nodes, replacing `$WAZUH_INDEXER_IP_ADDRESS`, `$USERNAME`, and `$PASSWORD`.
 
 1. Disable shard replication to prevent shard replicas from being created while Wazuh indexer nodes are being taken offline for the upgrade.
 
@@ -120,7 +120,51 @@ Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_
     service wazuh-indexer start
     ```
 
-Repeat steps 1 to 3 above on all Wazuh indexer nodes before proceeding to the [post-upgrade actions](#post-upgrade-actions).
+4. Once the node is back in the cluster, re-enable shard allocation, so it gets its shard replicas again.
+
+    ```bash
+    curl -X PUT "https://$WAZUH_INDEXER_IP_ADDRESS:9200/_cluster/settings" \
+    -u $USERNAME:$PASSWORD -k -H "Content-Type: application/json" -d '
+    {
+        "persistent": {
+            "cluster.routing.allocation.enable": "all"
+        }
+    }
+    '
+    ```
+
+    **Output**
+
+    ```bash
+    {
+        "acknowledged" : true,
+        "persistent" : {
+            "cluster" : {
+            "routing" : {
+                "allocation" : {
+                "enable" : "all"
+                }
+            }
+            }
+        },
+        "transient" : {}
+    }
+    ```
+
+5. Wait until the status of the cluster is `green` before you stop the next node.
+
+    ```bash
+    curl -k -u $USERNAME:$PASSWORD "https://$WAZUH_INDEXER_IP_ADDRESS:9200/_cluster/health?wait_for_status=green&timeout=60s&pretty"
+    ```
+
+    Repeat the request while it answers `"timed_out" : true`.
+
+    > **Warning**:
+    > Do not stop the next node before that. An index written while a node was down has its latest data only on the other nodes, until the replicas of that node are rebuilt. If the node that holds the only up-to-date copy is stopped first, the index is unavailable until that node is back.
+
+    When the new version includes a newer OpenSearch version, the replicas of the shards that are on an upgraded node cannot be allocated on a node that is not upgraded yet, and the cluster can stay `yellow` until more nodes are upgraded. In that case, go on with the next node once `initializing_shards` and `relocating_shards` are `0` and `unassigned_shards` no longer decreases.
+
+Repeat the steps from [Preparing the upgrade](#preparing-the-upgrade) on each of the remaining Wazuh indexer nodes before proceeding to the [post-upgrade actions](#post-upgrade-actions).
 
 ## Automatic index upgrades
 
@@ -154,43 +198,6 @@ Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_
     curl -k -u $USERNAME:$PASSWORD https://$WAZUH_INDEXER_IP_ADDRESS:9200/_cat/nodes?v
     ```
 
-2. Re-enable shard allocation.
-
-    ```bash
-    curl -X PUT "https://$WAZUH_INDEXER_IP_ADDRESS:9200/_cluster/settings" \
-    -u $USERNAME:$PASSWORD -k -H "Content-Type: application/json" -d '
-    {
-        "persistent": {
-            "cluster.routing.allocation.enable": "all"
-        }
-    }
-    '
-    ```
-
-    **Output**
-
-    ```bash
-    {
-        "acknowledged" : true,
-        "persistent" : {
-            "cluster" : {
-            "routing" : {
-                "allocation" : {
-                "enable" : "all"
-                }
-            }
-            }
-        },
-        "transient" : {}
-    }
-    ```
-
-3. Check the status of the Wazuh indexer cluster again to see if the shard allocation has finished.
-
-    ```bash
-    curl -k -u $USERNAME:$PASSWORD https://$WAZUH_INDEXER_IP_ADDRESS:9200/_cat/nodes?v
-    ```
-
     **Output**
 
     ```bash
@@ -199,3 +206,17 @@ Perform the following steps on any of the Wazuh indexer nodes replacing `$WAZUH_
     172.18.0.4           21          86  32    6.67    5.30     2.53 dimr      cluster_manager,data,ingest,remote_cluster_client *               wazuh1.indexer
     172.18.0.2           16          86  32    6.67    5.30     2.53 dimr      cluster_manager,data,ingest,remote_cluster_client -               wazuh3.indexer
     ```
+
+2. Check that the Setup plugin has finished. The status is `ready` once it has.
+
+    ```bash
+    curl -k -u $USERNAME:$PASSWORD "https://$WAZUH_INDEXER_IP_ADDRESS:9200/.wazuh-setup-status/_doc/setup-status?filter_path=_source"
+    ```
+
+    **Output**
+
+    ```bash
+    {"_source":{"status":"ready","timestamp":"2026-12-30T15:43:59.901512846Z"}}
+    ```
+
+    See [Readiness marker](./modules/setup/architecture.md#readiness-marker) for the other values.

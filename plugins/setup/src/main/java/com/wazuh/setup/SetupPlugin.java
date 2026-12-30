@@ -25,6 +25,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.*;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
@@ -85,6 +86,7 @@ import com.wazuh.setup.transport.TransportPutAiAssistantSessionAction;
 import com.wazuh.setup.transport.TransportPutAiAssistantSettingsAction;
 import com.wazuh.setup.transport.TransportPutSettingsAction;
 import com.wazuh.setup.utils.JsonUtils;
+import com.wazuh.setup.utils.TransientFailures;
 
 /**
  * Main class of the Indexer Setup plugin. This plugin is responsible for the creation of the index
@@ -262,7 +264,8 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
                         this.threadPool.generic(),
                         this::isElectedClusterManager,
                         this.setupStatusIndex::getSetupStatus,
-                        this::runInitialization);
+                        this::runInitialization,
+                        this::scheduleRetry);
         this.clusterService.addLocalNodeClusterManagerListener(trigger);
 
         // The listener only fires on transitions. If the node is already the
@@ -278,11 +281,27 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
     }
 
     /**
+     * Schedules an initialization that a temporary condition interrupted to run again after {@link
+     * PluginSettings#BACKOFF}.
+     *
+     * @param retry runs the initialization again.
+     */
+    private void scheduleRetry(Runnable retry) {
+        TimeValue delay =
+                TimeValue.timeValueMillis(PluginSettings.getBackoff(this.clusterService.getSettings()));
+        log.info("The setup initialization will run again in {}.", delay);
+        this.threadPool.scheduleUnlessShuttingDown(delay, ThreadPool.Names.GENERIC, retry);
+    }
+
+    /**
      * Runs the setup initialization on this node, the elected cluster manager: the indices, templates
      * and policies, then the schema detection and upgrades, then the readiness marker. When it runs
      * is decided by {@link InitializationTrigger}.
+     *
+     * @return false if a temporary condition of the cluster or the loss of the election interrupted
+     *     it, so it has to run again; true otherwise.
      */
-    private void runInitialization() {
+    private boolean runInitialization() {
         // Apply cluster.default_number_of_replicas from opensearch.yml settings if present
         try {
             String defaultNumberOfReplicas =
@@ -351,16 +370,50 @@ public class SetupPlugin extends Plugin implements ClusterPlugin, ActionPlugin {
                         pending.size(),
                         pending);
             }
+            return true;
         } catch (ClusterManagerChangedException e) {
             // The node elected next runs the initialization again from the records, even one that
-            // already ran its own (InitializationTrigger), and owns the marker from then on.
+            // already ran its own (InitializationTrigger), and owns the marker from then on. This node
+            // did not complete its own, so its next election runs it whatever the marker says.
             log.warn("Setup initialization stopped: {}", e.getMessage());
+            return false;
         } catch (Exception e) {
-            log.error("Setup initialization failed: {}", e.getMessage(), e);
-            SetupPlugin.writeMarker(
-                    this::isElectedClusterManager,
-                    this.setupStatusIndex::markFailed,
-                    SetupStatusIndex.SETUP_STATUS_FAILED);
+            return SetupPlugin.concludeFailure(
+                    e, this::isElectedClusterManager, this.setupStatusIndex::markFailed);
+        }
+    }
+
+    /**
+     * Ends an initialization that threw. The marker is set to {@value
+     * SetupStatusIndex#SETUP_STATUS_FAILED} only for an error that needs a person. After a temporary
+     * condition of the cluster the marker is left as it is, and the initialization has to run again:
+     * nothing would take it out of {@code failed} once the condition clears.
+     *
+     * @param failure what the initialization threw.
+     * @param clusterManager answers whether this node is the elected cluster manager right now.
+     * @param markFailed writes the {@code failed} marker.
+     * @return true if the initialization is over; false if it has to run again, because of the
+     *     failure or because the marker could not be written for a temporary reason either.
+     */
+    static boolean concludeFailure(
+            Exception failure, BooleanSupplier clusterManager, Runnable markFailed) {
+        if (TransientFailures.isTransient(failure)) {
+            log.warn(
+                    "Setup initialization interrupted by a temporary condition of the cluster: {}",
+                    failure.getMessage());
+            log.debug("Failure that interrupted the setup initialization", failure);
+            return false;
+        }
+        log.error("Setup initialization failed: {}", failure.getMessage(), failure);
+        try {
+            SetupPlugin.writeMarker(clusterManager, markFailed, SetupStatusIndex.SETUP_STATUS_FAILED);
+            return true;
+        } catch (Exception e) {
+            log.error(
+                    "Could not write setup status marker [{}]: {}",
+                    SetupStatusIndex.SETUP_STATUS_FAILED,
+                    e.getMessage());
+            return !TransientFailures.isTransient(e);
         }
     }
 
